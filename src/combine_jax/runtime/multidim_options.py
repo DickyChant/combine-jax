@@ -8,22 +8,23 @@ from ..progress_display import add_progress_options, progress_every
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    parser = commands.add_parser('multidim', help='Asimov MultiDimFit grids and batched profile impacts')
-    add_host_memory_option(parser)
-    add_threads_option(parser)
-    parser.add_argument('--workspace', '-d', type=Path, required=True)
-    parser.add_argument('--datacard', type=Path)
-    parser.add_argument('--poi', '--pois', '--redefineSignalPOIs', dest='poi', required=True)
-    parser.add_argument('--algo', choices=('grid', 'singles', 'impact', 'batch-impacts'), required=True)
-    parser.add_argument('--parameters', default='')
+    from .combine_args import add_input, add_pois, non_native
+    parser = commands.add_parser('multidim', help='MultiDimFit on Asimov data, as combine -M MultiDimFit -t -1')
+    add_input(parser)
+    add_pois(parser)
+    parser.add_argument('--algo', choices=('grid', 'singles', 'impact', 'batch-impacts'), required=True,
+                        help='Combine algorithms; batch-impacts is non-native (many impacts in one job)')
+    parser.add_argument('-P', '--parameters', default='',
+                        help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact')
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
     parser.add_argument('--toys', '-t', type=int, choices=(-1,), required=True)
-    parser.add_argument('--gridPoints', default='')
-    parser.add_argument('--alignEdges', type=int, choices=(1,), default=1)
+    parser.add_argument('--points', type=int, default=50)
+    parser.add_argument('--gridPoints', default='', help='Points per POI; when set, --points is ignored')
+    parser.add_argument('--alignEdges', type=int, choices=(0, 1), default=0)
     parser.add_argument('--firstPoint', type=int, default=0)
     parser.add_argument('--lastPoint', type=int)
     parser.add_argument('--saveNLL', action='store_true')
@@ -32,22 +33,44 @@ def add_multidim_command(commands):
     parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
                         help='Supported native convention: REMOVE_CONSTANT_ZERO_POINT=0 or 1')
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
-    parser.add_argument('--edm-validation', choices=('estimated', 'exact_hessian'), default='exact_hessian',
-                        help='Exact final curvature checks EDM; both policies keep the 8 GiB guard')
-    parser.add_argument('--global-edm-validation', choices=('estimated', 'exact_hessian'),
-                        help='Explicit separate global-fit policy for models with unidentified POI directions')
-    parser.add_argument('--seed', '-s', type=int, default=0)
+    parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
-    parser.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu')
-    parser.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject')
-    parser.add_argument('--output', type=Path)
-    parser.add_argument('--workdir', type=Path)
-    parser.add_argument('--runtime', type=Path)
-    add_progress_options(parser)
+    extra = non_native(parser)
+    add_host_memory_option(extra)
+    add_threads_option(extra)
+    extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
+                       help='Datacard used only to cross-check the workspace channel set')
+    extra.add_argument('--edm-validation', choices=('estimated', 'exact_hessian'), default='exact_hessian',
+                       help='Exact final curvature checks EDM; both policies keep the 8 GiB guard')
+    extra.add_argument('--global-edm-validation', choices=('estimated', 'exact_hessian'),
+                       help='Explicit separate global-fit policy for models with unidentified POI directions')
+    extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
+    extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
+                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    extra.add_argument('--output', type=Path, help='Output path (default: Combine file name)')
+    extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
+    extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
+    add_progress_options(extra)
+
+
+def grid_counts(args, pois):
+    """Combine: --gridPoints per axis, else --points (2D: ceil(sqrt(points)) per axis)."""
+    counts = [int(v) for v in args.gridPoints.split(',') if v]
+    if counts:
+        return counts
+    if args.points < 1:
+        raise ValueError('--points must be positive')
+    if len(pois) == 1:
+        return [args.points]
+    if len(pois) == 2:
+        return [math.ceil(math.sqrt(args.points))]*2
+    raise ValueError('Grids over more than two POIs need --gridPoints')
 
 
 def request(args):
     from ..methods.multidim import grid_points
+    from .combine_args import resolve_input
+    resolve_input(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
     bounds = ranges(args.setParameterRanges)
@@ -64,8 +87,10 @@ def request(args):
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
     if args.algo == 'grid':
-        counts = [int(v) for v in args.gridPoints.split(',') if v]
-        points = grid_points(pois, bounds, counts, args.firstPoint, args.lastPoint)
+        if args.parameters and args.parameters.split(',') != pois:
+            raise ValueError('-P must name the --redefineSignalPOIs for a grid; scanning a subset is not supported')
+        points = grid_points(pois, bounds, grid_counts(args, pois), args.firstPoint, args.lastPoint,
+                             align_edges=bool(args.alignEdges))
         parameters = []
     else:
         if len(pois) != 1:

@@ -95,7 +95,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
             raise ValueError('Runtime source checksum mismatch: '+name)
     native = os.environ.get('COMBINE_JAX_NATIVE_CMSSW',runtime['native_cmssw'])
     module = prefix/'code/src/combine_jax/runtime'
-    output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{args.seed}.root')).resolve()
+    # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
+    seed_name = f'{args.seed}.' if args.seed != 123456 else ''
+    output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
     sidecar = output.with_suffix('.json')
     if output.exists() or sidecar.exists():
         raise FileExistsError('Output or JSON sidecar already exists')

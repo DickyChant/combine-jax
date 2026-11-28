@@ -43,12 +43,10 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    parser = commands.add_parser('limits', help='End-to-end blinded limits with standard Combine ROOT output')
-    add_host_memory_option(parser)
-    add_threads_option(parser)
-    parser.add_argument('--workspace', '-d', type=Path, required=True)
-    parser.add_argument('--datacard', type=Path, help='Optional additional channel-set check')
-    parser.add_argument('--poi', '--pois', '--redefineSignalPOIs', dest='poi', required=True)
+    from .combine_args import add_input, add_pois, non_native
+    parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
+    add_input(parser)
+    add_pois(parser)
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
@@ -57,20 +55,28 @@ def add_limits_command(commands):
     parser.add_argument('--run', choices=('blind','expected'), default='blind')
     parser.add_argument('--noFitAsimov', action='store_true')
     parser.add_argument('--rMax', type=float)
-    parser.add_argument('--cl', type=float, default=.95)
+    parser.add_argument('--cl', '-C', type=float, default=.95)
     parser.add_argument('--rAbsAcc', type=float, default=.0005)
     parser.add_argument('--rRelAcc', type=float, default=.005)
-    parser.add_argument('--seed', '-s', type=int, default=0)
+    parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
-    parser.add_argument('--backend', choices=('cpu','gpu'), default='gpu')
-    parser.add_argument('--discrete-policy', choices=('reject','fixed','profile'), default='reject')
-    parser.add_argument('--output', type=Path)
-    parser.add_argument('--workdir', type=Path)
-    parser.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
-    add_progress_options(parser)
+    extra = non_native(parser)
+    add_host_memory_option(extra)
+    add_threads_option(extra)
+    extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
+                       help='Datacard used only to cross-check the workspace channel set')
+    extra.add_argument('--backend', choices=('cpu','gpu'), default='gpu', help='Execution device')
+    extra.add_argument('--discrete-policy', choices=('reject','fixed','profile'), default='reject',
+                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    extra.add_argument('--output', type=Path, help='Output path (default: Combine file name)')
+    extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
+    extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
+    add_progress_options(extra)
 
 
 def request(args):
+    from .combine_args import resolve_input
+    resolve_input(args)
     if args.run == 'expected' and not args.noFitAsimov:
         raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:

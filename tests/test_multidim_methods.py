@@ -108,6 +108,9 @@ def test_multidim_cli_requires_explicit_asimov():
     config = request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1']))
     assert config['signal_strength'] == 1. and config['float64']
     assert config['host_memory_limit_gib']==11.
+    # Combine's default alignEdges=0 puts points at interval centres.
+    assert [p['r'] for p in config['points']] == pytest.approx([-4/3, 0., 4/3])
+    config = request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1', '--alignEdges', '1']))
     assert config['points'] == [{'r': -2.}, {'r': 0.}, {'r': 2.}]
     config = request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1',
         '--X-rtd', 'REMOVE_CONSTANT_ZERO_POINT=1','--host-memory-limit-gib','30']))
@@ -116,6 +119,54 @@ def test_multidim_cli_requires_explicit_asimov():
     with pytest.raises(ValueError, match='Unsupported MultiDimFit runtime'):
         request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1',
             '--X-rtd', 'UNKNOWN_CHANGE=1']))
+
+
+def test_multidim_cli_takes_combine_argument_names():
+    import argparse
+    from combine_jax.runtime.multidim_options import add_multidim_command, request
+    parser = argparse.ArgumentParser()
+    add_multidim_command(parser.add_subparsers(dest='command'))
+    # Positional workspace, --redefineSignalPOIs and --points, as in a combine command.
+    config = request(parser.parse_args(['multidim', 'model.root', '--redefineSignalPOIs', 'r', '--algo', 'grid',
+        '--points', '4', '--setParameterRanges', 'r=0,4', '-t', '-1', '--setParameters', 'r=1']))
+    assert config['workspace'].endswith('model.root') and config['datacard'] is None
+    assert config['points'] == [{'r': .5}, {'r': 1.5}, {'r': 2.5}, {'r': 3.5}]
+    # Two POIs: --points is the total, ceil(sqrt(points)) per axis.
+    config = request(parser.parse_args(['multidim', '-d', 'model.root', '--redefineSignalPOIs', 'r,s',
+        '--algo', 'grid', '--points', '5', '--alignEdges', '1', '--setParameterRanges', 'r=0,2:s=0,2',
+        '-t', '-1', '--setParameters', 'r=1,s=1']))
+    assert len(config['points']) == 9 and config['points'][1] == {'r': 0., 's': 1.}
+    with pytest.raises(ValueError, match='Give the workspace once'):
+        request(parser.parse_args(['multidim', 'a.root', '-d', 'b.root', '--redefineSignalPOIs', 'r',
+            '--algo', 'singles', '-t', '-1', '--setParameters', 'r=1']))
+    with pytest.raises(ValueError, match='-P must name'):
+        request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-P', 'r',
+            '--algo', 'grid', '--points', '4', '--setParameterRanges', 'r=0,1:s=0,1',
+            '-t', '-1', '--setParameters', 'r=1,s=1']))
+    config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r', '--algo', 'impact',
+        '-P', 'lumi', '-t', '-1', '--setParameters', 'r=1', '--jax-channel-card', 'card.txt']))
+    assert config['impact_parameters'] == ['lumi'] and config['datacard'].endswith('card.txt')
+
+
+def test_method_dispatch_uses_combine_method_names(monkeypatch, capsys):
+    import sys
+    from combine_jax import cli
+    assert cli.METHODS == {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim'}
+    seen = {}
+    def fake_run_limits(args, **kwargs):
+        seen['command'] = args.command
+        raise SystemExit(0)
+    monkeypatch.setattr('combine_jax.runtime.controller.run_limits', fake_run_limits)
+    for spelling in (['-M', 'AsymptoticLimits'], ['--method', 'AsymptoticLimits'], ['-MAsymptoticLimits']):
+        monkeypatch.setattr(sys, 'argv', ['combine-jax', 'ws.root', *spelling, '--redefineSignalPOIs', 'r',
+                                          '--run', 'blind'])
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert seen.pop('command') == 'limits'
+    monkeypatch.setattr(sys, 'argv', ['combine-jax', '-M', 'FitDiagnostics', 'ws.root'])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert 'not implemented in combine-jax' in capsys.readouterr().err
 
 
 def test_promoted_nuisance_constraint_matches_native_nll(counting_path):

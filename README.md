@@ -1,10 +1,43 @@
 # combine-jax
 
 Statistical inference on a float64 JAX likelihood imported from CMS Combine
-workspaces. Asymptotic expected limits are the first method; the existing graph
-backend and native comparisons remain the numerical oracle. Unsupported classes
-raise errors. MultiDimFit, FitDiagnostics, Impacts and toys are not yet a complete
-Combine replacement. See [DESIGN.md](DESIGN.md) for conventions and limitations.
+workspaces, run with Combine's own commands: replace `combine` by `combine-jax`.
+
+```bash
+combine     -M MultiDimFit workspace.root --algo grid --points 30 ...
+combine-jax -M MultiDimFit workspace.root --algo grid --points 30 ...
+```
+
+Native Combine comparisons remain the numerical oracle. Unsupported RooFit
+classes raise errors rather than being approximated. See [DESIGN.md](DESIGN.md)
+for conventions and limitations.
+
+## What is implemented
+
+| Method | Supported | Not yet supported |
+|---|---|---|
+| `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
+| `-M MultiDimFit` | Asimov data (`-t -1`); `--algo grid`, `singles`, `impact` | observed data (`-D`), `--snapshotName`, contours |
+
+Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
+with an error that lists the implemented ones.
+
+These Combine options keep their meaning: the workspace given positionally or
+with `-d/--datacard`, `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
+`--setParameters`, `--setParameterRanges`, `--freezeParameters`,
+`--freezeNuisanceGroups`, `-t -1`, `--points`, `--gridPoints`, `--alignEdges`
+(default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
+`--saveWorkspace`, `--robustFit`, `--X-rtd`, `--rMax`, `-C/--cl`, `--rAbsAcc`,
+`--rRelAcc`, `-s/--seed` (default 123456) and `-n/--name`. Output files are named
+as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
+
+Options with no Combine equivalent are listed under **Non-native combine-jax
+options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
+`--discrete-policy reject|fixed|profile` for RooMultiPdf, `--threads`,
+`--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
+`--jax-channel-card` (a datacard used only to cross-check the channel set).
+`--algo batch-impacts` is also non-native: it runs many impact fits in one job.
+Earlier spellings (`--workspace`, `--poi`) are still accepted.
 
 ## Install an isolated runtime
 
@@ -32,10 +65,162 @@ never share an interpreter. To update this checkout's code while retaining the
 installed dependencies, repeat with `--refresh-code`. Rebundle before submitting.
 The prefix can be relocated on workers; CVMFS must be mounted there too.
 
-## Import, fit and scan a HIG-23-006 workspace
+## AsymptoticLimits (expected only)
 
-The public package now supplies `import`, `fit` and `scan`; they need no
-`private_tools/` files. Use the runtime above (or refresh its code and rebundle).
+```bash
+combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r_hhvv -m 125 \
+  --setParameters MX=4000 --freezeParameters MX \
+  --run expected --noFitAsimov --backend gpu
+```
+
+`--backend gpu` requires one allocated full H100 or A100; never run this on a
+login node. Use `--backend cpu` for small checks. CPU import and GPU fitting run
+in separate processes. `--setParameterRanges 'r_hhvv=0,20:MX=1000,6000'` overrides
+workspace ranges; without it they are preserved. `--rMax` changes the initial
+POI range used by the native stepping procedure, which can expand its bracket.
+Only one POI is supported. `--run blind` also selects pre-fit background Asimov.
+`--run expected` without `--noFitAsimov` is rejected: this entrypoint never fits
+real data to construct an Asimov dataset. There is no observed mode.
+
+The native v10 process generates the pre-fit background-only Asimov, with nominal
+nuisances/global observables and the requested mass. The importer consumes those
+same rows using the corrected `v10_density` template convention. JAX uses the
+`structural_sequential` gradient and device-resident BFGS/EDM fit, retaining
+workspace nuisance bounds and an 8 GiB XLA static allocation guard.
+RooMultiPdf requires an explicit policy. `--discrete-policy profile` runs the
+native short-combination ordering and stored correction penalties with on-device
+continuous fits. Independent, unconstrained alternative-shape parameters are
+supported; shared/constrained shapes and nested MultiPdfs raise errors pending
+validation. `--discrete-policy fixed` instead reports limits conditional on the
+nominal choices and is not a discrete envelope. See DESIGN.md for the exact
+stopping conventions and the distinction between BFGS and native Minuit2.
+
+The default output is `higgsCombineTest.AsymptoticLimits.mH125.root`, containing
+a standard TTree named `limit` with five expected quantiles and no observed row.
+`--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
+records input/source hashes, dataset identity, fit convergence, evaluation counts,
+setup/compile/execution timings, versions and sampled memory. An unresolved
+crossing is NaN in the tree and has an explicit sidecar status; it is never a
+silent midpoint. Any failed fit fails the command; its last fit checkpoint is
+retained in the sidecar when available. Stage logs are retained in the printed
+work directory. Existing output files are not overwritten.
+
+## MultiDimFit on Asimov data
+
+`combine-jax -M MultiDimFit` provides grid scans, profile intervals and nuisance
+impacts. Counting-card comparisons against native v10
+pass. A four-point 1D Asimov scan also passes through law against native v10;
+2D and nuisance-impact comparisons are ongoing. These methods
+require `--toys -1` and an explicit generation value for every POI. They do not
+read observed data or use a post-fit snapshot.
+
+```bash
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
+  --setParameters r=0 --setParameterRanges r=0,3 \
+  --algo grid --points 4 --alignEdges 1 --backend gpu
+
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
+  --setParameters r=0 --setParameterRanges r=0,3 \
+  --algo impact -P lumi --backend gpu
+
+# Non-native: many impacts from one import, global fit and executable
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
+  --setParameters r=0 --setParameterRanges r=0,3 \
+  --algo batch-impacts -P r,lumi,background_norm --backend gpu \
+  --output impacts.root
+```
+
+Use the parameter names from the actual workspace and ranges where the native
+likelihood is defined. Invalid points remain explicit failures. Two-dimensional grids take
+`--redefineSignalPOIs first,second` and one range per axis. As in Combine,
+`--points N` gives ceil(sqrt(N)) points per axis and `--gridPoints nx,ny` sets them
+separately; `--firstPoint` / `--lastPoint` partition the grid. Each conditional fit starts from the saved global
+minimum. Batched impacts reuse the import, global fit and conditional executable;
+their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
+map. The default EDM validation uses the exact final AD Hessian. Flat global POI
+directions require an explicit `--global-edm-validation estimated` choice and
+independent validation; that choice does not certify global covariance.
+
+`--saveWorkspace` works as in Combine: the output file also holds workspace `w`
+with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
+Asimov dataset. Native Combine can then start from that fit:
+
+```bash
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --setParameters r=1 \
+  --algo singles --saveWorkspace -n Jax
+combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH125.root -w w \
+  --snapshotName MultiDimFit -D combine_jax_asimov_nominal ...
+```
+
+The snapshot holds every workspace variable and category, as Combine's own does:
+fitted values for the floating parameters, unchanged nominal values for global
+observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather than
+`-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
+Asimov the global fit is the nominal point, so the snapshot gains little there;
+it pays off for fits whose minimum is far from the starting values.
+`--saveWorkspace` is not yet available with `--discrete-policy profile` or
+`--algo batch-impacts`.
+
+The inference branch also supplies `--scan-backend jax` and
+`--impacts-backend jax`, with separate targets and unchanged merge/plot loaders:
+
+```bash
+law run MergeLikelihoodScan \
+  --datacards /path/to/datacard.txt --version asimov_scan \
+  --hh-model hhvv_model.model_default --pois r_hhvv \
+  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
+  --scan-parameters r_hhvv,0,3,4 --scan-backend jax \
+  --LikelihoodScan-workflow htcondor --workers 1
+
+law run MergePullsAndImpacts \
+  --datacards /path/to/datacard.txt --version asimov_impacts \
+  --hh-model hhvv_model.model_default --pois r_hhvv \
+  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
+  --parameter-ranges r_hhvv=0,10 --impacts-backend jax \
+  --PullsAndImpacts-workflow local --JAXImpactBatch-workflow htcondor --workers 1
+```
+
+`--jax-batch-size` controls the number of nuisance intervals sharing one GPU job
+(default 32). `--only-parameters` selects a smaller validation set. The local
+PullsAndImpacts tasks copy the finished batch files; the fits run on the requested
+HTCondor GPU. `PlotPullsAndImpacts` consumes the same merged result. Full covariance
+matrices, snapshot fits and discrete-component nuisance impacts are not supplied
+by this implementation.
+
+## DHI / law integration
+
+The separate inference `jax_backend` branch provides an opt-in backend; native
+Combine remains the default. After the usual inference setup and the runtime's
+`setup.sh`, use:
+
+```bash
+law run MergeUpperLimits \
+  --datacards /path/to/datacard.txt --version expected_validation \
+  --hh-model hhvv_model.model_default --pois r_hhvv \
+  --scan-parameters MX,4000,4000,1 --limit-backend jax \
+  --UpperLimits-workflow htcondor --workers 1
+```
+
+Law bundles and checksums the runtime, requests one H100/A100 and eight CPU slots
+(CERN assigns 24 GB host memory), fetches the bundle into worker scratch, monitors the job and writes the
+ROOT output plus JSON receipt. The unchanged MergeUpperLimits loader produces
+its usual NPZ. JAX filenames contain `__jax`, preserving native results.
+For discrete profiling, add `--jax-discrete-policy profile`; filenames also
+contain `profilediscretes`. JAX worker logs use a separate `jax_<policy>` directory
+so paired native/JAX validations retain both logs.
+The existing inference setup supplies and transports the native CMSSW release;
+`COMBINE_JAX_NATIVE_CMSSW` is set to that worker's `CMSSW_BASE`. No manual repo
+rsync, importer creation, spooled-output transfer or completed-job removal is
+needed. Shared software and credentials follow the existing inference workflow.
+
+## Internal tools: import, fit and scan
+
+These subcommands are development tools, not the public interface. They are
+documented here because the HIG-23-006 kl scans on a post-fit snapshot and on
+observed data still run through them; `-M MultiDimFit -D <dataset>
+--snapshotName <name>` will replace them once it is validated.
+
+`import`, `fit` and `scan` need no `private_tools/` files. Use the runtime above (or refresh its code and rebundle).
 `import` runs in its isolated pip ROOT environment; `fit` and `scan` run ROOT-free
 in the CUDA view. A model is a directory containing checksummed JSON and numeric
 NPZ arrays, not a pickled workspace. Full HIG import/compilation needs a large
@@ -59,7 +244,7 @@ without either setting, the caller's affinity and environment are preserved.
 The runtime launcher preserves caller `XLA_FLAGS` and thread variables across
 LCG setup; its fallback pool settings remain one thread. Unrelated XLA flags
 are retained when `--threads` overrides CPU settings. This applies to CPU
-`fit`/`scan` and `limit`/`limits`/`multidim` (`--backend cpu` for those methods).
+`fit`/`scan` and the `-M` methods (`--backend cpu` for those).
 The JSON receipt records `cpu_threads` (request, source, affinity and exact
 environment), alongside measured process thread counts and memory. Requested
 threads are not a guarantee that every kernel runs concurrently on N CPUs.
@@ -121,7 +306,7 @@ combine-jax scan model --device cpu --poi kl --points -15 1 10 26 \
 The Python API is `run_model(..., host_memory_limit_gib=30)`. This only changes
 the host guard; it does not change float64, convergence, the 8 GiB compiler
 guard, or the batch scheduler's memory allocation. Reserve enough worker RAM
-separately. The end-to-end `limits` and `multidim` commands accept the same option
+separately. `-M AsymptoticLimits` and `-M MultiDimFit` accept the same option
 and apply it to both their process-group monitor and fit worker. Reports retain
 the requested limit and measured peak; invalid/nonpositive limits are refused.
 Reports distinguish current RSS,
@@ -172,151 +357,9 @@ that import fails explicitly until supported. The validated fixed-choice study
 continues separately. Likewise, an r/r_gghh limit needs a separately prepared
 background-only Asimov model with the selected strength floating: a kl-scan
 model with those strengths folded is insufficient. The existing public
-`combine-jax limit --model BACKGROUND_MODEL --poi r --backend gpu --output limit.json`
-and `limits` commands retain their provenance checks; HIG-specific preparation
+internal `combine-jax limit --model BACKGROUND_MODEL --poi r --backend gpu --output limit.json`
+tool and `-M AsymptoticLimits` retain their provenance checks; HIG-specific preparation
 and limit validation are still in progress.
-
-## Blinded end-to-end limits
-
-```bash
-combine-jax limits --workspace workspace.root --poi r_hhvv --mass 125 \
-  --setParameters MX=4000 --freezeParameters MX \
-  --run expected --noFitAsimov --backend gpu
-```
-
-`--backend gpu` requires one allocated full H100 or A100; never run this on a
-login node. Use `--backend cpu` for small checks. CPU import and GPU fitting run
-in separate processes. `--setParameterRanges 'r_hhvv=0,20:MX=1000,6000'` overrides
-workspace ranges; without it they are preserved. `--rMax` changes the initial
-POI range used by the native stepping procedure, which can expand its bracket.
-Only one POI is supported. `--run blind` also selects pre-fit background Asimov.
-`--run expected` without `--noFitAsimov` is rejected: this entrypoint never fits
-real data to construct an Asimov dataset. There is no observed mode.
-
-The native v10 process generates the pre-fit background-only Asimov, with nominal
-nuisances/global observables and the requested mass. The importer consumes those
-same rows using the corrected `v10_density` template convention. JAX uses the
-`structural_sequential` gradient and device-resident BFGS/EDM fit, retaining
-workspace nuisance bounds and an 8 GiB XLA static allocation guard.
-RooMultiPdf requires an explicit policy. `--discrete-policy profile` runs the
-native short-combination ordering and stored correction penalties with on-device
-continuous fits. Independent, unconstrained alternative-shape parameters are
-supported; shared/constrained shapes and nested MultiPdfs raise errors pending
-validation. `--discrete-policy fixed` instead reports limits conditional on the
-nominal choices and is not a discrete envelope. See DESIGN.md for the exact
-stopping conventions and the distinction between BFGS and native Minuit2.
-
-The default output is `higgsCombineTest.AsymptoticLimits.mH125.0.root`, containing
-a standard TTree named `limit` with five expected quantiles and no observed row.
-`--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
-records input/source hashes, dataset identity, fit convergence, evaluation counts,
-setup/compile/execution timings, versions and sampled memory. An unresolved
-crossing is NaN in the tree and has an explicit sidecar status; it is never a
-silent midpoint. Any failed fit fails the command; its last fit checkpoint is
-retained in the sidecar when available. Stage logs are retained in the printed
-work directory. Existing output files are not overwritten.
-
-## DHI / law integration
-
-The separate inference `jax_backend` branch provides an opt-in backend; native
-Combine remains the default. After the usual inference setup and the runtime's
-`setup.sh`, use:
-
-```bash
-law run MergeUpperLimits \
-  --datacards /path/to/datacard.txt --version expected_validation \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --scan-parameters MX,4000,4000,1 --limit-backend jax \
-  --UpperLimits-workflow htcondor --workers 1
-```
-
-Law bundles and checksums the runtime, requests one H100/A100 and eight CPU slots
-(CERN assigns 24 GB host memory), fetches the bundle into worker scratch, monitors the job and writes the
-ROOT output plus JSON receipt. The unchanged MergeUpperLimits loader produces
-its usual NPZ. JAX filenames contain `__jax`, preserving native results.
-For discrete profiling, add `--jax-discrete-policy profile`; filenames also
-contain `profilediscretes`. JAX worker logs use a separate `jax_<policy>` directory
-so paired native/JAX validations retain both logs.
-The existing inference setup supplies and transports the native CMSSW release;
-`COMBINE_JAX_NATIVE_CMSSW` is set to that worker's `CMSSW_BASE`. No manual repo
-rsync, importer creation, spooled-output transfer or completed-job removal is
-needed. Shared software and credentials follow the existing inference workflow.
-
-## Experimental Asimov scans and impacts
-
-`combine-jax multidim` (also `-M MultiDimFit`) provides grid scans, profile
-intervals and nuisance impacts. Counting-card comparisons against native v10
-pass. A four-point 1D Asimov scan also passes through law against native v10;
-2D and nuisance-impact comparisons are ongoing. These methods
-require `--toys -1` and an explicit generation value for every POI. They do not
-read observed data or use a post-fit snapshot.
-
-```bash
-combine-jax multidim --workspace workspace.root --poi r --toys -1 \
-  --setParameters r=0 --setParameterRanges r=0,3 \
-  --algo grid --gridPoints 4 --backend gpu
-
-combine-jax multidim --workspace workspace.root --poi r --toys -1 \
-  --setParameters r=0 --setParameterRanges r=0,3 \
-  --algo batch-impacts --parameters r,lumi,background_norm --backend gpu \
-  --output impacts.root
-```
-
-Use the parameter names from the actual workspace and ranges where the native
-likelihood is defined. Invalid points remain explicit failures. Two-dimensional grids accept
-`--poi first,second`, one range and grid count per axis, and `--firstPoint` /
-`--lastPoint` for partitioning. Each conditional fit starts from the saved global
-minimum. Batched impacts reuse the import, global fit and conditional executable;
-their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
-map. The default EDM validation uses the exact final AD Hessian. Flat global POI
-directions require an explicit `--global-edm-validation estimated` choice and
-independent validation; that choice does not certify global covariance.
-
-`--saveWorkspace` works as in Combine: the output file also holds workspace `w`
-with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
-Asimov dataset. Native Combine can then start from that fit:
-
-```bash
-combine-jax -M MultiDimFit -d workspace.root --poi r --toys -1 --setParameters r=1 \
-  --algo singles --saveWorkspace --output higgsCombineJax.MultiDimFit.mH125.0.root
-combine -M MultiDimFit -d higgsCombineJax.MultiDimFit.mH125.0.root -w w \
-  --snapshotName MultiDimFit -D combine_jax_asimov_nominal ...
-```
-
-The snapshot holds every workspace variable and category, as Combine's own does:
-fitted values for the floating parameters, unchanged nominal values for global
-observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather than
-`-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
-Asimov the global fit is the nominal point, so the snapshot gains little there;
-it pays off for fits whose minimum is far from the starting values.
-`--saveWorkspace` is not yet available with `--discrete-policy profile` or
-`--algo batch-impacts`.
-
-The inference branch also supplies `--scan-backend jax` and
-`--impacts-backend jax`, with separate targets and unchanged merge/plot loaders:
-
-```bash
-law run MergeLikelihoodScan \
-  --datacards /path/to/datacard.txt --version asimov_scan \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --scan-parameters r_hhvv,0,3,4 --scan-backend jax \
-  --LikelihoodScan-workflow htcondor --workers 1
-
-law run MergePullsAndImpacts \
-  --datacards /path/to/datacard.txt --version asimov_impacts \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --parameter-ranges r_hhvv=0,10 --impacts-backend jax \
-  --PullsAndImpacts-workflow local --JAXImpactBatch-workflow htcondor --workers 1
-```
-
-`--jax-batch-size` controls the number of nuisance intervals sharing one GPU job
-(default 32). `--only-parameters` selects a smaller validation set. The local
-PullsAndImpacts tasks copy the finished batch files; the fits run on the requested
-HTCondor GPU. `PlotPullsAndImpacts` consumes the same merged result. Full covariance
-matrices, snapshot fits and discrete-component nuisance impacts are not supplied
-by this implementation.
 
 ## Development
 

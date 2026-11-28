@@ -9,18 +9,25 @@ from scipy.special import chdtrc, chdtri
 DELTA68 = .5*float(chdtri(1, .32))
 
 
-def grid_points(pois, ranges, counts, first=0, last=None):
-    """Native alignEdges=1 grid, with the last axis varying fastest."""
+def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
+    """Combine's grid, with the last axis varying fastest.
+
+    alignEdges=1 puts the end points on the range edges; alignEdges=0 (Combine's
+    default) puts each point at the centre of one of `count` equal intervals.
+    """
     if not pois or len(set(pois)) != len(pois) or len(counts) != len(pois):
         raise ValueError('Distinct grid POIs and one count per axis are required')
     axes = []
     for name, count in zip(pois, counts, strict=True):
-        if name not in ranges or type(count) is not int or count < 2:
-            raise ValueError('Each aligned grid axis requires bounds and at least two points')
+        if name not in ranges or type(count) is not int or count < (2 if align_edges else 1):
+            raise ValueError('Each grid axis requires bounds and enough points')
         lo, hi = ranges[name]
         if not math.isfinite(lo+hi) or lo >= hi:
             raise ValueError('Grid bounds must be finite and increasing')
-        axes.append(np.linspace(lo, hi, count))
+        if align_edges:
+            axes.append(np.linspace(lo, hi, count))
+        else:
+            axes.append(lo + (np.arange(count)+.5)*((hi-lo)/count))
     size = math.prod(counts)
     last = size-1 if last is None else last
     if not 0 <= first <= last < size:

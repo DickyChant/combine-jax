@@ -11,15 +11,30 @@ from .graph import inspect_workspace
 from .root_io import open_workspace, load_root
 
 
+# Combine method name -> internal subcommand.
+METHODS = {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim'}
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="combine-jax")
+    parser = argparse.ArgumentParser(prog="combine-jax", description=(
+        'Run a Combine method on a JAX likelihood: combine-jax -M <Method> WORKSPACE [Combine options]. '
+        'The other subcommands are internal tools.'))
     argv = sys.argv[1:]
-    if '-M' in argv:
-        index = argv.index('-M')
-        methods = {'AsymptoticLimits': 'limit', 'MultiDimFit': 'multidim'}
-        if index+1 >= len(argv) or argv[index+1] not in methods:
-            parser.error('Implemented method dispatch: AsymptoticLimits and experimental Asimov MultiDimFit')
-        argv = [methods[argv[index+1]], *argv[:index], *argv[index+2:]]
+    method = None
+    for i, word in enumerate(argv):
+        if word in ('-M', '--method'):
+            if i+1 >= len(argv):
+                parser.error(word+' needs a method name')
+            method, argv = argv[i+1], argv[:i]+argv[i+2:]
+            break
+        if word.startswith(('-M=', '--method=')) or (word.startswith('-M') and len(word) > 2):
+            method = word.split('=', 1)[1] if '=' in word else word[2:]
+            argv = argv[:i]+argv[i+1:]
+            break
+    if method is not None:
+        if method not in METHODS:
+            parser.error(f'-M {method} is not implemented in combine-jax; available: '+', '.join(METHODS))
+        argv = [METHODS[method], *argv]
     commands = parser.add_subparsers(dest="command", required=True)
     from .workflow_cli import add_commands,run as run_workflow
     add_commands(commands)
