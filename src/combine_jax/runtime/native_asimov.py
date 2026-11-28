@@ -97,7 +97,9 @@ def generate(request_path, directory):
     if not poi:
         raise ValueError('Unknown POI '+config['poi'])
     current_pois = [p.GetName() for p in mc.GetParametersOfInterest()]
-    if multidim:
+    # As --redefineSignalPOIs in Combine: the requested POIs replace the workspace's; the other
+    # former POIs stay ordinary parameters (frozen if --freezeParameters names them).
+    if multidim or (config['poi'] in current_pois and len(current_pois) > 1):
         new_pois = R.RooArgSet()
         for poi_name in requested_pois:
             variable = ws.var(poi_name)
@@ -114,7 +116,7 @@ def generate(request_path, directory):
             nuisances.remove(new_pois)
             mc.SetNuisanceParameters(nuisances)
     elif current_pois != [config['poi']]:
-        raise ValueError('Requested POI must equal the single workspace POI: '+repr(current_pois))
+        raise ValueError('Requested POI is not a workspace POI: '+repr(current_pois))
     for name, limits in config['ranges'].items():
         variable = ws.var(name)
         if not variable:
