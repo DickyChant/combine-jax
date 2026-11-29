@@ -43,7 +43,7 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_pois, non_native
+    from .combine_args import add_input, add_pois, add_strategy, non_native
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
@@ -60,6 +60,7 @@ def add_limits_command(commands):
     parser.add_argument('--rRelAcc', type=float, default=.005)
     parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
+    add_strategy(parser)
     extra = non_native(parser)
     add_host_memory_option(extra)
     add_threads_option(extra)
@@ -77,6 +78,8 @@ def add_limits_command(commands):
 def request(args):
     from .combine_args import resolve_input
     resolve_input(args)
+    if args.cminDefaultMinimizerStrategy != 0:
+        raise ValueError('AsymptoticLimits implements --cminDefaultMinimizerStrategy 0 only')
     if args.run == 'expected' and not args.noFitAsimov:
         raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:

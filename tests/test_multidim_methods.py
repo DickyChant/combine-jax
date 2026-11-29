@@ -148,6 +148,32 @@ def test_multidim_cli_takes_combine_argument_names():
     assert config['impact_parameters'] == ['lumi'] and config['datacard'].endswith('card.txt')
 
 
+def test_minimizer_strategy_picks_the_edm_check():
+    import argparse
+    from combine_jax.runtime import options, multidim_options
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest='command')
+    multidim_options.add_multidim_command(commands)
+    options.add_limits_command(commands)
+    scan = ['multidim', 'a.root', '--redefineSignalPOIs', 'r', '--algo', 'singles', '-t', '-1', '--setParameters', 'r=1']
+    # Default 0, as Minuit2 strategy 0: the estimated EDM, with no Hessian.
+    assert multidim_options.request(parser.parse_args(scan))['edm_validation'] == 'estimated'
+    for strategy in ('1', '2'):
+        config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', strategy]))
+        assert config['edm_validation'] == 'exact_hessian'
+    config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '1',
+                                                              '--edm-validation', 'estimated']))
+    assert config['edm_validation'] == 'estimated'
+    config = multidim_options.request(parser.parse_args(scan+['--edm-validation', 'exact_hessian']))
+    assert config['edm_validation'] == 'exact_hessian'
+    with pytest.raises(SystemExit):
+        parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '3'])
+    limits = ['limits', 'a.root', '--redefineSignalPOIs', 'r', '--run', 'blind']
+    options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', '0']))
+    with pytest.raises(ValueError, match='Strategy 0 only'):
+        options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', '1']))
+
+
 def test_method_dispatch_uses_combine_method_names(monkeypatch, capsys):
     import sys
     from combine_jax import cli

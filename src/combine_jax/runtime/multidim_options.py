@@ -8,7 +8,7 @@ from ..progress_display import add_progress_options, progress_every
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_pois, non_native
+    from .combine_args import add_input, add_pois, add_strategy, non_native
     parser = commands.add_parser('multidim', help='MultiDimFit on Asimov data, as combine -M MultiDimFit -t -1')
     add_input(parser)
     add_pois(parser)
@@ -33,6 +33,7 @@ def add_multidim_command(commands):
     parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
                         help='Supported native convention: REMOVE_CONSTANT_ZERO_POINT=0 or 1')
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
+    add_strategy(parser)
     parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
     extra = non_native(parser)
@@ -40,8 +41,8 @@ def add_multidim_command(commands):
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
-    extra.add_argument('--edm-validation', choices=('estimated', 'exact_hessian'), default='exact_hessian',
-                       help='Exact final curvature checks EDM; both policies keep the 8 GiB guard')
+    extra.add_argument('--edm-validation', choices=('estimated', 'exact_hessian'),
+                       help='Overrides the EDM check chosen by --cminDefaultMinimizerStrategy')
     extra.add_argument('--global-edm-validation', choices=('estimated', 'exact_hessian'),
                        help='Explicit separate global-fit policy for models with unidentified POI directions')
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
@@ -69,7 +70,7 @@ def grid_counts(args, pois):
 
 def request(args):
     from ..methods.multidim import grid_points
-    from .combine_args import resolve_input
+    from .combine_args import edm_validation, resolve_input
     resolve_input(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
@@ -117,7 +118,7 @@ def request(args):
         cpu_threads=getattr(args, 'threads', None),
         float64=True, static_guard_gib=8., seed=args.seed, r_max=None,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
-        edm_validation=args.edm_validation, global_edm_validation=args.global_edm_validation,
+        edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         save_workspace=args.saveWorkspace,
         progress_every=progress_every(args))

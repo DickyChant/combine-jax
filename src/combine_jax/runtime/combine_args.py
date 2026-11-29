@@ -4,6 +4,9 @@ Combine takes the workspace or datacard as a positional argument or with
 -d/--datacard, and the POIs with --redefineSignalPOIs. Older combine-jax
 spellings (--workspace, --poi) stay accepted as aliases, so existing callers
 such as the inference jax backend keep working.
+
+--cminDefaultMinimizerStrategy picks the convergence check. combine-jax
+defaults to 0, where Combine defaults to 1.
 """
 from pathlib import Path
 
@@ -33,3 +36,17 @@ def resolve_input(args):
         raise ValueError('Give the workspace once: positionally or with -d/--datacard')
     args.workspace = given[0]
     return args.workspace
+
+
+def add_strategy(parser):
+    parser.add_argument('--cminDefaultMinimizerStrategy', type=int, choices=(0, 1, 2), default=0,
+                        help='0 (default here; Combine defaults to 1): stop on the optimizer\'s estimated EDM, '
+                             'with no Hessian, as Minuit2 strategy 0. 1 or 2: also check the EDM against the '
+                             'exact final Hessian')
+
+
+def edm_validation(args):
+    """The EDM check for --cminDefaultMinimizerStrategy, unless --edm-validation overrides it."""
+    if getattr(args, 'edm_validation', None):
+        return args.edm_validation
+    return 'estimated' if args.cminDefaultMinimizerStrategy == 0 else 'exact_hessian'

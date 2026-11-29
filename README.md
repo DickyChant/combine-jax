@@ -137,9 +137,16 @@ likelihood is defined. Invalid points remain explicit failures. Two-dimensional 
 separately; `--firstPoint` / `--lastPoint` partition the grid. Each conditional fit starts from the saved global
 minimum. Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
-map. The default EDM validation uses the exact final AD Hessian. Flat global POI
+map.
+
+`--cminDefaultMinimizerStrategy` picks the convergence check. combine-jax defaults to 0,
+where Combine defaults to 1. With 0 a fit stops on the optimizer's estimated EDM and no
+Hessian is computed, as in Minuit2 strategy 0. With 1 or 2 the EDM is also checked
+against the exact final AD Hessian, which costs at least one Hessian per fit.
+`--edm-validation` overrides the choice. With strategy 1 or 2, flat global POI
 directions require an explicit `--global-edm-validation estimated` choice and
-independent validation; that choice does not certify global covariance.
+independent validation; that choice does not certify global covariance. AsymptoticLimits
+implements strategy 0 only.
 
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
