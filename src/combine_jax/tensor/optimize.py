@@ -10,7 +10,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               gradient_tolerance=1e-6,armijo_roundoff_multiplier=8.,
               stopping_criterion='projected_gradient', edm_tolerance=1e-4,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
-              progress_every=0):
+              edm_directional_check=False, edm_curvature_function=None, edm_guard_patience=0,
+              progress_every=0, progress_parameters=None):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -40,10 +41,36 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     preventing all updates at an already-near-stationary restart. Positive
     curvature, the relative angle check, and the requirement for an actual
     update before EDM acceptance remain enforced. Default behavior is unchanged.
+    ``edm_directional_check`` additionally checks exact AD curvature along the
+    largest projected-gradient coordinate and normalized projected gradient
+    whenever estimated EDM would stop. A failure builds a bounded local hull
+    of exact nearby gradients to distinguish a clipping normal from tangent
+    descent. Sampled stationarity must pass the existing gradient tolerance
+    independently at two radii, with objective variation below the existing
+    EDM threshold and no negative tested smooth curvature. This is reported
+    separately: a finite gradient hull is not an exact Clarke certificate or
+    proof of a global minimum. Otherwise reset the full inverse search metric
+    and continue with a feasible hull direction and exact directional scale.
+    No template, likelihood derivative, precision or tolerance is changed.
+    ``edm_curvature_function``, when supplied, must evaluate the SAME objective
+    with an independently validated execution schedule. HVPs and local hull
+    samples use it; ordinary optimization values, gradients and line searches
+    keep ``function``. This permits sequential shape pullbacks for infrequent
+    guard work without changing the ordinary search-gradient schedule.
+    Positive ``edm_guard_patience`` bounds the guard, as Minuit bounds its
+    Hessian re-checks: a failed check counts as stalled when the NLL is not
+    lower than at the previous failed check by more than ``edm_tolerance``.
+    After that many consecutive stalled failures the fit stops with status 5
+    (EDM validation failed) at its current, lowest accepted point. It never
+    accepts EDM: the guard still decides convergence. Zero, the default,
+    repairs without limit (the original behavior).
     Positive ``progress_every`` sends a small record (iteration, NLL, EDM
-    estimate) to the host every that many iterations and once at the end,
-    through ``progress.emit``. Zero, the default, adds no callback.
-    The record is read-only: it never changes the fit.
+    estimate, guard state) to the host every that many iterations and once at
+    the end, through ``progress.emit``. Zero, the default, adds no callback.
+    The record is read-only: it never changes the fit. An optional
+    ``progress_parameters(x, arrays)`` adds its vector to each record as
+    ``parameters`` (for example the physical parameter values), so the host can
+    keep the fit path; without it records stay a few scalars.
     """
     import jax
     import jax.numpy as jnp
@@ -51,10 +78,18 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         raise ValueError('inverse_transpose_gather must be boolean and requires a positive inverse update block size')
     if type(rescale_small_secants) is not bool:
         raise ValueError('rescale_small_secants must be boolean')
+    if type(edm_directional_check) is not bool:
+        raise ValueError('edm_directional_check must be boolean')
+    if edm_curvature_function is not None and not callable(edm_curvature_function):
+        raise ValueError('edm_curvature_function must be callable or None')
     if type(inverse_update_block_size) is not int or inverse_update_block_size < 0:
         raise ValueError('inverse_update_block_size must be a nonnegative integer')
+    if type(edm_guard_patience) is not int or edm_guard_patience < 0:
+        raise ValueError('edm_guard_patience must be a nonnegative integer')
     if type(progress_every) is not int or progress_every < 0:
         raise ValueError('progress_every must be a nonnegative integer')
+    if progress_parameters is not None and not callable(progress_parameters):
+        raise ValueError('progress_parameters must be callable or None')
     if type(max_iterations) is not int or max_iterations < 0:
         raise ValueError('max_iterations must be a nonnegative integer')
     if type(max_linesearch) is not int or max_linesearch < 1:
@@ -68,6 +103,10 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     if isinstance(armijo_roundoff_multiplier,bool) or not math.isfinite(armijo_roundoff_multiplier) or armijo_roundoff_multiplier<0:
         raise ValueError('armijo_roundoff_multiplier must be finite and nonnegative')
     vg = jax.value_and_grad(function)
+    curvature_gradient = jax.grad(edm_curvature_function or function)
+    from .gradient_bundle import make_local_gradient_hull
+    local_hull = make_local_gradient_hull(jax.value_and_grad(edm_curvature_function or function),
+        gradient_tolerance=gradient_tolerance, edm_tolerance=edm_tolerance)
 
     def optimize(initial, arrays, lower, upper, initial_inverse=None,
                  initial_inverse_uncertainty=1., iteration_budget=None, progress_offset=0):
@@ -103,11 +142,33 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                      gradient_evaluations=jnp.int32(1), line_search_evaluations=jnp.int32(0),
                      resets=jnp.int32(0), skipped_updates=jnp.int32(0),
                      inverse_uncertainty=jnp.float64(initial_inverse_uncertainty),
+                     edm_directional_checks=jnp.int32(0), edm_metric_repairs=jnp.int32(0),
+                     edm_stalled_repairs=jnp.int32(0), edm_repair_reference=jnp.float64(jnp.inf),
+                     edm_directional_validated=jnp.array(False),
+                     edm_directional_max=jnp.float64(jnp.nan),
+                     edm_guard_validated=jnp.array(False),
+                     edm_bundle_checks=jnp.int32(0),edm_bundle_evaluations=jnp.int32(0),
+                     edm_bundle_hvps=jnp.int32(0),edm_bundle_validated=jnp.array(False),
+                     edm_bundle_secant_updates=jnp.int32(0),
+                     edm_bundle_norm=jnp.float64(jnp.nan),edm_bundle_gap=jnp.float64(jnp.nan),
+                     edm_bundle_radius=jnp.float64(jnp.nan),edm_bundle_variation=jnp.float64(jnp.nan),
+                     edm_bundle_qp_solved=jnp.array(False),edm_bundle_radii_checked=jnp.int32(0),
+                     edm_bundle_gap_tolerance=jnp.float64(jnp.nan),
+                     edm_bundle_directional_max=jnp.float64(jnp.nan),
+                     edm_bundle_gradient_ratio=jnp.float64(jnp.nan),
+                     guard_direction=jnp.zeros_like(initial),guard_direction_active=jnp.array(False),
+                     edm_first_repair_iteration=jnp.int32(-1),
+                     edm_first_repair_coordinate=jnp.int32(-1),
+                     edm_first_repair_value=jnp.float64(jnp.nan),
+                     edm_first_repair_gradient=jnp.float64(jnp.nan),
+                     edm_first_repair_curvature=jnp.float64(jnp.nan),
+                     edm_first_repair_estimated=jnp.float64(jnp.nan),
+                     edm_first_repair_inverse_rayleigh=jnp.float64(jnp.nan),
                      roundoff_accepts=jnp.int32(0),maximum_roundoff_allowance=jnp.float64(0.),
                      line_ok=jnp.array(True),
                      finite=jnp.isfinite(value) & jnp.all(jnp.isfinite(gradient)) & jnp.all(jnp.isfinite(seed_inverse)))
 
-        def converged(s):
+        def estimated_converged(s):
             pg = projected(s['x'], s['gradient'])
             if stopping_criterion == 'projected_gradient':
                 return jnp.max(jnp.abs(pg), initial=0.) <= gradient_tolerance
@@ -115,10 +176,22 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.)
             return jnp.all(pg == 0.) | (updated & jnp.isfinite(edm) & (edm >= 0.) & (edm < edm_tolerance))
 
-        def condition(s):
-            return valid_initial & (s['iteration'] < budget) & s['line_ok'] & s['finite'] & ~converged(s)
+        def converged(s):
+            answer = estimated_converged(s)
+            if edm_directional_check and stopping_criterion == 'edm' and n:
+                answer &= s['edm_guard_validated'] | jnp.all(projected(s['x'], s['gradient']) == 0.)
+            return answer
 
-        def body(s):
+        def guard_stalled(s):
+            if not (edm_guard_patience and edm_directional_check and stopping_criterion == 'edm' and n):
+                return jnp.array(False)
+            return s['edm_stalled_repairs'] >= edm_guard_patience
+
+        def condition(s):
+            return (valid_initial & (s['iteration'] < budget) & s['line_ok'] & s['finite']
+                    & ~converged(s) & ~guard_stalled(s))
+
+        def step(s):
             x, g = s['x'], s['gradient']
             pg = projected(x, g)
             blocked = blocked_coordinates(x, g)
@@ -129,6 +202,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             else:
                 metric = jnp.where(blocked[:, None] | blocked[None, :], identity, s['inverse'])
                 p = -metric @ pg
+            p = jnp.where(s['guard_direction_active'], s['guard_direction'], p)
             eps = 32 * jnp.finfo(initial.dtype).eps * (1 + jnp.abs(x))
             p = jnp.where(((x <= lower + eps) & (p < 0)) | ((x >= upper - eps) & (p > 0)), 0., p)
             descent = jnp.dot(g, p) < 0
@@ -196,7 +270,10 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 previous_uncertainty = jnp.where(descent, uncertainty, 1.)
                 uncertainty = jnp.where(adequate, .5*(previous_uncertainty+relative_change), previous_uncertainty)
             accepted = line['accepted'].astype(jnp.int32)
-            return dict(x=candidate, value=newvalue, gradient=newgradient, inverse=inverse,
+            return dict(s, x=candidate, value=newvalue, gradient=newgradient, inverse=inverse,
+                        edm_directional_validated=jnp.array(False),
+                        edm_guard_validated=jnp.array(False),edm_bundle_validated=jnp.array(False),
+                        guard_direction_active=jnp.array(False),
                         iteration=s['iteration']+1,
                         function_evaluations=s['function_evaluations']+line['evaluations']+accepted,
                         gradient_evaluations=s['gradient_evaluations']+accepted,
@@ -209,20 +286,150 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                         line_ok=line['accepted'], finite=jnp.isfinite(newvalue)
                         & jnp.all(jnp.isfinite(newgradient)) & finite_inverse)
 
+        def check_directional(s):
+            pg = projected(s['x'], s['gradient'])
+            index = jnp.argmax(jnp.abs(pg)).astype(jnp.int32)
+            directions = jnp.stack((jax.nn.one_hot(index, n, dtype=initial.dtype),
+                                    pg / jnp.linalg.norm(pg)))
+            # Stream two products through one HVP graph; retain no Hessian or
+            # persistent gradient tape and never transfer fit state to the host.
+            def curvature(direction):
+                product = jax.jvp(lambda x: curvature_gradient(x, arrays), (s['x'],), (direction,))[1]
+                return jnp.dot(direction, product)
+            h = jax.lax.map(curvature, directions)
+            slopes = directions @ pg
+            valid = jnp.isfinite(h) & (h > 0.)
+            decreases = jnp.where(valid, .5 * slopes**2 / h, jnp.inf)
+            passed = jnp.all(jnp.isfinite(decreases) & (decreases < edm_tolerance))
+            worst = jnp.argmax(decreases)
+            direction = directions[worst]
+            first = (s['edm_metric_repairs'] == 0) & ~passed
+            checked = dict(s,
+                edm_directional_checks=s['edm_directional_checks'] + 1,
+                edm_directional_validated=passed,
+                edm_directional_max=jnp.max(decreases),
+                edm_first_repair_iteration=jnp.where(first, s['iteration'], s['edm_first_repair_iteration']),
+                edm_first_repair_coordinate=jnp.where(first, index, s['edm_first_repair_coordinate']),
+                edm_first_repair_value=jnp.where(first, s['value'], s['edm_first_repair_value']),
+                edm_first_repair_gradient=jnp.where(first, slopes[worst], s['edm_first_repair_gradient']),
+                edm_first_repair_curvature=jnp.where(first, h[worst], s['edm_first_repair_curvature']),
+                edm_first_repair_estimated=jnp.where(first,
+                    .5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty']),
+                    s['edm_first_repair_estimated']),
+                edm_first_repair_inverse_rayleigh=jnp.where(first,
+                    jnp.dot(direction, s['inverse']@direction), s['edm_first_repair_inverse_rayleigh']))
+            checked = dict(checked,edm_guard_validated=passed)
+            def repair(t):
+                from .bfgs_update import reset_directional_inverse
+                bundle=local_hull(t['x'],t['value'],t['gradient'],arrays,lower,upper)
+                # A small unscaled sample gradient alone cannot certify a
+                # flat smooth direction. Check its exact directional curvature
+                # too, and require an actual reduction from the raw score.
+                q=bundle['gradient']; qnorm=jnp.linalg.norm(q)
+                ratio=bundle['norm']/jnp.maximum(jnp.linalg.norm(pg),jnp.finfo(initial.dtype).tiny)
+                candidate_stationary=bundle['sampled_stationary']&(ratio<.5)&jnp.all(jnp.isfinite(h)&(h>=0.))
+                def bundle_curvature(_):
+                    unit=q/jnp.maximum(qnorm,jnp.finfo(initial.dtype).tiny)
+                    ds=jnp.stack((jax.nn.one_hot(jnp.argmax(jnp.abs(q)),n,dtype=initial.dtype),unit))
+                    hs=jax.lax.map(curvature,ds); gs=ds@q
+                    scores=jnp.where(jnp.isfinite(hs)&(hs>0.),.5*gs**2/hs,jnp.inf)
+                    return jnp.max(scores)
+                bundle_edm=jax.lax.cond(candidate_stationary&(qnorm>0.),bundle_curvature,
+                    lambda _:jnp.where(candidate_stationary,0.,jnp.inf),operand=None)
+                stationary=candidate_stationary&jnp.isfinite(bundle_edm)&(bundle_edm<edm_tolerance)
+                useful=jnp.all(jnp.isfinite(q))&(bundle['norm']>0.)&(jnp.dot(pg,q)>0.)
+                fallback=directions[worst]*slopes[worst]
+                q=jnp.where(useful,q,fallback)
+                norm=jnp.linalg.norm(q); unit=q/jnp.maximum(norm,jnp.finfo(initial.dtype).tiny)
+                tangent_h=jax.lax.cond(stationary,lambda _:jnp.float64(1.),
+                    lambda _:curvature(unit),operand=None)
+                search_h=jnp.where(jnp.isfinite(tangent_h)&(tangent_h>0.),tangent_h,1.)
+                metric=jax.lax.cond(stationary,lambda m:m,
+                    lambda m:reset_directional_inverse(m,unit,search_h,
+                        block_size=inverse_update_block_size or 128),t['inverse'])
+                # Local gradient jumps supply normal curvature that smooth
+                # HVPs omit, including while a tangent descent remains.
+                # Waiting for sampled stationarity leaves that curvature
+                # uncalibrated throughout the search. Calibrate along each
+                # jump by ||delta_g||^2/(delta_g.delta_x), retaining orthogonal
+                # search scales. This is not a covariance and does not replace
+                # the gradient or move the fitted point. Unsolved QPs may still
+                # propose a line-search direction, but never certify a stop.
+                from .bfgs_update import replace_directional_inverse
+                blocked=blocked_coordinates(t['x'],t['gradient'])
+                def secant(i,carry):
+                    metric,count=carry
+                    step=bundle['steps'][i];change=jnp.where(blocked,0.,bundle['changes'][i])
+                    ys=jnp.dot(step,change); norm_change=jnp.linalg.norm(change)
+                    adequate=bundle['valid_samples'][i]&jnp.isfinite(ys)&(ys>1e-18)&(
+                        ys>1e-12*jnp.linalg.norm(step)*norm_change)
+                    def update(_):
+                        new=replace_directional_inverse(metric,change/norm_change,
+                            norm_change**2/ys,block_size=inverse_update_block_size or 128)
+                        return new,count+1
+                    return jax.lax.cond(adequate,update,lambda _:carry,operand=None)
+                metric,secants=jax.lax.fori_loop(0,bundle['steps'].shape[0],secant,(metric,jnp.int32(0)))
+                uncertainty=jnp.where(stationary&(secants==0),t['inverse_uncertainty'],1.)
+                # No NLL descent beyond the tolerance since the previous
+                # failed check: the repair did not move the fit.
+                stalled=t['value']>t['edm_repair_reference']-edm_tolerance
+                stalled_repairs=jnp.where(stationary,0,jnp.where(stalled,t['edm_stalled_repairs']+1,0))
+                return dict(t,inverse=metric,
+                    edm_stalled_repairs=stalled_repairs.astype(jnp.int32),
+                    edm_repair_reference=jnp.where(stationary,jnp.inf,t['value']),
+                    inverse_uncertainty=uncertainty,
+                    edm_bundle_secant_updates=t['edm_bundle_secant_updates']+secants,
+                    edm_guard_validated=stationary,edm_bundle_validated=stationary,
+                    edm_bundle_checks=t['edm_bundle_checks']+1,
+                    edm_bundle_evaluations=t['edm_bundle_evaluations']+bundle['samples'],
+                    edm_bundle_hvps=t['edm_bundle_hvps']+(~stationary).astype(jnp.int32)
+                        +2*(candidate_stationary&(qnorm>0.)).astype(jnp.int32),
+                    edm_bundle_directional_max=bundle_edm,edm_bundle_gradient_ratio=ratio,
+                    edm_bundle_norm=bundle['norm'],edm_bundle_gap=bundle['gap'],
+                    edm_bundle_radius=bundle['radius'],edm_bundle_variation=bundle['variation'],
+                    edm_bundle_qp_solved=bundle['solved'],edm_bundle_radii_checked=bundle['radii_checked'],
+                    edm_bundle_gap_tolerance=bundle['gap_tolerance'],
+                    function_evaluations=t['function_evaluations']+bundle['samples'],
+                    gradient_evaluations=t['gradient_evaluations']+bundle['samples'],
+                    guard_direction=-q/search_h,guard_direction_active=~stationary,
+                    line_ok=t['line_ok']|stationary|useful,
+                    edm_metric_repairs=t['edm_metric_repairs']+((~stationary)|(secants>0)).astype(jnp.int32))
+            return jax.lax.cond(passed,lambda t:t,repair,checked)
+
         def progress_record(s, final, status=-1):
             # ``progress_offset`` keeps iteration counts increasing across
             # restarts of the same fit (exact-Hessian refinements).
             pg = projected(s['x'], s['gradient'])
-            return dict(iteration=s['iteration']+progress_offset, value=s['value'],
+            extra = {} if progress_parameters is None else dict(parameters=progress_parameters(s['x'], arrays))
+            return dict(extra, iteration=s['iteration']+progress_offset, value=s['value'],
                 edm=.5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty']),
                 max_gradient=jnp.max(jnp.abs(pg), initial=0.),
-                directional_edm=jnp.float64(jnp.nan), repairs=jnp.int32(0),
-                validating=jnp.array(False), active=condition(s),
+                directional_edm=s['edm_directional_max'], repairs=s['edm_metric_repairs'],
+                validating=estimated_converged(s) & ~converged(s), active=condition(s),
                 start=(s['iteration'] == 0) & (progress_offset == 0),
                 final=jnp.array(final), status=jnp.asarray(status, jnp.int32),
                 budget=jnp.asarray(budget, jnp.int64)+progress_offset,
                 tolerance=jnp.float64(edm_tolerance if stopping_criterion == 'edm' else gradient_tolerance),
                 edm_criterion=jnp.array(stopping_criterion == 'edm'))
+
+        def body(s):
+            if edm_directional_check and stopping_criterion == 'edm' and n:
+                # Keep one likelihood/HVP/hull graph for both guard sites.
+                # Phase 0 checks prospective convergence, then takes the usual
+                # step. Phase 1 checks a failed line search. This is the same
+                # evaluation order as two explicit check_directional calls,
+                # without duplicating their full-model compiler graphs.
+                def guard_phase(carry):
+                    phase,t=carry
+                    required=jnp.where(phase==0,estimated_converged(t),
+                                       ~t['line_ok']&t['finite'])
+                    t=jax.lax.cond(required,check_directional,lambda q:q,t)
+                    t=jax.lax.cond((phase==0)&~converged(t),step,lambda q:q,t)
+                    return phase+1,t
+                _,result=jax.lax.while_loop(lambda carry:carry[0]<2,
+                    guard_phase,(jnp.int32(0),s))
+                return result
+            return step(s)
 
         if progress_every:
             # A host callback inside the step loop changes how XLA compiles
@@ -238,12 +445,14 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         else:
             result = jax.lax.while_loop(condition, body, state)
         status = jnp.where(~valid_initial, 4, jnp.where(~result['finite'], 3,
-                 jnp.where(converged(result), 0, jnp.where(~result['line_ok'], 2, 1))))
+                 jnp.where(converged(result), 0, jnp.where(guard_stalled(result), 5,
+                 jnp.where(~result['line_ok'], 2, 1)))))
         if progress_every:
             from .progress import emit
             emit(jnp.array(True), progress_record(result, True, status))
         pg = projected(result['x'], result['gradient'])
         return dict(result, status=status, projected_gradient=pg,
+                    edm_hvp_evaluations=2*result['edm_directional_checks']+result['edm_bundle_hvps'],
                     estimated_edm=.5*jnp.dot(pg, result['inverse']@pg),
                     corrected_estimated_edm=.5*jnp.dot(pg, result['inverse']@pg)*(1+3*result['inverse_uncertainty']))
 

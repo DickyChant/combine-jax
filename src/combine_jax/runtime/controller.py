@@ -112,7 +112,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     output.parent.mkdir(parents=True,exist_ok=True)
     save_json(sidecar,report)
     environment = dict(os.environ)
-    environment.update(JAX_ENABLE_X64='true',JAX_PLATFORMS='cuda' if args.backend=='gpu' else 'cpu',
+    # cuda stays the default platform; progress records need the host CPU platform too.
+    environment.update(JAX_ENABLE_X64='true',JAX_PLATFORMS='cuda,cpu' if args.backend=='gpu' else 'cpu',
                        XLA_PYTHON_CLIENT_PREALLOCATE='false')
     if args.backend == 'cpu' and config.get('cpu_threads') is not None:
         environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
@@ -146,7 +147,12 @@ def run_limits(args, *, method='AsymptoticLimits'):
         if config.get('progress_every'):
             from .progress_follow import ProgressFollower
             fit_environment = dict(environment, COMBINE_JAX_PROGRESS=str(workdir/'progress.jsonl'))
-            follow = ProgressFollower(workdir/'progress.jsonl', lanes=args.show_progress == 'lanes',
+            recorder = None
+            if getattr(args, 'save_fit_path', None):
+                from ..fit_path import FitPath
+                recorder = FitPath()
+            follow = ProgressFollower(workdir/'progress.jsonl', show=bool(args.show_progress), recorder=recorder,
+                lanes=args.show_progress == 'lanes',
                 total=1+len(config['points']) if config.get('algo') == 'grid' else None)
         try:
             run('fit',lcg+['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',str(config_path),
@@ -155,6 +161,12 @@ def run_limits(args, *, method='AsymptoticLimits'):
         finally:
             if follow:
                 follow.close()
+                # Saved for failed fits too: that is when the path is most useful.
+                if follow.recorder:
+                    from ..fit_path import model_parameter_names
+                    preparation = json.loads((workdir/'import/preparation.json').read_text())
+                    follow.recorder.parameter_names = model_parameter_names(preparation['model'])
+                    follow.recorder.save(args.save_fit_path)
         fit = json.loads((workdir/'fit.json').read_text())
         if not fit['all_fits_converged']:
             raise RuntimeError('Failed profile fit; refusing a successful ROOT output')

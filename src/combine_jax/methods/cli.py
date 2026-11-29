@@ -93,16 +93,24 @@ def run_limit(args):
         validate_expected_model(model, poi, run=args.run, no_fit_asimov=args.noFitAsimov)
         from ..progress_display import ProgressDisplay, progress_every
         from ..tensor.progress import sink
-        display = ProgressDisplay(lanes=args.show_progress == 'lanes') if progress_every(args) else None
-        with sink(display.update) if display else contextlib.nullcontext():
+        display = ProgressDisplay(lanes=args.show_progress == 'lanes') if args.show_progress else None
+        recorder = None
+        if args.save_fit_path:
+            from ..fit_path import FitPath
+            recorder = FitPath(model.metadata['parameter_names'], forward=display.update if display else None)
+        receiver = recorder.update if recorder else display.update if display else None
+        with sink(receiver) if receiver else contextlib.nullcontext():
             try:
                 result = run_expected_model(model, poi, r_max=args.rMax,
                     options=LimitOptions(confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
                                          r_rel_accuracy=args.rRelAcc, strict_bounds=args.strictBounds),
-                    progress_every=progress_every(args))
+                    progress_every=progress_every(args), progress_path=recorder is not None)
             finally:
                 if display:
                     display.close()
+                # Saved for failed fits too: that is when the path is most useful.
+                if recorder:
+                    recorder.save(args.save_fit_path)
         report.update(result, model=str(model_path),
             model_sha256={n: digest(model_path/n) for n in ('model.json','arrays.npz')})
     except BaseException as exc:

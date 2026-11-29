@@ -10,6 +10,25 @@ import traceback
 from tensor_benchmark_common import Resources, provenance, save_json, sha
 
 
+def save_numeric_capture(path, capture, report, *, require_finite):
+    """Keep failed evaluations as evidence without accepting their timing/gate."""
+    import numpy as np
+    np.savez_compressed(path, **capture)
+    report.update(arrays=str(path), arrays_sha256=sha(path))
+    if require_finite:
+        invalid = {}
+        for name, value in capture.items():
+            if name == 'parameter_names':
+                continue
+            bad = ~np.isfinite(value)
+            if np.any(bad):
+                invalid[name] = dict(count=int(np.count_nonzero(bad)),
+                    first_indices=np.argwhere(bad)[:20].tolist())
+        if invalid:
+            report['nonfinite_capture'] = invalid
+            raise ValueError('Nonfinite numeric capture saved: ' + ', '.join(invalid))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path, required=True)
@@ -48,6 +67,8 @@ def main():
                         help='Retain or omit Hessian/covariance result matrices; calculation and convergence are unchanged')
     parser.add_argument('--fit-inverse-update-block-size', type=int, default=0,
                         help='Rows per dense BFGS update block; zero retains the original update')
+    parser.add_argument('--fit-inverse-transpose-gather',action='store_true',
+                        help='Experimental blocked inverse column gathers; requires a positive update block size')
     parser.add_argument('--compile-only', action='store_true',
                         help='Record compilation and static memory only; never execute the objective or fit')
     parser.add_argument('--fit-uncertainty-note',default='')
@@ -58,6 +79,8 @@ def main():
     args = parser.parse_args()
     if args.fit_inverse_update_block_size < 0 or (args.fit_inverse_update_block_size and args.operation != 'fit'):
         parser.error('--fit-inverse-update-block-size must be nonnegative and applies only to fit operations')
+    if args.fit_inverse_transpose_gather and (args.operation!='fit' or not args.fit_inverse_update_block_size):
+        parser.error('--fit-inverse-transpose-gather requires a fit with a positive update block size')
     if args.operation == 'limit':
         if not args.poi:
             parser.error('--operation limit requires --poi')
@@ -231,6 +254,7 @@ def main():
                                          covariance=args.fit_covariance=='full',
                                          return_matrices=args.fit_matrix_output=='full',
                                          inverse_update_block_size=args.fit_inverse_update_block_size,
+                                         inverse_transpose_gather=args.fit_inverse_transpose_gather,
                                          max_iterations=args.fit_max_iterations,
                                          stopping_criterion=args.fit_stopping_criterion,
                                          edm_tolerance=args.fit_edm_tolerance,edm_validation=args.fit_edm_validation)
@@ -238,6 +262,7 @@ def main():
             report['fit_options'] = dict(gradient_tolerance=1e-7, max_iterations=args.fit_max_iterations,
                 matrix_output=args.fit_matrix_output,
                 inverse_update_block_size=args.fit_inverse_update_block_size,
+                inverse_transpose_gather=args.fit_inverse_transpose_gather,
                 stopping_criterion=args.fit_stopping_criterion, edm_tolerance=args.fit_edm_tolerance,
                 edm_validation=args.fit_edm_validation,uncertainty_note=args.fit_uncertainty_note,
                 edm_estimator='BFGS EDM times (1+3*inverse_uncertainty), followed by exact-Hessian EDM verification/refinement when curvature is valid; no certificate for invalid curvature',
@@ -364,10 +389,8 @@ def main():
                 elif args.operation == 'hvp':
                     capture['directions']=directions
                     capture['hvps']=np.asarray([o[2][0] for o in outputs])
-            if args.operation not in ('fit','covariance_rows'):
-                assert all(np.isfinite(v).all() for k, v in capture.items() if k != 'parameter_names')
-            np.savez_compressed(numeric_path, **capture)
-            report.update(arrays=str(numeric_path), arrays_sha256=sha(numeric_path))
+            save_numeric_capture(numeric_path, capture, report,
+                require_finite=args.operation not in ('fit','covariance_rows'))
         assert 'ROOT' not in sys.modules
         assert all(sha(p) == h for p, h in report['sources'].items())
         report.update(status='measured_pending_validation', stage='complete', root_imported=False)

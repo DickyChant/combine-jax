@@ -108,7 +108,16 @@ def histogram_workspace(root):
         assert not total.redirectServers(root.RooArgSet(clone))
         assert root.addressof(total.getXVar())==root.addressof(clone)
         held.append(clone)
-    return w,held
+    # Hand Combine the workspace as it normally gets one: read from a file.
+    # CMSHistSum's copy constructor caches raw parameter pointers before
+    # RooWorkspace::import redirects the copy, so the in-memory workspace reads
+    # deleted temporaries: a crash or wrong native values. Reading rebuilds the
+    # cache from the workspace's own parameters and keeps the separate copies.
+    memory=root.TMemFile('alias_histograms.root','RECREATE');memory.WriteObject(w,'w')
+    read=memory.Get('w');held.extend([w,memory])
+    totals=[read.function('total_'+label) for label in ('a','b')]
+    assert len({root.addressof(t.getXVar()) for t in totals}|{root.addressof(read.var('alias_x'))})==3
+    return read,held
 
 
 def test_cloned_histogram_observables_full_tensor_native_gates(root):

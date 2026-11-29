@@ -42,6 +42,18 @@ def test_progress_is_read_only_and_throttled():
     assert final['edm'] == pytest.approx(result['corrected_estimated_edm'], rel=1e-12)
 
 
+def test_guarded_fit_with_repairs_is_unchanged():
+    def kinked(x, a):
+        return rosenbrock(x, a)+.5*jnp.abs(x[0]-1.)
+    options = dict(stopping_criterion='edm', edm_directional_check=True)
+    plain = jax.device_get(jax.jit(make_bfgs(kinked, **options))(*arguments(-1.2)))
+    result, records = collect(jax.jit(make_bfgs(kinked, progress_every=3, **options)), *arguments(-1.2))
+    np.testing.assert_array_equal(result['x'], plain['x'])
+    assert result['edm_metric_repairs'] > 0
+    assert records[-1]['repairs'] == result['edm_metric_repairs']
+    assert any(r['validating'] for r in records)
+
+
 def test_disabled_progress_adds_no_callback():
     trace = jax.make_jaxpr(make_bfgs(rosenbrock))(*arguments(-1.2))
     assert 'callback' not in str(trace)

@@ -203,6 +203,23 @@ def test_published_preset_contains_no_paths():
     assert all(x not in json.dumps(options) for x in ('/afs/','/eos/','/tmp/','private_tools'))
 
 
+@pytest.mark.parametrize('assignment,selected',[(None,'multi_slope'),('pdf_index=1','multi_c1')])
+def test_public_import_sets_multipdf_index_like_combine(multipdf_path,tmp_path,assignment,selected):
+    from combine_jax.tensor.bundle import TensorBundle
+    result=cli('import',multipdf_path,'--analysis','synthetic','--data','data_obs','--discrete','fixed',
+        *(['--set',assignment] if assignment else []),'-o',tmp_path/'model')
+    assert result.returncode==0,result.stdout+result.stderr
+    names=TensorBundle.load(tmp_path/'model').metadata['parameter_names']
+    other={'multi_slope':'multi_c1','multi_c1':'multi_slope'}[selected]
+    assert selected in names and other not in names
+
+
+def test_public_import_rejects_unknown_multipdf_index(multipdf_path,tmp_path):
+    result=cli('import',multipdf_path,'--analysis','synthetic','--data','data_obs','--discrete','fixed',
+        '--set','pdf_index=5','-o',tmp_path/'model')
+    assert result.returncode!=0 and 'Invalid category index: pdf_index' in result.stdout+result.stderr
+
+
 def test_public_density_compaction_is_default_and_byte_identical_at_26_points(multipdf_path,tmp_path):
     import jax
     from combine_jax.tensor.bundle import TensorBundle

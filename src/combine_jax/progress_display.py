@@ -150,12 +150,17 @@ def add_progress_options(parser):
                         help='Non-native: live fit progress (convergence bar; iteration bar when capped). '
                              '"lanes" shows one line per fit of a batch')
     parser.add_argument('--progress-every', type=int, default=10,
-                        help='Non-native: iterations between progress updates (with --show-progress)')
+                        help='Non-native: iterations between progress updates (with --show-progress '
+                             'or --save-fit-path)')
+    parser.add_argument('--save-fit-path', metavar='FILE',
+                        help='Non-native: save every fit\'s path (NLL, EDM, guard repairs and all parameter '
+                             'values at each progress update) to FILE (.npz); view it with '
+                             'python -m combine_jax.fit_path summary|plot FILE')
 
 
 def progress_every(args):
     """Iterations between updates requested on the command line; 0 means off."""
-    if not getattr(args, 'show_progress', None):
+    if not (getattr(args, 'show_progress', None) or getattr(args, 'save_fit_path', None)):
         return 0
     if args.progress_every < 1:
         raise ValueError('--progress-every must be positive')

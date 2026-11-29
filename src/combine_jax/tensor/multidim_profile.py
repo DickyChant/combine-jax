@@ -16,7 +16,8 @@ class MultiDimProfiler(ProfileCompiler):
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
                  compiler_memory_limit_gib=8., release_compile_cache=True,
                  compile_progress=None, fit_progress=None, defer_compile=False,
-                 edm_validation='estimated', global_edm_validation=None, progress_every=0):
+                 edm_validation='estimated', global_edm_validation=None, progress_every=0,
+                 progress_path=False):
         import jax
         import numpy as np
         from .model import make_model_function
@@ -76,7 +77,7 @@ class MultiDimProfiler(ProfileCompiler):
                            edm_tolerance=.002*.1*up,
                            edm_validation=global_edm_validation if not count else edm_validation,
                            column_batch_size=1, curvature_linearization='recompute',
-                           progress_every=progress_every)
+                           progress_every=progress_every, progress_path=progress_path)
             if self.discrete:
                 fit = make_discrete_fit_function(model, _full_function=function,
                     _channel_function=small, **options)

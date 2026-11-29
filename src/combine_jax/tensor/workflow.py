@@ -112,7 +112,7 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
     if not cache:jax.config.update('jax_enable_compilation_cache',False)
     options=dict(covariance=False,return_matrices=False,inverse_update_block_size=128,
         max_iterations=max_iterations,stopping_criterion='edm',edm_tolerance=1e-4,
-        edm_validation='estimated',gradient_tolerance=1e-7)
+        edm_validation='directional',gradient_tolerance=1e-7)
     if profiled:
         profile_options={k:v for k,v in options.items() if k!='covariance'}
         if discrete_mode=='native_batched':
@@ -126,7 +126,10 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
             function=make_discrete_fit_function(model,
                 _full_function=make_model_function(model,binned_gradient='structural'),**profile_options)
         union=model.arrays['discrete_profile__parameter_union'].copy()
-    else:function=make_fit_function(make_model_function(model,binned_gradient='structural'),**options)
+    else:function=make_fit_function(make_model_function(model,binned_gradient='structural'),
+        edm_curvature_function=make_model_function(model,binned_gradient='structural_sequential'),**options)
+    options['edm_curvature_gradient']='structural_sequential' if not profiled or discrete_mode=='native_batched' else 'same'
+    if not profiled:options['binned_gradient']='structural'
     report=dict(provenance(),status='started',dataset=selected,import_provenance=receipt,
         host_memory_setup=host_setup,
         model_sha256={n:sha(path/n) for n in ('model.json','arrays.npz')},
@@ -179,6 +182,7 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
             artifact=artifacts/(label+'.npz')
             np.savez_compressed(artifact,parameter_names=np.asarray(names),**result)
             row={n:result[n] for n in ('status','value','iteration','function_evaluations','gradient_evaluations','corrected_estimated_edm')}
+            row.update({n:v for n,v in result.items() if n.startswith(('edm_directional_','edm_first_repair_','edm_bundle_','edm_guard_')) or n in ('edm_metric_repairs','edm_hvp_evaluations')})
             row.update(task=label,fixed=fix,execution_s=elapsed,converged=int(result['status'])==0,
                 capture=str(artifact),capture_sha256=sha(artifact),deltaNLL=float(result['value'])-float(report['fits'][0]['value']) if report['fits'] else 0.,
                 deltaNLL_baseline_task='refit')

@@ -99,3 +99,46 @@ def blocked_bfgs_update(matrix, step, change, *, block_size=128,
     result, delta, magnitude, finite = jax.lax.fori_loop(0, (n+width-1)//width, body, initial)
     relative = delta/jnp.maximum(magnitude, jnp.finfo(matrix.dtype).tiny)
     return result, relative, finite
+
+
+def replace_directional_inverse(matrix, direction, curvature, *, block_size=128):
+    """Replace one inverse-metric direction, preserving its orthogonal subspace.
+
+    For a unit vector u, return P B P + uu.T / curvature, P=I-uu.T.
+    Positive B and curvature give a positive replacement. Row blocks avoid
+    another full-size outer-product temporary. This repairs a search metric;
+    it is neither a full inverse Hessian nor a reported covariance.
+    """
+    import jax
+    import jax.numpy as jnp
+    n = matrix.shape[0]
+    width = min(block_size or 128, n)
+    bu = matrix @ direction
+    coefficient = jnp.dot(direction, bu) + 1. / curvature
+    def body(i, result):
+        first = jnp.minimum(i * width, n - width)
+        u = jax.lax.dynamic_slice_in_dim(direction, first, width)
+        b = jax.lax.dynamic_slice_in_dim(bu, first, width)
+        old = jax.lax.dynamic_slice_in_dim(matrix, first, width)
+        row = old - u[:, None] * bu[None, :] - b[:, None] * direction[None, :]
+        row += coefficient * u[:, None] * direction[None, :]
+        return jax.lax.dynamic_update_slice_in_dim(result, row, first, axis=0)
+    return jax.lax.fori_loop(0, (n + width - 1) // width, body, matrix)
+
+
+def reset_directional_inverse(matrix, direction, curvature, *, block_size=128):
+    """Reset the full search metric; keep exact scale along a unit direction.
+
+    Return (I-uu.T)+uu.T/curvature in row blocks. Do not write I+(1/h-1)uu.T:
+    that loses tiny inverse curvature entirely when h is large.
+    """
+    import jax
+    import jax.numpy as jnp
+    n=matrix.shape[0]; width=min(block_size,n); columns=jnp.arange(n)
+    def body(i,result):
+        first=jnp.minimum(i*width,n-width); rows=first+jnp.arange(width)
+        u=jax.lax.dynamic_slice_in_dim(direction,first,width)
+        outer=u[:,None]*direction[None,:]
+        row=(rows[:,None]==columns[None,:]).astype(matrix.dtype)-outer+outer/curvature
+        return jax.lax.dynamic_update_slice_in_dim(result,row,first,axis=0)
+    return jax.lax.fori_loop(0,(n+width-1)//width,body,matrix)

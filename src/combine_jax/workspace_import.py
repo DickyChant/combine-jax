@@ -78,6 +78,13 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
             if not low<high:raise ValueError('Invalid range: '+name)
             var(name).setRange(low,high)
         for name,value in (parameters or {}).items():
+            # Combine's --setParameters also selects RooCategory states, e.g. MultiPdf indices.
+            category=None if w.var(name) else w.cat(name)
+            if category:
+                if value!=int(value) or not category.hasIndex(int(value)):
+                    raise ValueError('Invalid category index: '+name)
+                category.setIndex(int(value))
+                continue
             v=var(name)
             if not v.getMin()<=value<=v.getMax():raise ValueError('Assigned value outside bounds: '+name)
             v.setVal(value)

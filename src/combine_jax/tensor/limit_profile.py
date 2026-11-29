@@ -21,7 +21,7 @@ class LimitProfiler(ProfileCompiler):
                  global_up=None, global_start_fraction=.01,
                  compile_kinds=('global', 'conditional', 'unprofiled'),
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
-                 defer_compile=False, progress_every=0):
+                 defer_compile=False, progress_every=0, progress_path=False):
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -110,7 +110,8 @@ class LimitProfiler(ProfileCompiler):
             if name not in compile_kinds:
                 continue
             options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                edm_tolerance=.002*.1*up,edm_validation='estimated',progress_every=progress_every)
+                edm_tolerance=.002*.1*up,edm_validation='estimated',progress_every=progress_every,
+                progress_path=progress_path)
             if self.discrete:
                 from .discrete_fit import make_discrete_fit_function
                 discrete_fit=make_discrete_fit_function(model,_full_function=function,

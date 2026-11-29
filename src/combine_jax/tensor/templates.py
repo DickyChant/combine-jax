@@ -15,7 +15,7 @@ def smooth_step(theta,region,xp=np):
     return xp.where(xp.abs(theta)>=region,xp.where(theta>0,1.,-1.),polynomial)
 
 
-def morph_batch(mode,theta,buffers,xp=np,*,segment_sum=None):
+def morph_batch(mode,theta,buffers,xp=np,*,segment_sum=None,return_floor_input=False):
     if 'entry_morphs' in buffers:
         if segment_sum is None:
             if xp is not np:raise ValueError('Sparse morphs require a backend segment reduction')
@@ -36,8 +36,10 @@ def morph_batch(mode,theta,buffers,xp=np,*,segment_sum=None):
         bins=bins*(buffers['nominal_sum']/xp.sum(bins,axis=1))[:,None]
     elif mode not in ('linear','raw'):
         raise ValueError(f'Unknown CMSHistFunc mode {mode}')
+    floor_input=bins
     bins=xp.where(buffers['source_mask'],bins if mode=='raw' else xp.maximum(bins,1e-9),0.)
-    return xp.einsum('hbf,hf->hb',buffers['projection'],bins)+buffers['tail']
+    result=xp.einsum('hbf,hf->hb',buffers['projection'],bins)+buffers['tail']
+    return (result,floor_input) if return_floor_input else result
 
 
 def profile_solution(mean,error,observed,global_observed,lower,upper,xp=np,*,clip_to_bounds=False):
@@ -55,7 +57,7 @@ def profile_solution(mean,error,observed,global_observed,lower,upper,xp=np,*,cli
     return xp.where(valid,solution,xp.nan)
 
 
-def template_terms(histograms,scalar_values,arrays,xp=np):
+def template_terms(histograms,scalar_values,arrays,xp=np,*,return_floor_input=False):
     """All channels at once; no per-bin, per-process or per-profile Python loop."""
     process_mask=arrays['process_mask']
     values=xp.where(process_mask[:,:,None],histograms[arrays['histogram_indices']],0.)
@@ -76,7 +78,8 @@ def template_terms(histograms,scalar_values,arrays,xp=np):
     gaussian=xp.where(kinds==3,coefficients[:,:,None]*arrays['errors']*parameters,0.)
     shift=xp.sum(poisson+gaussian,axis=1)
     shift=shift+xp.where(kinds[:,0,:]==1,error*parameters[:,0,:],0.)
-    corrected=xp.maximum(total+shift,1e-9)
+    floor_input=total+shift
+    corrected=xp.maximum(floor_input,1e-9)
     corrected=xp.where(arrays['active_mask'],corrected,arrays['propagator_tail'])
     bins=xp.where(arrays['propagator_mode'][:,None],corrected,total)
     outer=xp.where(arrays['propagator_mode'],scalar_values[arrays['outer_indices']],1.)
@@ -89,7 +92,8 @@ def template_terms(histograms,scalar_values,arrays,xp=np):
     density=xp.where(weights==0,1.,intensity/expected[:,None])
     nll=-xp.sum(weights*xp.log(density),axis=1)+expected-observed-observed*(
         xp.log(expected)-xp.log(xp.where(observed>0,observed,1.)))
-    return nll,profiles,bins
+    result=(nll,profiles,bins)
+    return (*result,floor_input) if return_floor_input else result
 
 
 def _histogram_record(name,attrs,lookup,dynamic,constant):

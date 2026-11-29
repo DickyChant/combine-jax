@@ -69,7 +69,7 @@ def main(request_path, preparation_path, output):
             edm_validation=config['edm_validation'],
             global_edm_validation=config.get('global_edm_validation'),
             compile_progress=compile_progress, fit_progress=fit_progress,
-            progress_every=config.get('progress_every', 0))
+            progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         release_compilation_cache()
         driver.compile()

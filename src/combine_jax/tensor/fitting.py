@@ -33,7 +33,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       max_iterations=1000, max_linesearch=40, gradient_tolerance=1e-6,armijo_roundoff_multiplier=8.,
                       stopping_criterion='projected_gradient', edm_tolerance=1e-4, max_edm_refinements=3,
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
-                      rescale_small_secants=False, progress_every=0):
+                      rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
+                      progress_every=0, progress_path=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -60,6 +61,18 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     allowing XLA to eliminate quadratic-size unavailable-matrix placeholders.
     It changes neither minimization nor any requested curvature calculation;
     vector errors, convergence and curvature-status fields remain available.
+    ``edm_validation='directional'`` checks exact HVP curvature along the
+    largest projected-gradient coordinate and the projected-gradient direction
+    before accepting estimated EDM. A failed check also tests bounded local
+    gradient hulls for clipping surfaces, with the existing gradient tolerance
+    at two radii. Otherwise it resets the inverse search metric and continues
+    inside the same optimizer. Sampled stationarity is reported separately from
+    smooth curvature; neither is a global/covariance certificate. No full
+    Hessian is stored; check/repair/sample counters are in the result.
+    An optional ``edm_curvature_function`` is a separately scheduled evaluation
+    of the same physical objective for HVPs and local gradient-hull samples. It must be validated as
+    equivalent; the main objective/gradient and requested final Hessian keep
+    their original implementation.
     Optional ``inverse_update_block_size`` streams dense BFGS update temporaries;
     zero retains the original implementation and no convergence setting changes.
     ``rescale_small_secants`` is the optimizer's opt-in algebraically invariant
@@ -69,24 +82,36 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     ``curvature_linearization='recompute'`` rematerializes gradient intermediates
     for each Hessian column batch instead of retaining the linearization tape.
     It preserves exact AD curvature and all convergence thresholds.
-    ``progress_every`` is passed to the optimizer; see ``make_bfgs``.
+    ``edm_guard_patience`` (directional validation only) and ``progress_every``
+    are passed to the optimizer; see ``make_bfgs``. ``progress_path=True``
+    adds the physical values of all parameters to every progress record,
+    for ``combine_jax.fit_path``; it never changes the fit.
     """
     import jax
     import jax.numpy as jnp
     if type(covariance) is not bool:raise ValueError('covariance must be boolean')
     if type(return_matrices) is not bool:raise ValueError('return_matrices must be boolean')
+    if edm_curvature_function is not None and not callable(edm_curvature_function):
+        raise ValueError('edm_curvature_function must be callable or None')
     if type(max_edm_refinements) is not int or max_edm_refinements<0:
         raise ValueError('max_edm_refinements must be a nonnegative integer')
-    if edm_validation not in ('exact_hessian','estimated'):
-        raise ValueError('edm_validation must be exact_hessian or estimated')
+    if edm_validation not in ('exact_hessian','estimated','directional'):
+        raise ValueError('edm_validation must be exact_hessian, directional or estimated')
+    if type(progress_path) is not bool:raise ValueError('progress_path must be boolean')
 
     def objective(z, data):return function(physical_parameters(z,data['coordinates']),data['model'])
+    def guard_objective(z, data):
+        return edm_curvature_function(physical_parameters(z,data['coordinates']),data['model'])
     optimize=make_bfgs(objective,max_iterations=max_iterations,max_linesearch=max_linesearch,
         gradient_tolerance=gradient_tolerance,armijo_roundoff_multiplier=armijo_roundoff_multiplier,
         stopping_criterion=stopping_criterion,edm_tolerance=edm_tolerance,
         inverse_update_block_size=inverse_update_block_size,
         inverse_transpose_gather=inverse_transpose_gather,
-        rescale_small_secants=rescale_small_secants, progress_every=progress_every)
+        rescale_small_secants=rescale_small_secants,
+        edm_directional_check=edm_validation=='directional',
+        edm_curvature_function=guard_objective if edm_curvature_function is not None else None,
+        edm_guard_patience=edm_guard_patience,progress_every=progress_every,
+        progress_parameters=(lambda z,data:physical_parameters(z,data['coordinates'])) if progress_path else None)
     curvature=make_value_gradient_hessian(objective,column_batch_size=column_batch_size,
         linearization=curvature_linearization)
 

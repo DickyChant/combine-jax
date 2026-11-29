@@ -121,4 +121,4 @@ def request(args):
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         save_workspace=args.saveWorkspace,
-        progress_every=progress_every(args))
+        progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))

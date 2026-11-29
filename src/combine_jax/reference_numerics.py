@@ -13,4 +13,3 @@ def derivative_column(evaluate, point, index, step, low, high, *, bound_aware=Fa
             +16*(evaluate(point+3*shift)-center)-3*(evaluate(point+4*shift)-center))/(12*step)
     return (8*(evaluate(point+shift)-evaluate(point-shift))
             -(evaluate(point+2*shift)-evaluate(point-2*shift)))/(12*step)
-

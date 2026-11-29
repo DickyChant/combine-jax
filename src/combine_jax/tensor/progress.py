@@ -46,14 +46,20 @@ def _write_file(record):
     path = os.environ.get('COMBINE_JAX_PROGRESS')
     if not path:
         return
+    if 'parameters' in record:
+        record = dict(record, parameters=record['parameters'].tolist())
     with _file_lock, open(path, 'a') as stream:
         stream.write(json.dumps(record)+'\n')
 
 
 def deliver(record):
-    """Host side of ``emit``: convert to plain Python and pass to the sink."""
+    """Host side of ``emit``: convert to plain Python and pass to the sink.
+
+    A ``parameters`` vector (fit-path records) stays a numpy array.
+    """
     import numpy as np
-    record = {name: np.asarray(value).tolist() for name, value in record.items()}
+    record = {name: np.array(value) if name == 'parameters' else np.asarray(value).tolist()
+              for name, value in record.items()}
     record.update(_task or {})
     (_sinks[-1] if _sinks else _write_file)(record)
 

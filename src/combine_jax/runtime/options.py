@@ -102,4 +102,5 @@ def request(args):
         template_convention='v10_density', float64=True, static_guard_gib=8.,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         seed=args.seed, confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
-        r_rel_accuracy=args.rRelAcc, progress_every=progress_every(args))
+        r_rel_accuracy=args.rRelAcc, progress_every=progress_every(args),
+        progress_path=bool(getattr(args, 'save_fit_path', None)))
