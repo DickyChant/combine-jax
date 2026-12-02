@@ -176,10 +176,35 @@ model with those strengths folded is insufficient. The existing public
 and `limits` commands retain their provenance checks; HIG-specific preparation
 and limit validation are still in progress.
 
+## Input: workspace or text datacard
+
+`limits` and `multidim` read their input from `-d`/`--datacard`, as Combine: a file
+ending in `.root` is a workspace, any other file a text datacard, converted by the
+native CMSSW's `text2workspace.py` with Combine's command (the optional card of the
+channel-set check is `--check-datacard`):
+
+```bash
+text2workspace.py -m <mass> [--verbose <v-1>] [--for-fits] <card> -b -o <workdir>/model.root <--t2w-options>
+```
+
+`--verbose <v-1>` for `-v` above 1, `--for-fits` for `multidim`; `--t2w-options`
+(alias `--text2workspace`, Combine's name) is appended. The workspace is deleted when
+the command ends. A missing input and a failed conversion stop with Combine's messages
+(`File <path> does not exist`, `Failed to convert the input datacard ...`).
+
+| Combine | combine-jax |
+|---|---|
+| `-m` default 120 | 125 (`--mass` default) |
+| `.hlf` input (text mode) | not read |
+| `-v`: Combine's verbosity | the text2workspace verbosity only |
+| `--compile`, `--LoadLibrary`, `--keyword-value` | not available |
+| `text2workspace.py` in the caller's environment | in the native CMSSW environment (its `PATH`, `PYTHONPATH`): a physics model in `--t2w-options` must be importable there |
+| `--text2workspace` string read by the shell | `--t2w-options` split into words (`shlex`), no expansion |
+
 ## Blinded end-to-end limits
 
 ```bash
-combine-jax limits --workspace workspace.root --poi r_hhvv --mass 125 \
+combine-jax limits -d workspace.root --poi r_hhvv --mass 125 \
   --setParameters MX=4000 --freezeParameters MX \
   --run expected --noFitAsimov --backend gpu
 ```
@@ -252,11 +277,11 @@ require `--toys -1` and an explicit generation value for every POI. They do not
 read observed data or use a post-fit snapshot.
 
 ```bash
-combine-jax multidim --workspace workspace.root --poi r --toys -1 \
+combine-jax multidim -d workspace.root --poi r --toys -1 \
   --setParameters r=0 --setParameterRanges r=0,3 \
   --algo grid --gridPoints 4 --backend gpu
 
-combine-jax multidim --workspace workspace.root --poi r --toys -1 \
+combine-jax multidim -d workspace.root --poi r --toys -1 \
   --setParameters r=0 --setParameterRanges r=0,3 \
   --algo batch-impacts --parameters r,lumi,background_norm --backend gpu \
   --output impacts.root
