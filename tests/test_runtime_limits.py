@@ -13,7 +13,7 @@ from combine_jax.runtime.options import add_limits_command, request
 def parse(*extra):
     parser = argparse.ArgumentParser()
     add_limits_command(parser.add_subparsers(dest='command'))
-    return parser.parse_args(['limits','--workspace','workspace.root','--poi','r',*extra])
+    return parser.parse_args(['limits','-d','workspace.root','--poi','r',*extra])
 
 
 def test_public_cli_blinding_and_combine_options():
@@ -108,6 +108,8 @@ def test_failed_batch_fit_transfers_checkpoint_without_masking_failure(tmp_path,
         return dict(wall_seconds=0.)
 
     monkeypatch.setattr(controller, 'stage', stage)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path/'workspace.root').write_bytes(b'stand-in')
     args = parse('--runtime', str(prefix), '--workdir', str(workdir),
                  '--output', str(output), '--backend', 'cpu','--threads','2','--host-memory-limit-gib','30')
     with pytest.raises(RuntimeError, match='original fit failure'):
