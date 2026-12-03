@@ -4,6 +4,33 @@ import time
 from .profile_compiler import ProfileCompiler
 
 
+def make_seed_scale(function, free):
+    """Migrad's starting metric V0 = diag(1/g2) (MnSeedGenerator), as coordinate scales 1/sqrt(g2).
+
+    g2: central second differences of the NLL along each free parameter, step 0.1*scale within the
+    bounds (Minuit's Numerical2PGradientCalculator); without room for the step, or with g2 <= 0 or
+    not finite, a parameter keeps its scale. ``inputs`` rows: point, lower, upper, scale.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def evaluate(inputs, arrays):
+        point, lower, upper, scale = inputs
+        step = jnp.minimum(.1*scale, .5*jnp.minimum(point-lower, upper-point))[free]
+        usable = step > 0
+        step = jnp.where(usable, step, 1.)
+        center = function(point, arrays)
+
+        def pair(column):
+            index, h = column
+            shift = jnp.zeros_like(point).at[index].set(h)
+            return function(point+shift, arrays)+function(point-shift, arrays)
+        g2 = (jax.lax.map(pair, (jnp.asarray(free), step))-2*center)/step**2
+        seeded = jnp.where(usable & jnp.isfinite(g2) & (g2 > 0), 1/jnp.sqrt(g2), scale[free])
+        return scale.at[free].set(seeded)
+    return evaluate
+
+
 class MultiDimProfiler(ProfileCompiler):
     """Global fit and fixed-parameter profiles, without limit-specific bounds.
 
@@ -11,6 +38,8 @@ class MultiDimProfiler(ProfileCompiler):
     and impact fits do. Runtime coordinate indices let different nuisances share
     a single executable. Only the number of fixed parameters affects its shape.
     The full minimizer loop and the saved parameter vectors stay on the device.
+    Conditional fits start BFGS from Migrad's seed diag(1/g2), with g2 taken once
+    at the global minimum, at the first conditional fit (``make_seed_scale``).
     """
 
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
@@ -57,6 +86,15 @@ class MultiDimProfiler(ProfileCompiler):
         groups = [tuple(group) for group in conditional_parameters]
         for group in groups:
             self._check_parameters(group)
+        self.seed_scale = None
+        if groups:
+            seed = fit_coordinates(self.info)
+            scale = np.ones(len(self.names))
+            scale[seed['free_indices']] = seed['scale']
+            a = self.info.arrays
+            self._seed_inputs = jax.device_put(np.stack([a['initial'], a['lower'], a['upper'], scale]))
+            self._pending_compile['seed_scale'] = (jax.jit(make_seed_scale(function, seed['free_indices'])),
+                                                   self._seed_inputs)
         representatives = {len(group): group for group in groups}
         representatives[0] = ()
         if self.discrete:
@@ -147,6 +185,7 @@ class MultiDimProfiler(ProfileCompiler):
         self.global_point = result['values'][0]
         self.global_value = record['value']
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
+        self.seed_scale = None
         return record
 
     def profile(self, fixed):
@@ -163,11 +202,17 @@ class MultiDimProfiler(ProfileCompiler):
         c = jax.device_put(self._coordinate_template(fixed))
         indices = jnp.asarray([self.names.index(n) for n in fixed], dtype=jnp.int32)
         reference = self.global_point.at[indices].set(jnp.asarray(list(fixed.values())))[None, :]
-        free = c['free_indices'][0]
-        c = {**c, 'reference': reference,
-             'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-             'upper': (c['physical_upper']-reference[:, free])/c['scale']}
         arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices}
                   if self.discrete else self.arrays)
+        if self.seed_scale is None:
+            start = time.perf_counter()
+            self.seed_scale = jax.block_until_ready(
+                self.executables['seed_scale'](self._seed_inputs.at[0].set(self.global_point), arrays))
+            self.timings['seed_seconds'] = time.perf_counter()-start
+        free = c['free_indices'][0]
+        scale = self.seed_scale[free][None, :]
+        c = {**c, 'reference': reference, 'scale': scale,
+             'lower': (c['physical_lower']-reference[:, free])/scale,
+             'upper': (c['physical_upper']-reference[:, free])/scale}
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
