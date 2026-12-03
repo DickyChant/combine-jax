@@ -272,6 +272,12 @@ map. The default EDM validation uses the exact final AD Hessian. Flat global POI
 directions require an explicit `--global-edm-validation estimated` choice and
 independent validation; that choice does not certify global covariance.
 
+Conditional fits (grid points, profile intervals, impacts) start BFGS from Migrad's
+seed: the inverse of the diagonal second derivatives of the NLL at the global minimum
+(2n NLL evaluations for n free parameters, once per global fit). With this metric the
+estimated EDM check (`--edm-validation estimated`, as Minuit strategy 0) stops at the
+conditional minimum, as Migrad does.
+
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
 Asimov dataset. Native Combine can then start from that fit:
