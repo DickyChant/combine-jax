@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from .options import request
+from .options import request, input_path
 from .resources import process_group_memory, save_json, sha
 
 
@@ -84,7 +84,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
         from ..methods.asymptotic import LimitOptions
         LimitOptions(confidence_level=config['confidence_level'],
             r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'])
-    source = args.workspace.absolute()
+    source = input_path(args).absolute()
     if not source.exists():
         raise FileNotFoundError(f'File {source} does not exist')
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')

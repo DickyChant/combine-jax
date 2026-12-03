@@ -8,12 +8,15 @@ def add_commands(commands):
     from .runtime.cpu_threads import add_threads_option
     p=commands.add_parser('import',help='Import a selected workspace dataset into a neutral model directory')
     p.add_argument('workspace',type=Path);p.add_argument('-o','--output',type=Path,required=True)
-    p.add_argument('--data',required=True);p.add_argument('--analysis',choices=('hig23006','hhvv','blind','synthetic'),required=True)
+    p.add_argument('--data','--dataset','-D',required=True)
+    p.add_argument('--analysis',choices=('hig23006','hhvv','blind','synthetic'),required=True)
     p.add_argument('--dataset-kind',choices=('asimov','observed'))
     p.add_argument('--preset',choices=('hig23006-kl',))
-    p.add_argument('--workspace-name',default='w');p.add_argument('--snapshot');p.add_argument('--poi')
-    p.add_argument('--set',default='');p.add_argument('--freeze',default='');p.add_argument('--ranges',default='')
-    p.add_argument('--freeze-attributes',default='');p.add_argument('--mass',type=float)
+    p.add_argument('--workspace-name',default='w');p.add_argument('--snapshot','--snapshotName')
+    p.add_argument('--poi','--redefineSignalPOIs')
+    p.add_argument('--set','--setParameters',default='');p.add_argument('--freeze','--freezeParameters',default='')
+    p.add_argument('--ranges','--setParameterRanges',default='')
+    p.add_argument('--freeze-attributes',default='');p.add_argument('--mass','-m',type=float)
     p.add_argument('--X-rtd',action='append',default=[])
     p.add_argument('--discrete',choices=('fixed','profile'),default='fixed')
     p.add_argument('--discrete-profile-mode',choices=('independent','native-batched'),default='independent',
@@ -29,8 +32,9 @@ def add_commands(commands):
         add_threads_option(p)
         p.add_argument('model',type=Path);p.add_argument('-o','--output',type=Path,required=True)
         p.add_argument('--device',choices=('cpu','gpu'),default='cpu')
-        p.add_argument('--set',default='',help='Initial parameter assignments; use --freeze to fix them')
-        p.add_argument('--freeze',default='');p.add_argument('--cache',type=Path)
+        p.add_argument('--set','--setParameters',default='',
+            help='Initial parameter assignments; use --freeze to fix them')
+        p.add_argument('--freeze','--freezeParameters',default='');p.add_argument('--cache',type=Path)
         p.add_argument('--max-iterations',type=int,default=10000,
             help='Continuous iteration cap (default: 10000); EDM stopping threshold is unchanged')
         p.add_argument('--candidate-batch-size',type=int,default=4,

@@ -56,7 +56,8 @@ class MultiDimProfiler(ProfileCompiler):
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
                  compiler_memory_limit_gib=8., release_compile_cache=True,
                  compile_progress=None, fit_progress=None, defer_compile=False,
-                 edm_validation='estimated', global_edm_validation=None, progress_every=0):
+                 edm_validation='estimated', global_edm_validation=None, progress_every=0,
+                 minimizer_tolerance=.1):
         import jax
         import numpy as np
         from .model import make_model_function
@@ -122,7 +123,7 @@ class MultiDimProfiler(ProfileCompiler):
             # resets the requested global delta68 error definition to 0.5.
             up = .5
             options = dict(max_iterations=max_iterations, stopping_criterion='edm',
-                           edm_tolerance=.002*.1*up,
+                           edm_tolerance=.002*minimizer_tolerance*up,
                            edm_validation=global_edm_validation if not count else edm_validation,
                            column_batch_size=1, curvature_linearization='recompute',
                            progress_every=progress_every)

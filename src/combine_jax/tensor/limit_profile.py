@@ -21,7 +21,7 @@ class LimitProfiler(ProfileCompiler):
                  global_up=None, global_start_fraction=.01,
                  compile_kinds=('global', 'conditional', 'unprofiled'),
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
-                 defer_compile=False, progress_every=0):
+                 defer_compile=False, progress_every=0, minimizer_tolerance=.1, edm_validation='estimated'):
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -76,6 +76,8 @@ class LimitProfiler(ProfileCompiler):
             'conditional': jax.device_put({n: conditional[n][None, ...] for n in COORDINATE_FIELDS})}
         self.arrays = jax.device_put({n: a for n, a in model.arrays.items() if not n.startswith('parameter_info__')})
         self.discrete = 'discrete_profile' in model.metadata
+        if self.discrete and edm_validation == 'exact_hessian':
+            raise NotImplementedError('Inactive discrete-shape curvature cannot certify an exact full-space EDM')
         if self.discrete:
             union=model.arrays['discrete_profile__parameter_union']
             short=fit_coordinates(info,initial=point,fixed={n:float(v) for n,v,use in
@@ -110,7 +112,9 @@ class LimitProfiler(ProfileCompiler):
             if name not in compile_kinds:
                 continue
             options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                edm_tolerance=.002*.1*up,edm_validation='estimated',progress_every=progress_every)
+                # Migrad stops at EDM < 0.002*tolerance*Up (Combine's default tolerance 0.1).
+                edm_tolerance=.002*minimizer_tolerance*up,edm_validation=edm_validation,progress_every=progress_every,
+                column_batch_size=1,curvature_linearization='recompute')
             if self.discrete:
                 from .discrete_fit import make_discrete_fit_function
                 discrete_fit=make_discrete_fit_function(model,_full_function=function,
@@ -145,7 +149,7 @@ class LimitProfiler(ProfileCompiler):
     def _accept(self, result, kind, mu):
         jax = self._jax
         fields = ('status', 'value', 'iteration', 'function_evaluations',
-                  'gradient_evaluations', 'corrected_estimated_edm')
+                  'gradient_evaluations', 'corrected_estimated_edm', 'hessian_evaluations')
         if self.discrete:
             fields+=('discrete_iteration','discrete_delta','candidate_failures','continuous_fits','short_fits')
         summary = {k: v.item() for k, v in jax.device_get({k: result[k][0] for k in fields}).items()}

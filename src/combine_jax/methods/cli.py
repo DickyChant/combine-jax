@@ -29,7 +29,7 @@ def add_limit_command(commands):
     parser.add_argument('--strictBounds', action='store_true')
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--freezeParameters', default='')
-    parser.add_argument('--mass', type=float)
+    parser.add_argument('--mass', '-m', type=float)
     parser.add_argument('--template-convention',choices=('v10_density','native'),
                         help='Workspace import convention (default: v10_density); native preserves installed-stack behavior')
     parser.add_argument('--backend', choices=('cpu', 'gpu'), default='cpu')

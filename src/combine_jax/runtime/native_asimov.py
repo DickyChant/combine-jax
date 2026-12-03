@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -17,6 +18,13 @@ def digest(path):
         for block in iter(lambda: stream.read(8*1024**2), b''):
             result.update(block)
     return result.hexdigest()
+
+
+def matches(pattern, variables, nuisances):
+    """Combine's rgx{regex}: the nuisance parameters it matches in full; other patterns fnmatch the variables."""
+    if pattern.startswith('rgx{') and pattern.endswith('}'):
+        return [name for name in nuisances if re.fullmatch(pattern[4:-1], name)]
+    return [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
 
 
 def discrete_snapshot(workspace):
@@ -129,11 +137,12 @@ def generate(request_path, directory):
         variable.setVal(value)
     variables = {v.GetName(): v for v in ws.allVars()}
     frozen = set()
+    nuisances = [v.GetName() for v in mc.GetNuisanceParameters() or ()]
     for pattern in config['freeze']:
-        matches = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
-        if not matches:
+        found = matches(pattern, variables, nuisances)
+        if not found and not pattern.startswith('rgx{'):  # Combine: an rgx{} matching nothing freezes nothing
             raise ValueError('Freeze pattern matches no variable: '+pattern)
-        frozen.update(matches)
+        frozen.update(found)
     for group in config['freeze_groups']:
         members = ws.set('group_'+group)
         if not members:
@@ -152,11 +161,8 @@ def generate(request_path, directory):
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
-    if multidim:
-        definitions = config.get('runtime_definitions', {})
-        if set(definitions)-{'REMOVE_CONSTANT_ZERO_POINT'} or any(v not in (0, 1) for v in definitions.values()):
-            raise ValueError('Unsupported MultiDimFit native runtime definitions')
-        flags.update(definitions)
+    # The MINIMIZER_* definitions do not enter the Asimov or the NLL evaluated here.
+    flags.update((k, v) for k, v in config['runtime_definitions'].items() if k == 'REMOVE_CONSTANT_ZERO_POINT')
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)

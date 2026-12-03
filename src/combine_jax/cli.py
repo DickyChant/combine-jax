@@ -11,15 +11,29 @@ from .graph import inspect_workspace
 from .root_io import open_workspace, load_root
 
 
+def method_argv(argv):
+    """Combine's ``-M/--method NAME`` as the subcommand: AsymptoticLimits runs ``limits``, or ``limit``
+    with ``--model`` or ``--workspace``; MultiDimFit runs ``multidim``. Without it argv is unchanged."""
+    for index, token in enumerate(argv):
+        option, equals, method = token.partition('=')
+        if option not in ('-M', '--method'):
+            continue
+        method = method if equals else ''.join(argv[index+1:index+2])
+        rest = argv[:index]+argv[index+(1 if equals else 2):]
+        if method == 'AsymptoticLimits':
+            return ['limit' if {'--model', '--workspace'} & {t.split('=')[0] for t in rest} else 'limits', *rest]
+        if method == 'MultiDimFit':
+            return ['multidim', *rest]
+        raise ValueError(f'-M {method}: implemented methods AsymptoticLimits and MultiDimFit (Asimov)')
+    return argv
+
+
 def main():
     parser = argparse.ArgumentParser(prog="combine-jax")
-    argv = sys.argv[1:]
-    if '-M' in argv:
-        index = argv.index('-M')
-        methods = {'AsymptoticLimits': 'limit', 'MultiDimFit': 'multidim'}
-        if index+1 >= len(argv) or argv[index+1] not in methods:
-            parser.error('Implemented method dispatch: AsymptoticLimits and experimental Asimov MultiDimFit')
-        argv = [methods[argv[index+1]], *argv[:index], *argv[index+2:]]
+    try:
+        argv = method_argv(sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     commands = parser.add_subparsers(dest="command", required=True)
     from .workflow_cli import add_commands,run as run_workflow
     add_commands(commands)

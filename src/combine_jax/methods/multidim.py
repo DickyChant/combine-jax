@@ -52,8 +52,8 @@ def scan(driver, pois, points, *, nll0):
     return rows
 
 
-def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_accuracy=1e-6):
-    """Profile interval (native Minos/robustFit Up, not a Hessian surrogate).
+def interval(driver, name, *, delta_nll=.5, fixed=None, relative_accuracy=1e-5, absolute_accuracy=1e-6):
+    """Profile interval (native Minos/robustFit Up, not a Hessian surrogate); ``fixed`` held in every fit.
 
     Bracket each side from the global estimate, respecting the imported bounds.
     Every conditional fit uses the same global start. Boundary truncation is
@@ -73,7 +73,7 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     target = driver.global_value+delta_nll
     trace = []
     def evaluate(value):
-        _, record = driver.profile({name: float(value)})
+        _, record = driver.profile({name: float(value), **(fixed or {})})
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
         return record['value']-target
     ends = []
@@ -107,8 +107,12 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
                 absolute_accuracy=absolute_accuracy, relative_accuracy=relative_accuracy)
 
 
-def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
-    """Many nuisance impacts sharing one global and one conditional executable."""
+def impacts(driver, poi, parameters, *, nll0, delta_nll=.5, fixed=None, save_inactive=True):
+    """Many nuisance impacts sharing one global and one conditional executable.
+
+    For the parameters other than the POI, ``fixed`` is held in the fits (Combine's --floatOtherPOIs 0:
+    the POI at its value) and ``save_inactive`` (--saveInactivePOI) keeps the POI in the rows.
+    """
     if len(set(parameters)) != len(parameters):
         raise ValueError('Duplicate impact parameters')
     if driver.global_point is None:
@@ -116,14 +120,15 @@ def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
     global_point = np.asarray(driver.global_point)
     output = {}
     for name in parameters:
-        names = [poi] if name == poi else [poi, name]
+        names = [poi] if name == poi else [poi, name] if save_inactive else [name]
+        held = {} if name == poi else fixed or {}
         ids = [driver.names.index(n) for n in names]
         common = dict(nll0=float(nll0), nll=driver.global_value-driver.initial_nll)
         rows = [dict(parameters={n: float(global_point[i]) for n, i in zip(names, ids)},
                      deltaNLL=0., quantile=-1., **common)]
-        error = interval(driver, name, delta_nll=delta_nll)
+        error = interval(driver, name, delta_nll=delta_nll, fixed=held)
         for side, quantile in [('lower', -.32 if name == poi else .32), ('upper', .32)]:
-            point, record = driver.profile({name: error[side]['value']})
+            point, record = driver.profile({name: error[side]['value'], **held})
             point = np.asarray(point)
             # Native doSingles/doImpact never assign deltaNLL_ after the global
             # row. Keep the actual profile NLL in the receipt, not this branch.

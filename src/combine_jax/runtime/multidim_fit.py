@@ -63,13 +63,16 @@ def main(request_path, preparation_path, output):
         save()
     driver = None
     try:
-        groups = [tuple(config['pois'])] if config['algo'] == 'grid' else [(n,) for n in config['impact_parameters']]
+        # Combine's --floatOtherPOIs 0: the POI fixed at its value in the fits of the other parameters.
+        poi, fixed = config['poi'], {} if config['float_other_pois'] else {config['poi']: config['signal_strength']}
+        groups = ([tuple(config['pois'])] if config['algo'] == 'grid' else
+                  [(n,) if n == poi else (n, *fixed) for n in config['impact_parameters']])
         driver = MultiDimProfiler(model, conditional_parameters=groups,
             compiler_memory_limit_gib=config['static_guard_gib'], defer_compile=True,
             edm_validation=config['edm_validation'],
             global_edm_validation=config.get('global_edm_validation'),
             compile_progress=compile_progress, fit_progress=fit_progress,
-            progress_every=config.get('progress_every', 0))
+            progress_every=config.get('progress_every', 0), minimizer_tolerance=config['minimizer_tolerance'])
         del model
         release_compilation_cache()
         driver.compile()
@@ -83,7 +86,8 @@ def main(request_path, preparation_path, output):
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:
                 raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
-            result = impacts(driver, config['poi'], config['impact_parameters'], nll0=nll0, delta_nll=delta)
+            result = impacts(driver, poi, config['impact_parameters'], nll0=nll0, delta_nll=delta, fixed=fixed,
+                             save_inactive=config['save_inactive_poi'])
             report['impact_results'] = result
             if config['algo'] != 'batch-impacts':
                 report['rows'] = next(iter(result.values()))['rows']
