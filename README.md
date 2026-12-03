@@ -201,6 +201,71 @@ the command ends. A missing input and a failed conversion stop with Combine's me
 | `text2workspace.py` in the caller's environment | in the native CMSSW environment (its `PATH`, `PYTHONPATH`): a physics model in `--t2w-options` must be importable there |
 | `--text2workspace` string read by the shell | `--t2w-options` split into words (`shlex`), no expansion |
 
+## Combine's command line
+
+`-M`/`--method` selects the command: `AsymptoticLimits` runs `limits` (`limit` when
+`--model` or `--workspace` is given), `MultiDimFit` runs `multidim`; any other method
+stops. The commands take Combine's option names, e.g. the UpperLimits and the
+PullsAndImpacts impact commands of CWS:
+
+```bash
+combine-jax -M AsymptoticLimits workspace.root --name Limits --mass 125.0 --seed 1 --toys -1 \
+  --run expected --noFitAsimov --redefineSignalPOIs r --setParameters r=1,kl=1 --freezeParameters kl \
+  --cminDefaultMinimizerType Minuit2 --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 0.1 \
+  --cminFallbackAlgo Minuit2,0:0.2 --X-rtd MINIMIZER_freezeDisassociatedParams \
+  --X-rtd REMOVE_CONSTANT_ZERO_POINT=1 --backend cpu
+
+combine-jax -M MultiDimFit workspace.root --algo impact --parameters lumi --floatOtherPOIs 1 \
+  --saveInactivePOI 1 --mass 125.0 --seed 1 --toys -1 --redefineSignalPOIs r --setParameters r=1,kl=1 \
+  --freezeParameters kl --setParameterRanges r=-1,5 --saveNLL --cminDefaultMinimizerType Minuit2 \
+  --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 0.1 --cminFallbackAlgo Minuit2,0:0.2 \
+  --X-rtd MINIMIZER_freezeDisassociatedParams --X-rtd REMOVE_CONSTANT_ZERO_POINT=1 \
+  --X-rtd TMCSO_AdaptivePseudoAsimov=0 --X-rtd TMCSO_PseudoAsimov=0 --backend cpu
+```
+
+| Combine | combine-jax |
+|---|---|
+| positional input, `-d`/`--datacard` | `limits`, `multidim`: positional or `-d`/`--datacard`, given once |
+| `--redefineSignalPOIs` | `--poi` |
+| `-P`/`--parameters`, repeatable | `multidim --parameters`, repeatable or a comma list; with `--algo grid` only the POIs of `--redefineSignalPOIs` |
+| `-t -1` | `multidim`: required; `limits`: accepted (expected limits only) |
+| `--cminDefaultMinimizerType Minuit2` | BFGS with Migrad's EDM stopping rule |
+| `--cminDefaultMinimizerStrategy 0` | the EDM from the BFGS metric (`multidim --edm-validation estimated`) |
+| `--cminDefaultMinimizerStrategy 1` (default) | the EDM from the exact Hessian at the end of each fit (`multidim --edm-validation exact_hessian`) |
+| `--cminDefaultMinimizerTolerance T` | the fits stop at EDM < 0.001 T, Migrad's 0.002 T Up with Up = 0.5 (default T = 0.1) |
+| `--cminFallbackAlgo` | recorded in the request, not run |
+| `--cminDiscreteMinTol 0.001` | the tolerance of `--discrete-policy profile` |
+| `--X-rtd REMOVE_CONSTANT_ZERO_POINT=0,1` | the NLL offset of the native stage (`nll0` of the `multidim` rows) |
+| `--X-rtd TMCSO_AdaptivePseudoAsimov=0`, `TMCSO_PseudoAsimov=0` | the native Asimov dataset |
+| `--X-rtd MINIMIZER_freezeDisassociatedParams`, `MINIMIZER_multiMin_hideConstants`, `MINIMIZER_multiMin_maskConstraints`, `MINIMIZER_multiMin_maskChannels=0,1,2` | accepted; the minimum does not depend on them |
+| `--X-rtd MINIMIZER_skipDiscreteIterations` | `--discrete-policy fixed`, unless `--discrete-policy reject` is given |
+| `--freezeParameters rgx{regex}` | `limits`, `multidim`: the nuisance parameters the regex matches in full; none matched freezes none |
+| `--floatOtherPOIs 0` | `multidim`: the POI fixed at its `--setParameters` value in the fits of the other parameters (`impact`, `batch-impacts`) |
+| `--saveInactivePOI 0` | `multidim`: the POI left out of the rows of the other parameters |
+| `--setParameters`, `--freezeParameters`, `--setParameterRanges` | `import`: `--set`, `--freeze`, `--ranges`; `fit`, `scan`: `--set`, `--freeze` |
+| `--snapshotName`, `--redefineSignalPOIs`, `-D`/`--dataset` | `import`: `--snapshot`, `--poi`, `--data` |
+| `-m` | `--mass` |
+
+Other values of these options and other Combine options stop the command with the
+option's name. Deviations from Combine:
+
+- The fits run BFGS, not Migrad; the EDM stopping rule is Migrad's. A failed fit stops
+  the command; `--cminFallbackAlgo` is not run.
+- `--cminDefaultMinimizerStrategy 2` stops; strategy 1 stops on profiled RooMultiPdf
+  indices (the Hessian of the unselected alternatives is zero).
+- `--floatOtherPOIs 0`: the global fit floats the POI; on the Asimov dataset its minimum
+  is at the generation value. `--floatOtherPOIs` and `--saveInactivePOI` default to 1,
+  Combine's default for `--algo impact`; `singles` and `grid` have no other POI.
+- `--cminDiscreteMinTol`: 0.001 only.
+- `--freezeParameters` of `limits` and `multidim`: a plain name is an `fnmatch` pattern
+  over all variables (Combine reads it literally). `import`, `fit` and `scan` read names
+  only, not `rgx{}`.
+- `-D`: a dataset name in the workspace (Combine also reads `file:workspace:dataset`).
+- `limit` (selected by `--model` or `--workspace`): `--datacard` is the importer's card,
+  not Combine's input.
+- An unknown name in `--setParameters` or `--freezeParameters` stops (Combine warns);
+  `--seed` default 0 (Combine 123456).
+
 ## Blinded end-to-end limits
 
 ```bash
