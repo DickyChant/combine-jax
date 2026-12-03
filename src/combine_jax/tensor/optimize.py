@@ -10,7 +10,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               gradient_tolerance=1e-6,armijo_roundoff_multiplier=8.,
               stopping_criterion='projected_gradient', edm_tolerance=1e-4,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
-              progress_every=0):
+              progress_every=0, seed_metric=False):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -22,6 +22,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     At least one accepted secant update is required before using the estimate,
     except at an exactly stationary point. This prevents accepting a small
     gradient solely because the initial identity metric has the wrong scale.
+    ``seed_metric`` declares the initial metric Migrad's seed diag(1/g2), g2 the
+    second derivatives of the objective (identity in coordinates scaled by
+    1/sqrt(g2)): the estimate then counts from iteration 0, as in Migrad.
     Feasible Armijo backtracking uses NLL-only trials; derivatives are evaluated
     at accepted points. The inverse BFGS approximation is a search metric, never
     a reported covariance. Equal-bound coordinates must be removed by the caller.
@@ -49,8 +52,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     import jax.numpy as jnp
     if type(inverse_transpose_gather) is not bool or (inverse_transpose_gather and not inverse_update_block_size):
         raise ValueError('inverse_transpose_gather must be boolean and requires a positive inverse update block size')
-    if type(rescale_small_secants) is not bool:
-        raise ValueError('rescale_small_secants must be boolean')
+    if type(rescale_small_secants) is not bool or type(seed_metric) is not bool:
+        raise ValueError('rescale_small_secants and seed_metric must be boolean')
     if type(inverse_update_block_size) is not int or inverse_update_block_size < 0:
         raise ValueError('inverse_update_block_size must be a nonnegative integer')
     if type(progress_every) is not int or progress_every < 0:
@@ -112,7 +115,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             if stopping_criterion == 'projected_gradient':
                 return jnp.max(jnp.abs(pg), initial=0.) <= gradient_tolerance
             edm = .5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty'])
-            updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.)
+            updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.) | seed_metric
             return jnp.all(pg == 0.) | (updated & jnp.isfinite(edm) & (edm >= 0.) & (edm < edm_tolerance))
 
         def condition(s):

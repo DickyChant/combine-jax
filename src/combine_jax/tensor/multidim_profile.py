@@ -31,6 +31,15 @@ def make_seed_scale(function, free):
     return evaluate
 
 
+def seeded(coordinates, reference, scale):
+    """One coordinate row around ``reference``, its free parameters scaled by the seed ``scale``."""
+    free = coordinates['free_indices'][0]
+    scale = scale[free][None, :]
+    return {**coordinates, 'reference': reference, 'scale': scale,
+            'lower': (coordinates['physical_lower']-reference[:, free])/scale,
+            'upper': (coordinates['physical_upper']-reference[:, free])/scale}
+
+
 class MultiDimProfiler(ProfileCompiler):
     """Global fit and fixed-parameter profiles, without limit-specific bounds.
 
@@ -38,8 +47,10 @@ class MultiDimProfiler(ProfileCompiler):
     and impact fits do. Runtime coordinate indices let different nuisances share
     a single executable. Only the number of fixed parameters affects its shape.
     The full minimizer loop and the saved parameter vectors stay on the device.
-    Conditional fits start BFGS from Migrad's seed diag(1/g2), with g2 taken once
-    at the global minimum, at the first conditional fit (``make_seed_scale``).
+    The fits start BFGS from Migrad's seed diag(1/g2) (``make_seed_scale``), so the
+    EDM counts from iteration 0: the global fit of a model without RooMultiPdf indices
+    with g2 at its start, the conditional fits with g2 at the global minimum (the start's
+    g2 when the global fit stayed there). Global fits with indices start from the identity.
     """
 
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
@@ -87,7 +98,7 @@ class MultiDimProfiler(ProfileCompiler):
         for group in groups:
             self._check_parameters(group)
         self.seed_scale = None
-        if groups:
+        if groups or not self.discrete:
             seed = fit_coordinates(self.info)
             scale = np.ones(len(self.names))
             scale[seed['free_indices']] = seed['scale']
@@ -123,7 +134,7 @@ class MultiDimProfiler(ProfileCompiler):
                         {n: a['discrete_fit__'+n] for n in COORDINATE_FIELDS}, a)
                     return {n: v[None, ...] for n, v in result.items()}
             else:
-                scan = make_profile_scan_function(function, **options)
+                scan = make_profile_scan_function(function, seed_metric=True, **options)
             key = 'global' if count == 0 else 'conditional_'+str(count)
             self._coordinates[key] = jax.device_put(coordinates)
             self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
@@ -179,13 +190,25 @@ class MultiDimProfiler(ProfileCompiler):
             raise RuntimeError('Nonconverged MultiDimFit profile: '+repr(record))
         return result, record
 
+    def _seed(self, point, arrays):
+        import jax
+        start = time.perf_counter()
+        scale = jax.block_until_ready(self.executables['seed_scale'](self._seed_inputs.at[0].set(point), arrays))
+        self.timings['seed_seconds'] = self.timings.get('seed_seconds', 0.)+time.perf_counter()-start
+        return scale
+
     def global_minimum(self):
         self.initial_nll = float(self.executables['objective'](self.initial, self.arrays))
-        result, record = self._fit('global', self._coordinates['global'], {}, self.arrays)
+        c = self._coordinates['global']
+        if not self.discrete:  # a fresh Migrad seeds at its start (MnSeedGenerator)
+            self.seed_scale = self._seed(self.initial, self.arrays)
+            c = seeded(c, c['reference'], self.seed_scale)
+        result, record = self._fit('global', c, {}, self.arrays)
         self.global_point = result['values'][0]
         self.global_value = record['value']
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
-        self.seed_scale = None
+        if self.discrete or record['iteration']:
+            self.seed_scale = None
         return record
 
     def profile(self, fixed):
@@ -205,14 +228,6 @@ class MultiDimProfiler(ProfileCompiler):
         arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices}
                   if self.discrete else self.arrays)
         if self.seed_scale is None:
-            start = time.perf_counter()
-            self.seed_scale = jax.block_until_ready(
-                self.executables['seed_scale'](self._seed_inputs.at[0].set(self.global_point), arrays))
-            self.timings['seed_seconds'] = time.perf_counter()-start
-        free = c['free_indices'][0]
-        scale = self.seed_scale[free][None, :]
-        c = {**c, 'reference': reference, 'scale': scale,
-             'lower': (c['physical_lower']-reference[:, free])/scale,
-             'upper': (c['physical_upper']-reference[:, free])/scale}
-        result, record = self._fit(key, c, fixed, arrays)
+            self.seed_scale = self._seed(self.global_point, arrays)
+        result, record = self._fit(key, seeded(c, reference, self.seed_scale), fixed, arrays)
         return result['values'][0], record
