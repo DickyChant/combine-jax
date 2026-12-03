@@ -7,6 +7,7 @@ import pytest
 from combine_jax.graph import Parameter
 from combine_jax.tensor.bundle import TensorBundle
 from combine_jax.tensor.parameter_info import pack_parameter_info, attach_parameter_info
+from combine_jax.tensor.fitting import make_fit_function
 from combine_jax.tensor.multidim_profile import MultiDimProfiler, make_seed_scale
 
 
@@ -64,8 +65,7 @@ def test_estimated_edm_impacts_move_r_to_the_conditional_minimum(monkeypatch, va
     nuisances = [f'theta_{i}' for i in range(n)]
     driver = MultiDimProfiler(model, conditional_parameters=[(name,) for name in nuisances],
                               edm_validation=validation)
-    driver.global_minimum()
-    assert driver.seed_scale is None  # computed at the first conditional fit
+    assert driver.global_minimum()['iteration'] == 0  # at its minimum: its seed serves the conditional fits
     errors, impacts = [], []
     for k, name in enumerate(nuisances, start=1):
         for shift in (-1., 1.):
@@ -84,12 +84,28 @@ def test_estimated_edm_impacts_move_r_to_the_conditional_minimum(monkeypatch, va
     assert all(e < .5*i for e, i in zip(errors, impacts) if i > .05)
 
 
-def test_no_seed_without_conditional_fits(monkeypatch):
+@pytest.mark.parametrize('objective, start, accepted', [
+    (lambda x, _: jnp.dot(x, x), 1e-12, True),  # at the minimum: EDM 4e-24
+    (lambda x, _: .5e-6*(x[0]-100.)**2, 0., False)])  # flat quadratic: EDM 0.02 from the seed, 2e-8 from the identity
+def test_seed_metric_accepts_a_start_at_the_minimum(objective, start, accepted):
+    scale = make_seed_scale(objective, np.arange(1))(jnp.array([[start], [-jnp.inf], [jnp.inf], [1.]]), {})
+    unbounded = jnp.full(1, jnp.inf)
+    coordinates = dict(reference=jnp.array([start]), free_indices=jnp.arange(1), scale=scale, lower=-unbounded,
+                       upper=unbounded, physical_lower=-unbounded, physical_upper=unbounded)
+    fit = make_fit_function(objective, covariance=False, stopping_criterion='edm', edm_validation='estimated',
+                            seed_metric=True)
+    result = jax.device_get(jax.jit(fit)(coordinates, {}))
+    assert result['status'] == 0 and (result['iteration'] == 0) == accepted and result['value'] < 1e-4
+
+
+def test_global_fit_starts_from_the_seed_at_its_start(monkeypatch):
+    """--algo none with only r floating, started 1e-9 from the minimum, as a stat-only Asimov fit."""
     from combine_jax.tensor import model as model_module
     covariance = correlated_covariance(3)
-    center = np.array([1., 0., 0., 0.])
-    model = gaussian_model(covariance, center, [0., 1., 1., 1.], [-1., -4., -4., -4.], [5., 4., 4., 4.])
-    monkeypatch.setattr(model_module, 'make_model_function', lambda *a, **k: quadratic)
-    driver = MultiDimProfiler(model, conditional_parameters=[])  # --algo none: the global fit only
-    driver.global_minimum()
-    assert 'seed_scale' not in driver.executables and 'seed_seconds' not in driver.timings
+    model = gaussian_model(covariance, [1., 0., 0., 0.], [0., 1., 1., 1.], [-1., 0., 0., 0.], [5., 0., 0., 0.])
+    monkeypatch.setattr(model_module, 'make_model_function',
+                        lambda *a, **k: lambda theta, arrays: quadratic(theta-1e-9, arrays))
+    driver = MultiDimProfiler(model, conditional_parameters=[])
+    record = driver.global_minimum()
+    assert record['status'] == 0 and record['iteration'] == 0 and 'seed_seconds' in driver.timings
+    np.testing.assert_allclose(np.asarray(driver.seed_scale)[0], np.sqrt(1/np.linalg.inv(covariance)[0, 0]), rtol=1e-6)
