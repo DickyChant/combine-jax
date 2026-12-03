@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -83,6 +84,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
         from ..methods.asymptotic import LimitOptions
         LimitOptions(confidence_level=config['confidence_level'],
             r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'])
+    source = args.workspace.absolute()
+    if not source.exists():
+        raise FileNotFoundError(f'File {source} does not exist')
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
     if not prefix:
         raise ValueError('Set DHI_COMBINE_JAX or use --runtime with scripts/setup_runtime.sh output')
@@ -105,6 +109,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
     else:
         workdir = Path(tempfile.mkdtemp(prefix='combine-jax-',dir=Path.cwd()))
     config_path = workdir/'request.json'
+    converted = workdir/'model.root'
     save_json(config_path,config)
     report = dict(status='running',request=config,runtime=runtime,workdir=str(workdir),stages={})
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -130,6 +135,21 @@ def run_limits(args, *, method='AsymptoticLimits'):
     try:
         # Fail a bad CUDA allocation before spending time generating/importing.
         run('device_check',lcg+['-m','combine_jax.runtime.fit','--verify',args.backend],environment)
+        if source.suffix != '.root':
+            # Combine.cc: a text datacard is converted by text2workspace.py, here the one of the native CMSSW
+            script, = Path(native).glob('bin/*/text2workspace.py')
+            command = [str(script), '-m', f"{config['mass']:f}",
+                       *(['--verbose', str(args.verbose-1)] if args.verbose > 1 else []),
+                       *(['--for-fits'] if multidim else []), str(source), '-b', '-o', str(converted),
+                       *shlex.split(args.text2workspace)]
+            config['workspace'] = str(converted)
+            save_json(config_path,config)
+            try:
+                run('text2workspace',['bash',str(module/'run_native.sh'),native,*command],environment)
+                converted.stat()
+            except (RuntimeError, OSError) as error:
+                raise RuntimeError('Failed to convert the input datacard from LandS to RooStats format. '
+                                   'The lines above probably contain more information about the error.') from error
         run('native_asimov',['bash',str(module/'run_native.sh'),native,
             str(module/'native_asimov.py'),str(config_path),str(workdir/'native')],environment)
         importer_env = {k:v for k,v in environment.items() if k in
@@ -213,4 +233,5 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 report['fit_checkpoint_error'] = repr(evidence_error)
         raise
     finally:
+        converted.unlink(missing_ok=True)
         save_json(sidecar,report)

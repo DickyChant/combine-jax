@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 
-from .options import assignments, ranges, add_host_memory_option, host_memory_limit_gib
+from .options import assignments, ranges, add_host_memory_option, add_input_options, host_memory_limit_gib
 from ..progress_display import add_progress_options, progress_every
 
 
@@ -11,8 +11,8 @@ def add_multidim_command(commands):
     parser = commands.add_parser('multidim', help='Asimov MultiDimFit grids and batched profile impacts')
     add_host_memory_option(parser)
     add_threads_option(parser)
-    parser.add_argument('--workspace', '-d', type=Path, required=True)
-    parser.add_argument('--datacard', type=Path)
+    add_input_options(parser)
+    parser.add_argument('--check-datacard', dest='datacard', type=Path)
     parser.add_argument('--poi', '--pois', '--redefineSignalPOIs', dest='poi', required=True)
     parser.add_argument('--algo', choices=('grid', 'singles', 'impact', 'batch-impacts'), required=True)
     parser.add_argument('--parameters', default='')

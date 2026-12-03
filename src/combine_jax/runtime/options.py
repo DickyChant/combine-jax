@@ -1,5 +1,6 @@
 """Strict Combine-style configuration for the expected-only public entrypoint."""
 import math
+from pathlib import Path
 
 from ..progress_display import add_progress_options, progress_every
 
@@ -15,6 +16,15 @@ def host_memory_limit_gib(value):
 def add_host_memory_option(parser):
     parser.add_argument('--host-memory-limit-gib', type=host_memory_limit_gib, default=11.,
         help='Host RSS guard in GiB (default: 11); independent of the 8 GiB compiler guard')
+
+
+def add_input_options(parser):
+    """Combine's input: a workspace (.root) or a text datacard, converted by text2workspace.py."""
+    parser.add_argument('--datacard', '-d', dest='workspace', type=Path, required=True,
+                        help='Workspace (.root) or text datacard')
+    parser.add_argument('--t2w-options', '--text2workspace', dest='text2workspace', default='',
+                        help='Options appended to the text2workspace.py command')
+    parser.add_argument('--verbose', '-v', type=int, default=0, help='Above 1: text2workspace.py --verbose <v-1>')
 
 
 def assignments(text):
@@ -41,13 +51,12 @@ def ranges(text):
 
 
 def add_limits_command(commands):
-    from pathlib import Path
     from .cpu_threads import add_threads_option
     parser = commands.add_parser('limits', help='End-to-end blinded limits with standard Combine ROOT output')
     add_host_memory_option(parser)
     add_threads_option(parser)
-    parser.add_argument('--workspace', '-d', type=Path, required=True)
-    parser.add_argument('--datacard', type=Path, help='Optional additional channel-set check')
+    add_input_options(parser)
+    parser.add_argument('--check-datacard', dest='datacard', type=Path, help='Optional additional channel-set check')
     parser.add_argument('--poi', '--pois', '--redefineSignalPOIs', dest='poi', required=True)
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
