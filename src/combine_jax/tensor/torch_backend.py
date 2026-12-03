@@ -32,6 +32,14 @@ class _ArrayAPI:
                    'greater': 'gt', 'greater_equal': 'ge', 'power': 'pow'}
         return getattr(self.torch, aliases.get(name, name))
 
+    def where(self, condition, a, b):
+        # NumPy and JAX take a Python bool condition, such as the absent
+        # profile_clip of the Barlow-Beeston solution; PyTorch needs a tensor.
+        if not isinstance(condition, self.torch.Tensor):
+            like = next((v for v in (a, b) if isinstance(v, self.torch.Tensor)), None)
+            condition = self.torch.as_tensor(bool(condition), device=None if like is None else like.device)
+        return self.torch.where(condition, a, b)
+
     def sum(self, value, axis=None, keepdims=False):
         return self.torch.sum(value, dim=axis, keepdim=keepdims)
 

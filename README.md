@@ -368,6 +368,48 @@ internal `combine-jax limit --model BACKGROUND_MODEL --poi r --backend gpu --out
 tool and `-M AsymptoticLimits` retain their provenance checks; HIG-specific preparation
 and limit validation are still in progress.
 
+## PyTorch fits (experimental `torch` branch)
+
+`tensor/torch_backend.py` evaluates the imported likelihood in PyTorch, from the
+same buffers and equations as the JAX backend. On this branch,
+`tensor/torch_fit.py` also fits with it:
+- `torch.optim.LBFGS`, with a strong-Wolfe line search, minimizes in Minuit's
+  internal coordinates: a sine for two bounds, a square root for one.
+- After each L-BFGS round the fit computes the EDM with the exact autograd
+  Hessian and stops below Combine's default tolerance of 1e-4.
+- The covariance is the inverse of the exact Hessian in the physical parameters.
+
+It needs `pip install torch`.
+
+```bash
+text2workspace.py tests/cards/counting.txt -o counting.root
+python scripts/torch_fit.py counting.root --compare-jax
+python scripts/torch_fit.py counting.root --fix r=1 --device cuda:0
+```
+
+```text
+parameter         value       error
+bkg           -0.025422    0.940026
+lumi           0.000000    1.000000
+r              1.399354    0.906174
+NLL 0.002975960  EDM 1.3e-17  status 0 (converged)  13 L-BFGS iterations, 16 NLL evaluations, 1.07 s
+JAX: NLL 0.002992871 status 0, 2.17 s with compilation; NLL difference -1.69e-05, largest shift 0.005 sigma (r)
+```
+
+`tests/test_torch_fit.py` checks three things:
+- Gaussian fits, with and without active bounds, recover their exact minimum
+  and covariance.
+- A counting card and a shape card with Barlow-Beeston-lite bin statistics match
+  the JAX fit: NLLs within 1e-4, parameters within 0.03 sigma, covariance to 1e-8.
+- The same holds with a parameter fixed.
+
+`scripts/benchmark_tensor_torch.py` times NLL and gradient calls on a model saved
+by `combine-jax import`, eager or replayed as CUDA graphs.
+
+Each EDM check builds the full Hessian, one backward pass per free parameter, so
+the PyTorch fit suits models with up to a few hundred free parameters. It has no
+discrete-index profiling, scans, impacts or limits; those stay in JAX.
+
 ## Development
 
 ```bash
