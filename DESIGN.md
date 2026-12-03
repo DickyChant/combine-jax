@@ -1082,7 +1082,8 @@ This is a reference diagnostic, with no likelihood or optimizer modification.
 Device BFGS estimates EDM as half the projected-gradient quadratic form in its
 inverse search metric, corrected by `(1+3*inverse_uncertainty)`. The uncertainty
 starts at one and is updated from the relative matrix change. A nonstationary
-fit needs a secant update before this estimate can stop it. Smooth EDM fits
+fit needs a secant update before this estimate can stop it, unless its initial
+metric is Migrad's seed diag(1/g2) (`seed_metric`). Smooth EDM fits
 default to `edm_validation='exact_hessian'`: valid positive exact curvature
 checks the same EDM threshold, and an unmet threshold restarts BFGS on device
 with that inverse metric. Up to three refinements share the original iteration

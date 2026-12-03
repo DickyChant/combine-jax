@@ -278,6 +278,14 @@ seed: the inverse of the diagonal second derivatives of the NLL at the global mi
 estimated EDM check (`--edm-validation estimated`, as Minuit strategy 0) stops at the
 conditional minimum, as Migrad does.
 
+The fits stop when the EDM estimate times (1 + 3 Dcovar) is below the tolerance, as in
+Migrad. A fit that starts from Migrad's seed counts the estimate from iteration 0, so a
+fit that starts at its minimum stops there (e.g. the Asimov global fit with every
+nuisance frozen). The global fit of a model without RooMultiPdf indices starts from the
+seed taken at its start point (2n NLL evaluations, reused by the conditional fits when
+the global fit stays there). Fits that start from the identity metric (`limits`, `fit`,
+`scan`, models with RooMultiPdf indices) count the estimate after one secant update.
+
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
 Asimov dataset. Native Combine can then start from that fit:
