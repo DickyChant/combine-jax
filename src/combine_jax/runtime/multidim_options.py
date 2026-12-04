@@ -5,6 +5,9 @@ from pathlib import Path
 from .options import assignments, ranges, add_host_memory_option, host_memory_limit_gib
 from ..progress_display import add_progress_options, progress_every
 
+# methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
+IMPACT_METHODS = ('profile', 'batched', 'hesse')
+
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
@@ -48,6 +51,16 @@ def add_multidim_command(commands):
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
                        help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    extra.add_argument('--impact-method', choices=('auto',)+IMPACT_METHODS, default='auto',
+                       help='Impact and singles intervals: profile (sequential root search, as Combine), '
+                            'batched (all crossing searches as vmapped lanes of one device call, seeded '
+                            'from the global covariance), or hesse (from the global covariance, no '
+                            'conditional fits, as combineTool --approx hesse; impacts only). auto '
+                            '(default): batched for impact and batch-impacts unless RooMultiPdf indices '
+                            'are profiled, else profile; profile also if the global covariance is invalid')
+    extra.add_argument('--impact-batch', type=int,
+                       help='Lanes vmapped together by --impact-method batched: default 1 on cpu, where '
+                            'wider lanes ran slower, and 16 on gpu; halved if the memory guard trips')
     extra.add_argument('--output', type=Path, help='Output path (default: Combine file name)')
     extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
     extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
@@ -108,6 +121,20 @@ def request(args):
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
     if args.saveWorkspace and args.discrete_policy == 'profile':
         raise ValueError('--saveWorkspace does not yet record profiled RooMultiPdf choices')
+    impact_method_default = args.impact_method == 'auto'
+    if impact_method_default:
+        args.impact_method = ('batched' if args.algo in ('impact', 'batch-impacts')
+                              and args.discrete_policy != 'profile' else 'profile')
+    elif args.impact_method != 'profile':
+        if args.algo == 'grid' or (args.impact_method == 'hesse' and args.algo == 'singles'):
+            raise ValueError(f'--impact-method {args.impact_method} applies to '
+                             +('impacts' if args.impact_method == 'hesse' else 'impacts and singles'))
+        if args.discrete_policy == 'profile':
+            raise ValueError(f'--impact-method {args.impact_method} does not yet support --discrete-policy profile')
+    if args.impact_batch is None:
+        args.impact_batch = 1 if args.backend == 'cpu' else 16
+    if args.impact_batch < 1:
+        raise ValueError('--impact-batch must be positive')
     return dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
         workspace=str(args.workspace.resolve()), datacard=str(args.datacard.resolve()) if args.datacard else None,
         mass=args.mass, parameters=values, ranges=bounds, points=points, impact_parameters=parameters,
@@ -120,5 +147,6 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
-        save_workspace=args.saveWorkspace,
+        save_workspace=args.saveWorkspace, impact_method=args.impact_method, impact_method_default=impact_method_default,
+        impact_batch=args.impact_batch,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))

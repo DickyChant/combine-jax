@@ -37,6 +37,8 @@ options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).
 `--algo batch-impacts` is also non-native: it runs many impact fits in one job.
+`--impact-method auto|profile|batched|hesse` and `--impact-batch` choose how impacts are
+computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
 
 ## Install an isolated runtime
@@ -138,6 +140,38 @@ separately; `--firstPoint` / `--lastPoint` partition the grid. Each conditional 
 minimum. Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
 map.
+
+`--impact-method` (non-native) chooses how `impact`, `batch-impacts` and `singles`
+find each parameter's interval; the output files are the same for all three. The
+default, `auto`, is `batched` for `impact` and `batch-impacts` and `profile` otherwise
+(`singles`, `grid`, `--discrete-policy profile`); if the global covariance is not
+positive definite, `auto` falls back to `profile` and the JSON report records why.
+
+- `profile`: Combine's procedure. A sequential root search finds the
+  interval end on each side (DeltaNLL = 0.5, or the `--robustFit` threshold), one
+  conditional fit per probe, then refits each end.
+- `batched`: every (parameter, side) search is one lane of a single device
+  program, vmapped `--impact-batch` lanes at a time (default 1 on cpu, 16 on gpu). The exact
+  covariance at the global minimum predicts each crossing and gives every
+  conditional fit its starting point and initial BFGS metric. Newton steps on
+  sqrt(2 DeltaNLL), using the NLL derivative in the fixed parameter as the
+  profile slope, then reach the crossing, usually in 2 or 3 fits. A lane that
+  does not converge is redone with `profile`, and its JSON record says so.
+- `hesse` (impacts only): no conditional fits. Each impact is the linear
+  prediction from the global covariance, as combineTool's `-M Impacts --approx hesse`.
+  It is exact only for a quadratic NLL.
+
+`batched` and `hesse` do not yet support `--discrete-policy profile`. On cards of
+31 and 101 nuisances, `batched` impacts matched native Combine v10.3.3 to 0.008 and
+0.005 of the POI uncertainty, against 0.026 and 0.016 for `profile` with the default
+strategy 0, and its fit stage took 5.7 s instead of 131 s for 101 nuisances on one CPU.
+
+```bash
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
+  --setParameters r=0 --setParameterRanges r=0,3 \
+  --algo batch-impacts -P r,lumi,background_norm --impact-method batched \
+  --output impacts.root
+```
 
 `--cminDefaultMinimizerStrategy` picks the convergence check. combine-jax defaults to 0,
 where Combine defaults to 1. With 0 a fit stops on the optimizer's estimated EDM and no

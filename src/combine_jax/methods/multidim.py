@@ -114,28 +114,119 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
                 absolute_accuracy=absolute_accuracy, relative_accuracy=relative_accuracy)
 
 
-def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
-    """Many nuisance impacts sharing one global and one conditional executable."""
+IMPACT_METHODS = ('profile', 'batched', 'hesse')
+
+
+def impact_rows(driver, poi, name, lower, upper, *, nll0):
+    """The global row, then the parameter vectors at the lower and upper interval ends."""
+    names = [poi] if name == poi else [poi, name]
+    ids = [driver.names.index(n) for n in names]
+    common = dict(nll0=float(nll0), nll=driver.global_value-driver.initial_nll)
+    global_point = np.asarray(driver.global_point)
+    rows = [dict(parameters={n: float(global_point[i]) for n, i in zip(names, ids)},
+                 deltaNLL=0., quantile=-1., **common)]
+    for point, quantile in [(lower, -.32 if name == poi else .32), (upper, .32)]:
+        point = np.asarray(point)
+        # Native doSingles/doImpact never assign deltaNLL_ after the global
+        # row. Keep the actual profile NLL in the receipt, not this branch.
+        rows.append(dict(parameters={n: float(point[i]) for n, i in zip(names, ids)},
+                         deltaNLL=0., quantile=quantile, **common))
+    return rows
+
+
+def profile_impact(driver, poi, name, *, nll0, delta_nll=.5):
+    """One impact from the sequential profile interval and two more conditional fits."""
+    error = interval(driver, name, delta_nll=delta_nll)
+    lower, upper = (driver.profile({name: error[side]['value']})[0] for side in ('lower', 'upper'))
+    return dict(rows=impact_rows(driver, poi, name, lower, upper, nll0=nll0), interval=error)
+
+
+def _start(driver, parameters):
     if len(set(parameters)) != len(parameters):
         raise ValueError('Duplicate impact parameters')
     if driver.global_point is None:
         driver.global_minimum()
-    global_point = np.asarray(driver.global_point)
+
+
+def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
+    """Many nuisance impacts sharing one global and one conditional executable."""
+    _start(driver, parameters)
+    return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll) for name in parameters}
+
+
+def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
+    """Impacts from the global covariance, as combineTool -M Impacts --approx hesse.
+
+    No conditional fits run. Each parameter's interval is theta_i +-
+    sqrt(2 delta_nll) sigma_i, cut at its bounds, and the POI moves along
+    the linear response C[poi, i] / C[i, i]. This is exact only when the NLL
+    is quadratic: asymmetric lnN, low counts, bounds and discrete choices make
+    the profile impacts differ.
+    """
+    _start(driver, parameters)
+    curvature = driver.global_covariance()
+    covariance = np.asarray(curvature['covariance'])
+    free = [int(i) for i in curvature['free']]
+    center = np.asarray(driver.global_point)
+    lower, upper = driver.info.arrays['lower'], driver.info.arrays['upper']
     output = {}
     for name in parameters:
-        names = [poi] if name == poi else [poi, name]
-        ids = [driver.names.index(n) for n in names]
-        common = dict(nll0=float(nll0), nll=driver.global_value-driver.initial_nll)
-        rows = [dict(parameters={n: float(global_point[i]) for n, i in zip(names, ids)},
-                     deltaNLL=0., quantile=-1., **common)]
-        error = interval(driver, name, delta_nll=delta_nll)
-        for side, quantile in [('lower', -.32 if name == poi else .32), ('upper', .32)]:
-            point, record = driver.profile({name: error[side]['value']})
-            point = np.asarray(point)
-            # Native doSingles/doImpact never assign deltaNLL_ after the global
-            # row. Keep the actual profile NLL in the receipt, not this branch.
-            delta = 0.
-            rows.append(dict(parameters={n: float(point[i]) for n, i in zip(names, ids)},
-                             deltaNLL=delta, quantile=quantile, **common))
-        output[name] = dict(rows=rows, interval=error)
+        i = driver.names.index(name)
+        if i not in free:
+            raise ValueError('Impact parameter is not free in the global fit: '+name)
+        slot = free.index(i)
+        variance = covariance[slot, slot]
+        response = np.zeros_like(center)
+        response[free] = covariance[:, slot]/variance
+        width = math.sqrt(2*delta_nll*variance)
+        ends, points = {}, []
+        for side, sign, bound in [('lower', -1, lower[i]), ('upper', 1, upper[i])]:
+            target = center[i]+sign*width
+            value = min(max(target, lower[i]), upper[i])
+            status = 'at_bound' if center[i] == bound else 'bound_truncated' if value != target else 'hesse'
+            shift = value-center[i]
+            ends[side] = dict(value=float(value), status=status, delta_nll=float(.5*shift**2/variance))
+            points.append(center+response*shift)
+        output[name] = dict(rows=impact_rows(driver, poi, name, *points, nll0=nll0),
+                            interval=dict(parameter=name, center=float(center[i]), lower=ends['lower'],
+                                          upper=ends['upper'], delta_nll=delta_nll,
+                                          sigma=math.sqrt(variance), algorithm='hesse_covariance'))
+    return output
+
+
+def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8, tolerance=5e-4,
+                    max_rounds=12):
+    """Profile impacts with every (parameter, side) crossing search in one device call.
+
+    See ``tensor.batched_impacts``. A parameter whose lane fails is redone
+    with the sequential profile search, and its interval says so.
+    """
+    from ..tensor.batched_impacts import ACCEPTED
+    _start(driver, parameters)
+    lanes = driver.impact_crossings(parameters, delta_nll=delta_nll, batch_size=batch_size,
+                                    tolerance=tolerance, max_rounds=max_rounds)
+    below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
+    if below:
+        raise RuntimeError('Conditional fit improves global baseline by more than 0.01: '
+                           +repr({k: v for k, v in below[0].items() if k != 'values'}))
+    sides = {}
+    for lane in lanes:
+        sides.setdefault(lane['parameter'], {})[lane['side']] = lane
+    center = np.asarray(driver.global_point)
+    output = {}
+    for name in parameters:
+        ends = {side: {k: v for k, v in lane.items() if k not in ('parameter', 'side', 'values')}
+                for side, lane in sides[name].items()}
+        if any(end['status'] not in ACCEPTED for end in ends.values()):
+            driver.ensure_conditional(1)
+            result = profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll)
+            result['interval'].update(algorithm=result['interval']['algorithm']+'_after_batched_lane_failure',
+                                      batched_lanes=ends)
+            output[name] = result
+            continue
+        output[name] = dict(rows=impact_rows(driver, poi, name, sides[name]['lower']['values'],
+                                             sides[name]['upper']['values'], nll0=nll0),
+                            interval=dict(parameter=name, center=float(center[driver.names.index(name)]),
+                                          lower=ends['lower'], upper=ends['upper'], delta_nll=delta_nll,
+                                          tolerance=tolerance, algorithm='batched_newton_profile'))
     return output

@@ -1,0 +1,226 @@
+"""Batched and Hesse impacts against sequential profile impacts with exact-Hessian EDM checks."""
+import subprocess
+
+import numpy as np
+import pytest
+
+from combine_jax.methods.multidim import IMPACT_METHODS, batched_impacts, hesse_impacts, impacts
+from combine_jax.root_io import open_workspace
+from combine_jax.tensor.model import from_workspace, make_model_function
+from combine_jax.tensor.multidim_profile import MultiDimProfiler
+from combine_jax.tensor.parameter_info import fit_coordinates
+
+
+def load(path):
+    with open_workspace(path) as workspace:
+        return from_workspace(workspace, fit_policy='combine_v11_default')
+
+
+def floating(model):
+    a = model.arrays
+    return [n for n, lo, hi in zip(model.metadata['parameter_names'], a['parameter_info__lower'],
+                                   a['parameter_info__upper']) if lo != hi]
+
+
+def driver(model, edm_validation='estimated', groups=()):
+    result = MultiDimProfiler(model, conditional_parameters=list(groups), edm_validation=edm_validation)
+    result.global_minimum()
+    return result
+
+
+def ends(result, name):
+    return np.array([result[name]['interval'][side]['value'] for side in ('lower', 'upper')])
+
+
+def poi_values(result, name):
+    return np.array([row['parameters']['r'] for row in result[name]['rows'][1:]])
+
+
+def sigmas(fitted):
+    free = list(fit_coordinates(fitted.info)['free_indices'])
+    covariance = np.asarray(fitted.global_covariance()['covariance'])
+    return {n: float(np.sqrt(covariance[free.index(i), free.index(i)])) for i, n in enumerate(fitted.names)
+            if i in free}
+
+
+@pytest.fixture(scope='module')
+def counting(counting_path):
+    model = load(counting_path)
+    names = floating(model)
+    return model, names, impacts(driver(model, 'exact_hessian', [('r',)]), 'r', names, nll0=0.)
+
+
+def test_batched_impacts_match_exact_profile_impacts_without_a_conditional_executable(counting):
+    model, names, exact = counting
+    fitted = driver(model)
+    result = batched_impacts(fitted, 'r', names, nll0=0., batch_size=4)
+    sigma = sigmas(fitted)
+    assert fitted.impact_batch_size == 4 and 'conditional_1' not in fitted.executables
+    for name in names:
+        interval = result[name]['interval']
+        assert interval['algorithm'] == 'batched_newton_profile'
+        assert {interval[s]['status'] for s in ('lower', 'upper')} == {'crossing'}
+        assert all(abs(interval[s]['delta_nll']-.5) <= 5e-4 and interval[s]['rounds'] <= 4
+                   for s in ('lower', 'upper'))
+        np.testing.assert_allclose(ends(result, name), ends(exact, name), atol=1e-3*sigma[name])
+        # Both fits stop at EDM < 1e-4, which leaves about 0.02 sigma of play along flat directions.
+        np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.02*sigma['r'])
+        assert [row['quantile'] for row in result[name]['rows']] == [row['quantile'] for row in exact[name]['rows']]
+    lanes = [r for r in fitted.records if r['kind'] == 'impact_lane']
+    assert len(lanes) == 2*len(names) and all(r['status'] == 0 for r in lanes) and not fitted.failed_lanes
+    # One lane at a time gives the same crossings as four vmapped lanes.
+    single = batched_impacts(fitted, 'r', names, nll0=0., batch_size=1)
+    for name in names:
+        np.testing.assert_allclose(ends(single, name), ends(result, name), rtol=1e-9, atol=1e-12)
+
+
+def test_hesse_impacts_are_the_linear_covariance_prediction(counting):
+    import jax
+    model, names, exact = counting
+    fitted = driver(model)
+    result = hesse_impacts(fitted, 'r', names, nll0=0.)
+    free = fit_coordinates(fitted.info)['free_indices']
+    point = np.asarray(fitted.global_point)
+    function = make_model_function(model)
+    arrays = jax.device_put({n: a for n, a in model.arrays.items() if not n.startswith('parameter_info__')})
+    hessian = jax.hessian(lambda x: function(jax.numpy.asarray(point).at[free].set(x), arrays))(point[free])
+    covariance = np.linalg.inv(np.asarray(hessian))
+    r = list(free).index(fitted.names.index('r'))
+    for name in names:
+        k = list(free).index(fitted.names.index(name))
+        sigma = np.sqrt(covariance[k, k])
+        np.testing.assert_allclose(ends(result, name), point[free[k]]+np.array([-1, 1])*sigma, rtol=1e-8)
+        np.testing.assert_allclose(poi_values(result, name),
+                                   point[free[r]]+np.array([-1, 1])*covariance[r, k]/sigma, rtol=1e-8)
+        assert result[name]['interval']['algorithm'] == 'hesse_covariance'
+        # A linear prediction: close to the profile impacts on this mildly non-Gaussian card.
+        np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.1*np.sqrt(covariance[r, r]))
+    assert [r['kind'] for r in fitted.records] == ['global'] and fitted.curvature_record['status'] == 0
+
+
+@pytest.fixture(scope='module')
+def bounded_path(tmp_path_factory):
+    """Few signal-region events, so the lower r crossing lies below r = 0."""
+    directory = tmp_path_factory.mktemp('bounded')
+    card = directory/'card.txt'
+    card.write_text('\n'.join(['imax 2', 'jmax 1', 'kmax *', '-'*10, 'shapes * * FAKE', '-'*10,
+        'bin signal_region control_region', 'observation 11 23', '-'*10,
+        'bin signal_region signal_region control_region control_region',
+        'process signal background signal background', 'process 0 1 0 1', 'rate 5 10 1 22', '-'*10,
+        'lumi lnN 1.05 - 1.05 -', 'bkg lnN - 0.8/1.15 - 1.10', '']))
+    subprocess.run(['text2workspace.py', str(card), '-o', str(directory/'workspace.root')], check=True,
+                   capture_output=True)
+    return directory/'workspace.root'
+
+
+def test_bound_truncated_intervals_agree(bounded_path):
+    model = load(bounded_path)
+    names = floating(model)
+    exact = impacts(driver(model, 'exact_hessian', [('r',)]), 'r', names, nll0=0.)
+    assert exact['r']['interval']['lower']['status'] == 'bound_truncated'
+    fitted = driver(model)
+    result = batched_impacts(fitted, 'r', names, nll0=0., batch_size=8)
+    sigma = sigmas(fitted)
+    assert result['r']['interval']['lower']['status'] == 'bound_truncated'
+    assert result['r']['interval']['lower']['value'] == 0.
+    for name in names:
+        np.testing.assert_allclose(ends(result, name), ends(exact, name), atol=1e-3*sigma[name])
+        np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.02*sigma['r'])
+    assert hesse_impacts(fitted, 'r', ['r'], nll0=0.)['r']['interval']['lower']['status'] == 'bound_truncated'
+
+
+def test_failed_lanes_are_redone_sequentially(counting):
+    model, names, _ = counting
+    fitted = driver(model)
+    result = batched_impacts(fitted, 'r', names, nll0=0., tolerance=1e-12, max_rounds=1)
+    assert len(fitted.failed_lanes) == 2*len(names) and 'conditional_1' in fitted.executables
+    sequential = impacts(fitted, 'r', names, nll0=0.)
+    for name in names:
+        interval = result[name]['interval']
+        assert interval['algorithm'] == 'brentq_profile_after_batched_lane_failure'
+        assert {lane['status'] for lane in interval['batched_lanes'].values()} == {'rounds_exhausted'}
+        np.testing.assert_array_equal(ends(result, name), ends(sequential, name))
+        np.testing.assert_array_equal(poi_values(result, name), poi_values(sequential, name))
+
+
+def test_an_exact_initial_metric_reaches_a_quadratic_minimum_in_one_step():
+    import jax
+    import jax.numpy as jnp
+    from combine_jax.tensor.fitting import make_fit_function
+    rng = np.random.default_rng(1)
+    factors = rng.normal(size=(5, 5))
+    hessian = factors@factors.T+5*np.eye(5)
+    center = rng.normal(size=5)
+
+    def function(theta, arrays):
+        delta = theta-arrays['center']
+        return .5*delta@arrays['hessian']@delta
+    infinite = np.full(5, np.inf)
+    coordinates = dict(reference=np.zeros(5), free_indices=np.arange(5, dtype=np.int32), scale=np.ones(5),
+                       lower=-infinite, upper=infinite, physical_lower=-infinite, physical_upper=infinite)
+    fit = jax.jit(make_fit_function(function, covariance=False, stopping_criterion='edm',
+                                    edm_tolerance=1e-4, edm_validation='estimated'))
+    arrays = dict(center=jnp.asarray(center), hessian=jnp.asarray(hessian))
+    seeded = fit(dict(coordinates, initial_inverse=np.linalg.inv(hessian)), arrays)
+    plain = fit(coordinates, arrays)
+    assert int(seeded['status']) == int(plain['status']) == 0
+    assert int(seeded['iteration']) == 1 < int(plain['iteration'])
+    np.testing.assert_allclose(seeded['values'], center, atol=1e-10)
+
+
+def test_impact_method_options():
+    import argparse
+    from combine_jax.runtime import multidim_options
+    from combine_jax.runtime.multidim_options import add_multidim_command, request
+    assert multidim_options.IMPACT_METHODS == IMPACT_METHODS
+    parser = argparse.ArgumentParser()
+    add_multidim_command(parser.add_subparsers(dest='command'))
+    base = ['multidim', 'model.root', '--redefineSignalPOIs', 'r', '-t', '-1', '--setParameters', 'r=1']
+    config = request(parser.parse_args(base+['--algo', 'batch-impacts', '-P', 'lumi,bkg']))
+    assert config['impact_method'] == 'batched' and config['impact_method_default'] and config['impact_batch'] == 16
+    # auto is profile where batched does not apply; an explicit method is not a default.
+    for extra in (['--algo', 'singles'], ['--algo', 'grid', '--setParameterRanges', 'r=0,2'],
+                  ['--algo', 'impact', '-P', 'lumi', '--discrete-policy', 'profile']):
+        config = request(parser.parse_args(base+extra))
+        assert config['impact_method'] == 'profile' and config['impact_method_default']
+    config = request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--impact-method', 'profile']))
+    assert config['impact_method'] == 'profile' and not config['impact_method_default']
+    assert request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--backend', 'cpu']))['impact_batch'] == 1
+    config = request(parser.parse_args(base+['--algo', 'batch-impacts', '-P', 'lumi,bkg',
+                                              '--impact-method', 'batched', '--impact-batch', '32']))
+    assert config['impact_method'] == 'batched' and config['impact_batch'] == 32
+    assert request(parser.parse_args(base+['--algo', 'singles', '--impact-method', 'batched']))['impact_method'] == 'batched'
+    assert request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--impact-method', 'hesse']))['impact_method'] == 'hesse'
+    for extra, message in [(['--algo', 'singles', '--impact-method', 'hesse'], 'applies to impacts'),
+                           (['--algo', 'grid', '--setParameterRanges', 'r=0,2', '--impact-method', 'batched'],
+                            'applies to impacts and singles'),
+                           (['--algo', 'impact', '-P', 'lumi', '--impact-method', 'batched',
+                             '--discrete-policy', 'profile'], 'discrete-policy profile'),
+                           (['--algo', 'impact', '-P', 'lumi', '--impact-batch', '0'], 'must be positive')]:
+        with pytest.raises(ValueError, match=message):
+            request(parser.parse_args(base+extra))
+
+
+def test_default_falls_back_to_profile_without_covariance():
+    from combine_jax.runtime.multidim_fit import resolve_impact_method
+
+    class Driver:
+        def __init__(self, valid):
+            self.valid, self.conditional = valid, []
+
+        def global_covariance(self):
+            if not self.valid:
+                raise RuntimeError('Global Hessian is not a valid covariance: not positive definite')
+
+        def ensure_conditional(self, count):
+            self.conditional.append(count)
+
+    default = dict(impact_method='batched', impact_method_default=True)
+    assert resolve_impact_method(Driver(True), default) == ('batched', None)
+    driver = Driver(False)
+    method, reason = resolve_impact_method(driver, default)
+    assert method == 'profile' and 'not positive definite' in reason and driver.conditional == [1]
+    # An explicit batched request is never replaced; the error then reaches the user.
+    explicit = dict(impact_method='batched', impact_method_default=False)
+    assert resolve_impact_method(Driver(False), explicit) == ('batched', None)
+    assert resolve_impact_method(Driver(False), dict(impact_method='hesse')) == ('hesse', None)

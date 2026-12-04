@@ -53,6 +53,16 @@ class MultiDimProfiler(ProfileCompiler):
         self.initial = jax.device_put(self.info.arrays['initial'])
         self.global_point = self.global_value = self.global_indices = None
         function = make_model_function(model, binned_gradient='structural_sequential')
+        self._function = function
+        # Native cached-NLL minimization recreates RooMinimizer and
+        # resets the requested global delta68 error definition to 0.5.
+        up = .5
+        self._fit_options = dict(max_iterations=max_iterations, stopping_criterion='edm',
+                                 edm_tolerance=.002*.1*up, edm_validation=edm_validation,
+                                 column_batch_size=1, curvature_linearization='recompute',
+                                 progress_every=progress_every, progress_path=progress_path)
+        self._curvature = self.curvature_record = None
+        self.failed_lanes = []
         self._pending_compile['objective'] = (jax.jit(function), self.initial)
         self._coordinates = {}
         groups = [tuple(group) for group in conditional_parameters]
@@ -70,14 +80,8 @@ class MultiDimProfiler(ProfileCompiler):
         for count, group in representatives.items():
             coordinates = self._coordinate_template({n: float(self.info.arrays['initial'][self.names.index(n)])
                                                       for n in group})
-            # Native cached-NLL minimization recreates RooMinimizer and
-            # resets the requested global delta68 error definition to 0.5.
-            up = .5
-            options = dict(max_iterations=max_iterations, stopping_criterion='edm',
-                           edm_tolerance=.002*.1*up,
-                           edm_validation=global_edm_validation if not count else edm_validation,
-                           column_batch_size=1, curvature_linearization='recompute',
-                           progress_every=progress_every, progress_path=progress_path)
+            options = dict(self._fit_options,
+                           edm_validation=global_edm_validation if not count else edm_validation)
             if self.discrete:
                 fit = make_discrete_fit_function(model, _full_function=function,
                     _channel_function=small, **options)
@@ -172,3 +176,142 @@ class MultiDimProfiler(ProfileCompiler):
                   if self.discrete else self.arrays)
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
+
+    def ensure_conditional(self, count):
+        """Compile the executable for ``count`` fixed parameters if it is missing."""
+        import jax
+        from .profiling import make_profile_scan_function
+        key = 'conditional_'+str(count)
+        if key in self.executables:
+            return
+        if self.discrete:
+            raise NotImplementedError('Declare discrete-profile conditional groups when constructing the driver')
+        a = self.info.arrays
+        group = [n for n, lo, hi in zip(self.names, a['lower'], a['upper'], strict=True) if lo != hi][:count]
+        if len(group) != count:
+            raise ValueError('Fewer floating parameters than the fixed-parameter count')
+        self._coordinates[key] = jax.device_put(self._coordinate_template(
+            {n: float(a['initial'][self.names.index(n)]) for n in group}))
+        self._pending_compile[key] = (jax.jit(make_profile_scan_function(self._function, **self._fit_options)),
+                                      self._coordinates[key])
+        self.compile()
+
+    def _continuous_only(self, what):
+        if self.discrete:
+            raise NotImplementedError(what+' across profiled discrete choices is not implemented; '
+                                      'use the sequential profile impacts')
+        if self.global_point is None:
+            raise RuntimeError('Run a converged global fit first')
+
+    def global_covariance(self):
+        """Exact AD Hessian of the NLL in the global free parameters at the global minimum, inverted.
+
+        Returns ``dict(free=<global free indices>, covariance=<device matrix>)``.
+        Computed once per global fit; a Hessian that is not positive definite
+        raises, since neither Hesse nor batched impacts can then be trusted.
+        """
+        import jax
+        from .batched_impacts import make_global_curvature
+        from .fitting import COVARIANCE_STATUS
+        from .parameter_info import fit_coordinates
+        self._continuous_only('The global covariance')
+        if self._curvature is not None:
+            return self._curvature
+        free = fit_coordinates(self.info)['free_indices']
+        arguments = (self.global_point, jax.device_put(free), self.arrays)
+        if 'curvature' not in self.executables:
+            self.executables['curvature'] = self._compile(jax.jit(make_global_curvature(self._function)),
+                                                          arguments, 'curvature', self._compiler_memory_limit_gib)
+        start = time.perf_counter()
+        result = jax.block_until_ready(self.executables['curvature'](*arguments))
+        elapsed = time.perf_counter()-start
+        self.timings['execution_seconds'] += elapsed
+        summary = {n: jax.device_get(result[n]).item() for n in ('status', 'value', 'asymmetry', 'inverse_residual')}
+        status = int(summary['status'])
+        self.curvature_record = dict(summary, kind='curvature', covariance_status=COVARIANCE_STATUS[status],
+                                     free_parameters=int(len(free)), execution_seconds=elapsed)
+        if status != 0:
+            raise RuntimeError('Global Hessian is not a valid covariance: '+COVARIANCE_STATUS[status])
+        self._curvature = dict(free=free, covariance=result['covariance'])
+        return self._curvature
+
+    def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12):
+        """Both profile-interval ends of every parameter, as lanes of one device call.
+
+        Returns one dict per (parameter, side), lower first: the fixed value,
+        its DeltaNLL, the lane status (``batched_impacts.LANE_STATUS``), the
+        conditional fit's parameter vector and work counters. Accepted lanes
+        are added to ``records``; the others go to ``failed_lanes`` for the
+        caller to redo sequentially. A MemoryError from the static guard
+        halves the batch width and recompiles.
+        """
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from .batched_impacts import make_impact_lanes, LANE_STATUS, ACCEPTED, LANE_FIELDS
+        from .parameter_info import fit_coordinates
+        if not parameters or len(set(parameters)) != len(parameters):
+            raise ValueError('Distinct impact parameters required')
+        for name in parameters:
+            self._check_parameters((name,))
+        curvature = self.global_covariance()
+        coordinates = fit_coordinates(self.info)
+        free = coordinates['free_indices']
+        position = {int(j): k for k, j in enumerate(free)}
+        specs = []
+        for name in parameters:
+            i = self.names.index(name)
+            keep = np.array([k for k in range(len(free)) if k != position[i]], dtype=np.int32)
+            for side in (-1., 1.):
+                specs.append(dict(index=np.int32(i), side=np.float64(side), free=free[keep].astype(np.int32),
+                                  slot=np.int32(position[i]), keep=keep))
+        scale = np.ones(len(self.names))
+        scale[free] = coordinates['scale']
+        a = self.info.arrays
+        shared = dict(point=self.global_point, minimum=jnp.float64(self.global_value),
+                      covariance=curvature['covariance'], free=jax.device_put(free),
+                      lower=jax.device_put(a['lower']), upper=jax.device_put(a['upper']),
+                      scale=jax.device_put(scale), delta=jnp.float64(delta_nll))
+        count, width = len(specs), min(batch_size, len(specs))
+        while True:
+            padded = specs+[specs[-1]]*(-count % width)
+            lanes = jax.device_put({n: np.stack([s[n] for s in padded]) for n in LANE_FIELDS})
+            key = f'impact_lanes_{len(padded)}x{width}'
+            if key in self.executables:
+                break
+            run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
+                                    max_rounds=max_rounds, **self._fit_options)
+            try:
+                self.executables[key] = self._compile(jax.jit(run), (lanes, shared, self.arrays), key,
+                                                      self._compiler_memory_limit_gib)
+                break
+            except MemoryError:
+                if width == 1:
+                    raise
+                width //= 2
+        self.impact_batch_size = width
+        start = time.perf_counter()
+        result = jax.device_get(jax.block_until_ready(self.executables[key](lanes, shared, self.arrays)))
+        elapsed = time.perf_counter()-start
+        self.timings['execution_seconds'] += elapsed
+        output = []
+        for k, spec in enumerate(specs):
+            name = self.names[int(spec['index'])]
+            lane = dict(parameter=name, side='lower' if spec['side'] < 0 else 'upper',
+                        value=float(result['t'][k]), delta_nll=float(result['delta_nll'][k]),
+                        status=LANE_STATUS[int(result['status'][k])], rounds=int(result['rounds'][k]),
+                        slope=float(result['slope'][k]), fit_status=int(result['fit_status'][k]),
+                        **{n: int(result[n][k]) for n in ('iterations', 'function_evaluations',
+                                                          'gradient_evaluations')})
+            record = dict(lane, kind='impact_lane', fixed={name: lane['value']},
+                          value=self.global_value+lane['delta_nll'], iteration=lane['iterations'],
+                          status=0 if lane['status'] in ACCEPTED else lane['fit_status'] or 1,
+                          batch_size=width, execution_seconds=elapsed/count, amortized_seconds=True)
+            if lane['status'] in ACCEPTED:
+                self.records.append(record)
+                if self.fit_progress:
+                    self.fit_progress(dict(record))
+            else:
+                self.failed_lanes.append(record)
+            output.append(dict(lane, values=np.asarray(result['values'][k])))
+        return output

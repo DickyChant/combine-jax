@@ -118,7 +118,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     def fit(coordinates,arrays):
         c=coordinates;n=c['free_indices'].shape[0];total=c['reference'].shape[0]
         data=dict(coordinates=c,model=arrays)
-        result=optimize(jnp.zeros(n,dtype=jnp.float64),data,c['lower'],c['upper'])
+        # An optional initial_inverse field (free x free, scaled coordinates)
+        # seeds the BFGS search metric, e.g. from a nearby exact covariance.
+        # Estimated-EDM acceptance still needs one accepted secant update.
+        result=optimize(jnp.zeros(n,dtype=jnp.float64),data,c['lower'],c['upper'],
+                        initial_inverse=c.get('initial_inverse'))
         if n and (covariance or (stopping_criterion=='edm' and edm_validation=='exact_hessian')):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)

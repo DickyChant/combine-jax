@@ -11,6 +11,24 @@ from .fit import verify
 from .resources import Resources, provenance, save_json, sha
 
 
+def resolve_impact_method(driver, config):
+    """The impact method to run, and why the default fell back to profile (else None).
+
+    The default (auto) batched method needs a valid global covariance; without
+    one it falls back to Combine's sequential procedure, compiling the
+    conditional executable it then needs. An explicit method is never changed.
+    """
+    method = config.get('impact_method', 'profile')
+    if method != 'batched' or not config.get('impact_method_default'):
+        return method, None
+    try:
+        driver.global_covariance()
+    except RuntimeError as exc:
+        driver.ensure_conditional(1)
+        return 'profile', str(exc)
+    return method, None
+
+
 def main(request_path, preparation_path, output):
     started = time.perf_counter()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -25,7 +43,7 @@ def main(request_path, preparation_path, output):
     import jax
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
-    from ..methods.multidim import scan, impacts, DELTA68
+    from ..methods.multidim import scan, impacts, batched_impacts, hesse_impacts, DELTA68
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
     if preparation['generation']['config'] != config:
@@ -63,7 +81,12 @@ def main(request_path, preparation_path, output):
         save()
     driver = None
     try:
+        method = config.get('impact_method', 'profile')
         groups = [tuple(config['pois'])] if config['algo'] == 'grid' else [(n,) for n in config['impact_parameters']]
+        if config['algo'] != 'grid' and method != 'profile':
+            # Batched lanes and Hesse need no conditional executable; a failed
+            # lane compiles one on demand for its sequential retry.
+            groups = []
         driver = MultiDimProfiler(model, conditional_parameters=groups,
             compiler_memory_limit_gib=config['static_guard_gib'], defer_compile=True,
             edm_validation=config['edm_validation'],
@@ -83,8 +106,21 @@ def main(request_path, preparation_path, output):
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:
                 raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
-            result = impacts(driver, config['poi'], config['impact_parameters'], nll0=nll0, delta_nll=delta)
-            report['impact_results'] = result
+            arguments = (driver, config['poi'], config['impact_parameters'])
+            method, fallback = resolve_impact_method(driver, config)
+            if fallback:
+                print(f'impact method profile: {fallback}', flush=True)
+                report['impact_method_fallback'] = fallback
+            if method == 'hesse':
+                result = hesse_impacts(*arguments, nll0=nll0, delta_nll=delta)
+            elif method == 'batched':
+                result = batched_impacts(*arguments, nll0=nll0, delta_nll=delta, batch_size=config['impact_batch'])
+                report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes)
+            else:
+                result = impacts(*arguments, nll0=nll0, delta_nll=delta)
+            if driver.curvature_record:
+                report['global_curvature'] = driver.curvature_record
+            report.update(impact_results=result, impact_method=method)
             if config['algo'] != 'batch-impacts':
                 report['rows'] = next(iter(result.values()))['rows']
         report.update(status='complete', all_fits_converged=all(r['status'] == 0 for r in driver.records),
