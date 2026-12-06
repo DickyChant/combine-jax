@@ -179,10 +179,33 @@ def test_impact_method_options():
     config = request(parser.parse_args(base+['--algo', 'batch-impacts', '-P', 'lumi,bkg']))
     assert config['impact_method'] == 'batched' and config['impact_method_default'] and config['impact_batch'] == 16
     # auto is profile where batched does not apply; an explicit method is not a default.
-    for extra in (['--algo', 'singles'], ['--algo', 'grid', '--setParameterRanges', 'r=0,2'],
-                  ['--algo', 'impact', '-P', 'lumi', '--discrete-policy', 'profile']):
+    for extra in (['--algo', 'singles'], ['--algo', 'grid', '--setParameterRanges', 'r=0,2']):
         config = request(parser.parse_args(base+extra))
         assert config['impact_method'] == 'profile' and config['impact_method_default']
+    # Profiled RooMultiPdf choices are batched too, and every method accepts them.
+    discrete = ['--algo', 'impact', '-P', 'lumi', '--discrete-policy', 'profile']
+    assert request(parser.parse_args(base+discrete))['impact_method'] == 'batched'
+    for method in ('hesse', 'profile'):
+        assert request(parser.parse_args(base+discrete+['--impact-method', method]))['impact_method'] == method
+    # Shared-shape profiling and the native discrete-profiling minimizer settings.
+    native = ['--X-rtd', 'MINIMIZER_freezeDisassociatedParams', '--X-rtd', 'MINIMIZER_multiMin_hideConstants',
+              '--X-rtd', 'MINIMIZER_multiMin_maskConstraints', '--X-rtd', 'MINIMIZER_multiMin_maskChannels=2',
+              '--X-rtd', 'REMOVE_CONSTANT_ZERO_POINT=1']
+    config = request(parser.parse_args(base+discrete+native+['--jax-discrete-mode', 'native-batched']))
+    assert config['discrete_profile_mode'] == 'native_batched'
+    assert config['runtime_definitions'] == {'REMOVE_CONSTANT_ZERO_POINT': 1}
+    assert config['discrete_definitions']['MINIMIZER_multiMin_maskChannels'] == 2
+    assert request(parser.parse_args(base+discrete))['discrete_profile_mode'] == 'independent'
+    config = request(parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '16']))
+    assert config['static_guard_gib'] == 16. and request(parser.parse_args(base+discrete))['static_guard_gib'] == 8.
+    for extra, message in [(['--jax-discrete-mode', 'native-batched'], 'requires --discrete-policy profile'),
+                           (['--X-rtd', 'MINIMIZER_multiMin_hideConstants'], 'applies with --discrete-policy profile'),
+                           (discrete+['--X-rtd', 'MINIMIZER_multiMin_maskChannels=1'], 'Unsupported'),
+                           (discrete+['--jax-static-memory-limit-gib', '12', '--backend', 'cpu'], 'requires --backend gpu')]:
+        with pytest.raises(ValueError, match=message):
+            request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi']+extra))
+    with pytest.raises(SystemExit):
+        parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '17'])
     config = request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--impact-method', 'profile']))
     assert config['impact_method'] == 'profile' and not config['impact_method_default']
     assert request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--backend', 'cpu']))['impact_batch'] == 1
@@ -194,8 +217,6 @@ def test_impact_method_options():
     for extra, message in [(['--algo', 'singles', '--impact-method', 'hesse'], 'applies to impacts'),
                            (['--algo', 'grid', '--setParameterRanges', 'r=0,2', '--impact-method', 'batched'],
                             'applies to impacts and singles'),
-                           (['--algo', 'impact', '-P', 'lumi', '--impact-method', 'batched',
-                             '--discrete-policy', 'profile'], 'discrete-policy profile'),
                            (['--algo', 'impact', '-P', 'lumi', '--impact-batch', '0'], 'must be positive')]:
         with pytest.raises(ValueError, match=message):
             request(parser.parse_args(base+extra))

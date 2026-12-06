@@ -144,8 +144,8 @@ map.
 `--impact-method` (non-native) chooses how `impact`, `batch-impacts` and `singles`
 find each parameter's interval; the output files are the same for all three. The
 default, `auto`, is `batched` for `impact` and `batch-impacts` and `profile` otherwise
-(`singles`, `grid`, `--discrete-policy profile`); if the global covariance is not
-positive definite, `auto` falls back to `profile` and the JSON report records why.
+(`singles`, `grid`); if the global covariance is not positive definite, `auto` falls
+back to `profile` and the JSON report records why.
 
 - `profile`: Combine's procedure. A sequential root search finds the
   interval end on each side (DeltaNLL = 0.5, or the `--robustFit` threshold), one
@@ -161,7 +161,20 @@ positive definite, `auto` falls back to `profile` and the JSON report records wh
   prediction from the global covariance, as combineTool's `-M Impacts --approx hesse`.
   It is exact only for a quadratic NLL.
 
-`batched` and `hesse` do not yet support `--discrete-policy profile`. On cards of
+With `--discrete-policy profile` every `batched` conditional fit is the full RooMultiPdf
+envelope fit, starting from the global choices as `profile` does, so a lane follows a
+change of choice along its parameter; each interval end reports its `discrete_indices`.
+`hesse` uses the covariance at the global choices (the parameters active there), and its
+intervals report those choices. Both discrete drivers are supported: independent shapes
+(the default), and shared shapes with the native masking replay, selected with
+`--jax-discrete-mode native-batched` (it needs the workspace's `discreteParams` order, and
+follows native `MINIMIZER_multiMin_maskChannels=2`). `--X-rtd` accepts the native
+discrete-profiling settings `MINIMIZER_freezeDisassociatedParams`,
+`MINIMIZER_multiMin_hideConstants`, `MINIMIZER_multiMin_maskConstraints` and
+`MINIMIZER_multiMin_maskChannels=2` with `--discrete-policy profile`, so native commands run
+unchanged. They are recorded and change nothing: the discrete fit was validated against
+native runs that use them. Large models can raise the
+compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, GPU only). On cards of
 31 and 101 nuisances, `batched` impacts matched native Combine v10.3.3 to 0.008 and
 0.005 of the POI uncertainty, against 0.026 and 0.016 for `profile` with the default
 strategy 0, and its fit stage took 5.7 s instead of 131 s for 101 nuisances on one CPU.

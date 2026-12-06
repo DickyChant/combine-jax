@@ -1,4 +1,5 @@
 """Strict, explicit Asimov MultiDimFit command configuration."""
+import argparse
 import math
 from pathlib import Path
 
@@ -7,6 +8,25 @@ from ..progress_display import add_progress_options, progress_every
 
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
+DISCRETE_MODES = ('independent', 'native-batched')
+# Native discrete-profiling minimizer settings and the values combine-jax's
+# discrete fit follows; they do not change Asimov generation.
+DISCRETE_DEFINITIONS = {'MINIMIZER_freezeDisassociatedParams': 1, 'MINIMIZER_multiMin_hideConstants': 1,
+                        'MINIMIZER_multiMin_maskConstraints': 1, 'MINIMIZER_multiMin_maskChannels': 2}
+
+
+def static_memory_limit_gib(value):
+    value = float(value)
+    if not math.isfinite(value) or not 0 < value <= 16:
+        raise argparse.ArgumentTypeError('must be positive and at most 16 GiB')
+    return value
+
+
+def add_static_memory_option(parser):
+    parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
+                        type=static_memory_limit_gib, default=8.,
+                        help='XLA compiler memory guard per executable in GiB (default 8, at most 16; '
+                             'above 8 needs --backend gpu, which runs only on a full A100/H100)')
 
 
 def add_multidim_command(commands):
@@ -34,7 +54,10 @@ def add_multidim_command(commands):
     parser.add_argument('--saveWorkspace', action='store_true',
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
     parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
-                        help='Supported native convention: REMOVE_CONSTANT_ZERO_POINT=0 or 1')
+                        help='Supported native conventions: REMOVE_CONSTANT_ZERO_POINT=0 or 1; with '
+                             '--discrete-policy profile, the discrete-profiling minimizer settings '
+                             'MINIMIZER_freezeDisassociatedParams, MINIMIZER_multiMin_hideConstants, '
+                             'MINIMIZER_multiMin_maskConstraints and MINIMIZER_multiMin_maskChannels=2')
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
     add_strategy(parser)
     parser.add_argument('--seed', '-s', type=int, default=123456)
@@ -51,13 +74,18 @@ def add_multidim_command(commands):
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
                        help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    extra.add_argument('--jax-discrete-mode', choices=DISCRETE_MODES, default='independent',
+                       help='Profiled RooMultiPdf driver: independent (alternatives share no shape '
+                            'parameters), or native-batched (shared shapes, as native '
+                            'MINIMIZER_multiMin_maskChannels=2; needs the workspace discreteParams order)')
+    add_static_memory_option(extra)
     extra.add_argument('--impact-method', choices=('auto',)+IMPACT_METHODS, default='auto',
                        help='Impact and singles intervals: profile (sequential root search, as Combine), '
                             'batched (all crossing searches as vmapped lanes of one device call, seeded '
                             'from the global covariance), or hesse (from the global covariance, no '
                             'conditional fits, as combineTool --approx hesse; impacts only). auto '
-                            '(default): batched for impact and batch-impacts unless RooMultiPdf indices '
-                            'are profiled, else profile; profile also if the global covariance is invalid')
+                            '(default): batched for impact and batch-impacts, else profile; profile also '
+                            'if the global covariance is invalid')
     extra.add_argument('--impact-batch', type=int,
                        help='Lanes vmapped together by --impact-method batched: default 1 on cpu, where '
                             'wider lanes ran slower, and 16 on gpu; halved if the memory guard trips')
@@ -88,12 +116,22 @@ def request(args):
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
     bounds = ranges(args.setParameterRanges)
-    runtime_definitions = {}
+    runtime_definitions, discrete_definitions = {}, {}
     for definition in args.runtime_definitions:
         name, _, value = definition.partition('=')
-        if name != 'REMOVE_CONSTANT_ZERO_POINT' or value not in ('', '0', '1'):
+        if name == 'REMOVE_CONSTANT_ZERO_POINT' and value in ('', '0', '1'):
+            runtime_definitions[name] = int(value or '1')
+        elif name in DISCRETE_DEFINITIONS and value in ('', str(DISCRETE_DEFINITIONS[name])):
+            if args.discrete_policy != 'profile':
+                raise ValueError(name+' applies with --discrete-policy profile')
+            discrete_definitions[name] = DISCRETE_DEFINITIONS[name]
+        else:
             raise ValueError('Unsupported MultiDimFit runtime definition: '+definition)
-        runtime_definitions[name] = int(value or '1')
+    discrete_mode = args.jax_discrete_mode.replace('-', '_')
+    if discrete_mode != 'independent' and args.discrete_policy != 'profile':
+        raise ValueError('--jax-discrete-mode '+args.jax_discrete_mode+' requires --discrete-policy profile')
+    if args.static_memory_limit_gib > 8 and args.backend != 'gpu':
+        raise ValueError('--jax-static-memory-limit-gib above 8 requires --backend gpu')
     if not all(pois) or len(set(pois)) != len(pois):
         raise ValueError('Distinct nonempty POIs required')
     if set(pois)-values.keys():
@@ -123,14 +161,11 @@ def request(args):
         raise ValueError('--saveWorkspace does not yet record profiled RooMultiPdf choices')
     impact_method_default = args.impact_method == 'auto'
     if impact_method_default:
-        args.impact_method = ('batched' if args.algo in ('impact', 'batch-impacts')
-                              and args.discrete_policy != 'profile' else 'profile')
+        args.impact_method = 'batched' if args.algo in ('impact', 'batch-impacts') else 'profile'
     elif args.impact_method != 'profile':
         if args.algo == 'grid' or (args.impact_method == 'hesse' and args.algo == 'singles'):
             raise ValueError(f'--impact-method {args.impact_method} applies to '
                              +('impacts' if args.impact_method == 'hesse' else 'impacts and singles'))
-        if args.discrete_policy == 'profile':
-            raise ValueError(f'--impact-method {args.impact_method} does not yet support --discrete-policy profile')
     if args.impact_batch is None:
         args.impact_batch = 1 if args.backend == 'cpu' else 16
     if args.impact_batch < 1:
@@ -142,8 +177,9 @@ def request(args):
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected', no_fit_asimov=True, signal_strength=values[pois[0]],
         backend=args.backend, discrete_policy=args.discrete_policy, template_convention='v10_density',
+        discrete_profile_mode=discrete_mode, discrete_definitions=discrete_definitions,
         cpu_threads=getattr(args, 'threads', None),
-        float64=True, static_guard_gib=8., seed=args.seed, r_max=None,
+        float64=True, static_guard_gib=args.static_memory_limit_gib, seed=args.seed, r_max=None,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,

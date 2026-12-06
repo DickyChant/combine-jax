@@ -161,7 +161,8 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
     sqrt(2 delta_nll) sigma_i, cut at its bounds, and the POI moves along
     the linear response C[poi, i] / C[i, i]. This is exact only when the NLL
     is quadratic: asymmetric lnN, low counts, bounds and discrete choices make
-    the profile impacts differ.
+    the profile impacts differ. With profiled RooMultiPdf choices the
+    covariance is taken at the global choices, which every point keeps.
     """
     _start(driver, parameters)
     curvature = driver.global_covariance()
@@ -169,6 +170,8 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
     free = [int(i) for i in curvature['free']]
     center = np.asarray(driver.global_point)
     lower, upper = driver.info.arrays['lower'], driver.info.arrays['upper']
+    choices = ({'discrete_indices': np.asarray(driver.global_indices).tolist()}
+               if getattr(driver, 'discrete', False) else {})
     output = {}
     for name in parameters:
         i = driver.names.index(name)
@@ -190,7 +193,7 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
         output[name] = dict(rows=impact_rows(driver, poi, name, *points, nll0=nll0),
                             interval=dict(parameter=name, center=float(center[i]), lower=ends['lower'],
                                           upper=ends['upper'], delta_nll=delta_nll,
-                                          sigma=math.sqrt(variance), algorithm='hesse_covariance'))
+                                          sigma=math.sqrt(variance), algorithm='hesse_covariance', **choices))
     return output
 
 

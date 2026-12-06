@@ -11,6 +11,11 @@ Here every (parameter, side) pair is one lane of a single device program:
   initial BFGS metric is the conditional covariance (the Schur complement of
   C without row and column i);
 * Newton steps on s(t) = side * sqrt(2 DeltaNLL(t)) move t to DeltaNLL = delta.
+* with profiled RooMultiPdf choices each conditional fit is the discrete
+  envelope fit, starting from the global choices as the sequential profile
+  does; the slope is taken with the choices that fit ends on. The covariance
+  is the one at the global choices, and shape (union) parameters get an
+  identity seed metric, since their scale is reconditioned by the discrete fit.
   By the envelope theorem the profile slope dDeltaNLL/dt is the partial
   derivative of the NLL in parameter i at the conditional minimum, so it costs
   one gradient. s is linear in t for a quadratic profile, so near-Gaussian
@@ -63,7 +68,8 @@ def make_global_curvature(function, *, column_batch_size=1, linearization='recom
     return curvature
 
 
-def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, **fit_options):
+def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, discrete_fit=None,
+                      **fit_options):
     """Return ``run(lanes, shared, arrays)`` for an outer JIT.
 
     ``lanes`` stacks one row per (parameter, side): ``index`` (int32 position
@@ -73,7 +79,10 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
     that list). ``shared`` holds the global ``point`` and NLL ``minimum``, the
     global free-parameter ``covariance`` and its ``free`` indices, physical
     ``lower``/``upper`` bounds and optimization ``scale`` for every parameter,
-    and the target ``delta`` NLL. Each lane stops when |DeltaNLL - delta| is
+    and the target ``delta`` NLL, ``coupled`` (False for RooMultiPdf shape
+    parameters) and the global discrete ``indices`` (a one-element placeholder
+    without profiled choices; lax.map cannot batch zero-size outputs). ``discrete_fit(coordinates, short_coordinates, arrays)`` is the
+    conditional discrete fit, or None. Each lane stops when |DeltaNLL - delta| is
     within ``tolerance``, at a bound below the target, or after ``max_rounds``
     conditional fits. Lane statuses are in ``LANE_STATUS``.
     """
@@ -88,6 +97,8 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
         raise ValueError('max_rounds must be a positive integer')
     fit = make_fit_function(function, covariance=False, return_matrices=False, **fit_options)
     gradient = jax.grad(function)
+    if discrete_fit is not None:
+        from .parameter_info import COORDINATE_FIELDS
 
     def lane(spec, shared, arrays):
         i, side, free, slot, keep = (spec[name] for name in LANE_FIELDS)
@@ -101,6 +112,8 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
         cross = covariance[keep, slot]
         conditional = covariance[keep[:, None], keep[None, :]]-jnp.outer(cross, cross)/variance
         seed = .5*(conditional+conditional.T)/jnp.outer(scale, scale)
+        coupled = shared['coupled'][free]
+        seed = jnp.where(coupled[:, None] & coupled[None, :], seed, 0.)+jnp.diag(jnp.where(coupled, 0., 1.))
         physical_lower, physical_upper = lower[free], upper[free]
 
         def fit_at(t, start):
@@ -108,11 +121,17 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
             c = dict(reference=reference, free_indices=free, scale=scale,
                      lower=(physical_lower-reference[free])/scale, upper=(physical_upper-reference[free])/scale,
                      physical_lower=physical_lower, physical_upper=physical_upper, initial_inverse=seed)
-            result = fit(c, arrays)
-            return result, gradient(result['values'], arrays)[i]
+            if discrete_fit is None:
+                result = fit(c, arrays)
+                return result, gradient(result['values'], arrays)[i], shared['indices']
+            short = {n: arrays['discrete_fit__'+n] for n in COORDINATE_FIELDS}
+            result = discrete_fit(c, short, {**arrays, 'binned__discrete_indices': shared['indices']})
+            chosen = result['discrete_indices'].astype(shared['indices'].dtype)
+            slope = gradient(result['values'], {**arrays, 'binned__discrete_indices': chosen})[i]
+            return result, slope, chosen
 
         def body(s):
-            result, slope = fit_at(s['t'], s['start'])
+            result, slope, indices = fit_at(s['t'], s['start'])
             t = s['t']
             delta_nll = result['value']-shared['minimum']
             miss = delta_nll-delta
@@ -139,7 +158,7 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
             running = status == RUNNING
             return dict(t=jnp.where(running, proposal, t), start=result['values']+response*(proposal-t),
                         inside=inside, outside=outside, rounds=rounds, status=status,
-                        delta_nll=delta_nll, values=result['values'], slope=slope,
+                        delta_nll=delta_nll, values=result['values'], slope=slope, indices=indices,
                         fit_status=result['status'].astype(jnp.int32),
                         iterations=s['iterations']+result['iteration'].astype(jnp.int32),
                         function_evaluations=s['function_evaluations']+result['function_evaluations'].astype(jnp.int32),
@@ -151,10 +170,11 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
         state = dict(t=first, start=point+response*(first-center), inside=center,
                      outside=jnp.where(side > 0, jnp.inf, -jnp.inf), rounds=zero,
                      status=jnp.where(at_bound, 2, RUNNING).astype(jnp.int32), delta_nll=jnp.float64(0.),
-                     values=point, slope=jnp.float64(0.), fit_status=zero, iterations=zero,
+                     values=point, slope=jnp.float64(0.), indices=shared['indices'], fit_status=zero, iterations=zero,
                      function_evaluations=zero, gradient_evaluations=zero)
         final = jax.lax.while_loop(lambda s: s['status'] == RUNNING, body, state)
-        return {name: final[name] for name in ('t', 'delta_nll', 'status', 'rounds', 'values', 'slope', 'fit_status',
+        return {name: final[name] for name in ('t', 'delta_nll', 'status', 'rounds', 'values', 'slope', 'indices',
+                                               'fit_status',
                                                'iterations', 'function_evaluations', 'gradient_evaluations')}
 
     def run(lanes, shared, arrays):

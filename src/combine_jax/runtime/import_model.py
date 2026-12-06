@@ -58,7 +58,8 @@ def main(request_path, generation_path, directory):
         assert data.sumEntries() == generation['dataset']['sum_weights']
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
-            discrete_policy='profile' if config['discrete_policy']=='profile' else 'fixed')
+            discrete_policy='profile' if config['discrete_policy']=='profile' else 'fixed',
+            discrete_profile_mode=config.get('discrete_profile_mode', 'independent'))
     assert model.metadata['provenance']['dataset']['identity'] == identity
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':

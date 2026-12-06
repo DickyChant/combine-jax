@@ -4,6 +4,17 @@ import time
 from .profile_compiler import ProfileCompiler
 
 
+def discrete_scan(fit):
+    """Wrap a discrete fit(coordinates, short, arrays) as a one-row profile scan."""
+    from .parameter_info import COORDINATE_FIELDS
+
+    def scan(c, a):
+        result = fit({n: v[0] for n, v in c.items()},
+                     {n: a['discrete_fit__'+n] for n in COORDINATE_FIELDS}, a)
+        return {n: v[None, ...] for n, v in result.items()}
+    return scan
+
+
 class MultiDimProfiler(ProfileCompiler):
     """Global fit and fixed-parameter profiles, without limit-specific bounds.
 
@@ -26,8 +37,8 @@ class MultiDimProfiler(ProfileCompiler):
 
         if not jax.config.x64_enabled:
             raise ValueError('MultiDimFit requires float64')
-        if not 0 < compiler_memory_limit_gib <= 8:
-            raise ValueError('Static memory guard must be positive and at most 8 GiB')
+        if not 0 < compiler_memory_limit_gib <= 16:
+            raise ValueError('Static memory guard must be positive and at most 16 GiB')
         started = time.perf_counter()
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
@@ -70,25 +81,34 @@ class MultiDimProfiler(ProfileCompiler):
             self._check_parameters(group)
         representatives = {len(group): group for group in groups}
         representatives[0] = ()
+        self.discrete_driver = None
         if self.discrete:
             from .discrete import make_discrete_channels_function
-            from .discrete_fit import make_discrete_fit_function
             small = make_discrete_channels_function(model)
+            # Independent shapes use the sequential native ordering; shared
+            # shapes (e.g. HIG-23-006) need the native masking replay driver.
+            self.discrete_driver = model.metadata['discrete_profile'].get('driver', 'independent')
+            if self.discrete_driver == 'native_batched':
+                from .discrete_batched_fit import make_batched_discrete_fit_function as factory
+            elif self.discrete_driver == 'independent':
+                from .discrete_fit import make_discrete_fit_function as factory
+            else:
+                raise ValueError('Unknown imported discrete profile driver: '+repr(self.discrete_driver))
+
+            def discrete_fit(options):
+                return factory(model, _full_function=function, _channel_function=small, **options)
             short = fit_coordinates(self.info, fixed={n: float(v) for n, v, used in
                 zip(self.names, self.info.arrays['initial'], self.union, strict=True) if not used})
             self.arrays.update(jax.device_put({'discrete_fit__'+n: short[n] for n in COORDINATE_FIELDS}))
+            # The returned closures hold no reference to the host model.
+            self._discrete_conditional_fit = discrete_fit(self._fit_options)
         for count, group in representatives.items():
             coordinates = self._coordinate_template({n: float(self.info.arrays['initial'][self.names.index(n)])
                                                       for n in group})
             options = dict(self._fit_options,
                            edm_validation=global_edm_validation if not count else edm_validation)
             if self.discrete:
-                fit = make_discrete_fit_function(model, _full_function=function,
-                    _channel_function=small, **options)
-                def scan(c, a, fit=fit):
-                    result = fit({n: v[0] for n, v in c.items()},
-                        {n: a['discrete_fit__'+n] for n in COORDINATE_FIELDS}, a)
-                    return {n: v[None, ...] for n, v in result.items()}
+                scan = discrete_scan(self._discrete_conditional_fit if count else discrete_fit(options))
             else:
                 scan = make_profile_scan_function(function, **options)
             key = 'global' if count == 0 else 'conditional_'+str(count)
@@ -151,6 +171,7 @@ class MultiDimProfiler(ProfileCompiler):
         result, record = self._fit('global', self._coordinates['global'], {}, self.arrays)
         self.global_point = result['values'][0]
         self.global_value = record['value']
+        self._curvature = self.curvature_record = None
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
 
@@ -184,22 +205,18 @@ class MultiDimProfiler(ProfileCompiler):
         key = 'conditional_'+str(count)
         if key in self.executables:
             return
-        if self.discrete:
-            raise NotImplementedError('Declare discrete-profile conditional groups when constructing the driver')
         a = self.info.arrays
         group = [n for n, lo, hi in zip(self.names, a['lower'], a['upper'], strict=True) if lo != hi][:count]
         if len(group) != count:
             raise ValueError('Fewer floating parameters than the fixed-parameter count')
         self._coordinates[key] = jax.device_put(self._coordinate_template(
             {n: float(a['initial'][self.names.index(n)]) for n in group}))
-        self._pending_compile[key] = (jax.jit(make_profile_scan_function(self._function, **self._fit_options)),
-                                      self._coordinates[key])
+        scan = (discrete_scan(self._discrete_conditional_fit) if self.discrete
+                else make_profile_scan_function(self._function, **self._fit_options))
+        self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
         self.compile()
 
-    def _continuous_only(self, what):
-        if self.discrete:
-            raise NotImplementedError(what+' across profiled discrete choices is not implemented; '
-                                      'use the sequential profile impacts')
+    def _require_global(self):
         if self.global_point is None:
             raise RuntimeError('Run a converged global fit first')
 
@@ -209,30 +226,54 @@ class MultiDimProfiler(ProfileCompiler):
         Returns ``dict(free=<global free indices>, covariance=<device matrix>)``.
         Computed once per global fit; a Hessian that is not positive definite
         raises, since neither Hesse nor batched impacts can then be trusted.
+
+        With profiled discrete choices it is the curvature at the global
+        choice of every RooMultiPdf: the Hessian covers the parameters active
+        for that choice, and each inactive shape parameter (flat there) gets a
+        decoupled variance of its squared optimization scale.
         """
         import jax
+        import jax.numpy as jnp
+        import numpy as np
         from .batched_impacts import make_global_curvature
         from .fitting import COVARIANCE_STATUS
         from .parameter_info import fit_coordinates
-        self._continuous_only('The global covariance')
+        self._require_global()
         if self._curvature is not None:
             return self._curvature
-        free = fit_coordinates(self.info)['free_indices']
-        arguments = (self.global_point, jax.device_put(free), self.arrays)
-        if 'curvature' not in self.executables:
-            self.executables['curvature'] = self._compile(jax.jit(make_global_curvature(self._function)),
-                                                          arguments, 'curvature', self._compiler_memory_limit_gib)
+        coordinates = fit_coordinates(self.info)
+        free = coordinates['free_indices']
+        active_free, arrays = free, self.arrays
+        if self.discrete:
+            from .discrete import active_parameters
+            arrays = {**self.arrays, 'binned__discrete_indices': self.global_indices}
+            active = np.asarray(jax.device_get(active_parameters(self.global_indices, self.arrays)))
+            active_free = free[active[free]]
+        arguments = (self.global_point, jax.device_put(active_free), arrays)
+        key = 'curvature' if len(active_free) == len(free) else f'curvature_{len(active_free)}'
+        if key not in self.executables:
+            self.executables[key] = self._compile(jax.jit(make_global_curvature(self._function)),
+                                                  arguments, key, self._compiler_memory_limit_gib)
         start = time.perf_counter()
-        result = jax.block_until_ready(self.executables['curvature'](*arguments))
+        result = jax.block_until_ready(self.executables[key](*arguments))
         elapsed = time.perf_counter()-start
         self.timings['execution_seconds'] += elapsed
         summary = {n: jax.device_get(result[n]).item() for n in ('status', 'value', 'asymmetry', 'inverse_residual')}
         status = int(summary['status'])
         self.curvature_record = dict(summary, kind='curvature', covariance_status=COVARIANCE_STATUS[status],
                                      free_parameters=int(len(free)), execution_seconds=elapsed)
+        if self.discrete:
+            self.curvature_record.update(active_parameters=int(len(active_free)),
+                                         discrete_indices=np.asarray(jax.device_get(self.global_indices)).tolist())
         if status != 0:
             raise RuntimeError('Global Hessian is not a valid covariance: '+COVARIANCE_STATUS[status])
-        self._curvature = dict(free=free, covariance=result['covariance'])
+        covariance = result['covariance']
+        if len(active_free) != len(free):
+            position = {int(j): k for k, j in enumerate(free)}
+            rows = np.array([position[int(j)] for j in active_free])
+            embedded = jnp.diag(jnp.asarray(coordinates['scale'])**2)
+            covariance = embedded.at[rows[:, None], rows[None, :]].set(covariance)
+        self._curvature = dict(free=free, covariance=covariance)
         return self._curvature
 
     def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12):
@@ -271,7 +312,9 @@ class MultiDimProfiler(ProfileCompiler):
         shared = dict(point=self.global_point, minimum=jnp.float64(self.global_value),
                       covariance=curvature['covariance'], free=jax.device_put(free),
                       lower=jax.device_put(a['lower']), upper=jax.device_put(a['upper']),
-                      scale=jax.device_put(scale), delta=jnp.float64(delta_nll))
+                      scale=jax.device_put(scale), delta=jnp.float64(delta_nll),
+                      coupled=jax.device_put(~self.union),
+                      indices=(self.global_indices if self.discrete else jnp.zeros(1, dtype=jnp.int32)))
         count, width = len(specs), min(batch_size, len(specs))
         while True:
             padded = specs+[specs[-1]]*(-count % width)
@@ -280,7 +323,9 @@ class MultiDimProfiler(ProfileCompiler):
             if key in self.executables:
                 break
             run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
-                                    max_rounds=max_rounds, **self._fit_options)
+                                    max_rounds=max_rounds, discrete_fit=(self._discrete_conditional_fit
+                                                                         if self.discrete else None),
+                                    **self._fit_options)
             try:
                 self.executables[key] = self._compile(jax.jit(run), (lanes, shared, self.arrays), key,
                                                       self._compiler_memory_limit_gib)
@@ -303,6 +348,8 @@ class MultiDimProfiler(ProfileCompiler):
                         slope=float(result['slope'][k]), fit_status=int(result['fit_status'][k]),
                         **{n: int(result[n][k]) for n in ('iterations', 'function_evaluations',
                                                           'gradient_evaluations')})
+            if self.discrete:
+                lane['discrete_indices'] = np.asarray(result['indices'][k]).tolist()
             record = dict(lane, kind='impact_lane', fixed={name: lane['value']},
                           value=self.global_value+lane['delta_nll'], iteration=lane['iterations'],
                           status=0 if lane['status'] in ACCEPTED else lane['fit_status'] or 1,
