@@ -30,8 +30,12 @@ def validate_parameter_info(bundle):
     policy=m.get('fit_policy')
     if policy is not None:
         from .fit_policy import POLICY
-        if policy.get('policy')!=POLICY or policy.get('runtime_flags')!={'OPTIMIZE_BOUNDS':1,'UNBOUND_GAUSSIANS':0}:
+        flags=policy.get('runtime_flags')
+        if policy.get('policy')!=POLICY or flags not in ({'OPTIMIZE_BOUNDS':1,'UNBOUND_GAUSSIANS':0},
+                                                          {'OPTIMIZE_BOUNDS':0,'UNBOUND_GAUSSIANS':0}):
             raise ValueError('Unsupported fit policy')
+        if flags['OPTIMIZE_BOUNDS']==0 and policy['nuisance_bounds_removed']:
+            raise ValueError('OPTIMIZE_BOUNDS=0 keeps every stored nuisance range')
         expected|={'stored_lower','stored_upper'}
     if set(a)!=expected:raise ValueError('Invalid parameter fields')
     for name,value in a.items():

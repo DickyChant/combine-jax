@@ -38,7 +38,7 @@ def make_global_curvature(function, *, column_batch_size=1, linearization='recom
     """Return ``curvature(point, free, arrays)`` for an outer JIT.
 
     It gives the exact AD Hessian of the NLL in the ``free`` parameters at
-    ``point``, its unmodified inverse, and a status with the codes of
+    ``point`` (``hessian``), its unmodified inverse, and a status with the codes of
     ``fitting.COVARIANCE_STATUS``: 0 valid, 2 nonfinite, 3 asymmetric,
     4 not positive definite, 5 inverse failed.
     """
@@ -64,7 +64,7 @@ def make_global_curvature(function, *, column_batch_size=1, linearization='recom
         status = jnp.where(~finite, 2, jnp.where(asymmetry > 1e-8, 3, jnp.where(~positive, 4,
                            jnp.where(~valid, 5, 0))))
         return dict(value=value, gradient=gradient, covariance=inverse, status=status,
-                    asymmetry=asymmetry, inverse_residual=residual)
+                    asymmetry=asymmetry, inverse_residual=residual, hessian=h)
     return curvature
 
 

@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`); `--algo grid`, `singles`, `impact` | observed data (`-D`), `--snapshotName`, contours |
+| `-M MultiDimFit` | Asimov data (`-t -1`) or a selected dataset (`-D`, with `--snapshotName`); `--algo grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
@@ -25,7 +25,8 @@ with an error that lists the implemented ones.
 These Combine options keep their meaning: the workspace given positionally or
 with `-d/--datacard`, `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
 `--setParameters`, `--setParameterRanges`, `--freezeParameters`,
-`--freezeNuisanceGroups`, `-t -1`, `--points`, `--gridPoints`, `--alignEdges`
+`--freezeNuisanceGroups`, `--freezeWithAttributes`, `-t -1`, `-D/--dataset`,
+`--snapshotName`, `--points`, `--gridPoints`, `--alignEdges`
 (default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
 `--saveWorkspace`, `--robustFit`, `--X-rtd`, `--rMax`, `-C/--cl`, `--rAbsAcc`,
 `--rRelAcc`, `-s/--seed` (default 123456) and `-n/--name`. Output files are named
@@ -36,7 +37,10 @@ options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
 `--discrete-policy reject|fixed|profile` for RooMultiPdf, `--threads`,
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).
-`--algo batch-impacts` is also non-native: it runs many impact fits in one job.
+`--algo batch-impacts` is also non-native: it runs many impact fits in one job
+(without `-P`, the POI and every floating parameter); `--jax-impact-top N` ranks
+them by Hesse impact and fits the leading N. `--jax-analysis` sets the data policy
+for `-D` (see below).
 `--impact-method auto|profile|batched|hesse` and `--impact-batch` choose how impacts are
 computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
@@ -107,14 +111,23 @@ silent midpoint. Any failed fit fails the command; its last fit checkpoint is
 retained in the sidecar when available. Stage logs are retained in the printed
 work directory. Existing output files are not overwritten.
 
-## MultiDimFit on Asimov data
+## MultiDimFit
 
 `combine-jax -M MultiDimFit` provides grid scans, profile intervals and nuisance
 impacts. Counting-card comparisons against native v10
 pass. A four-point 1D Asimov scan also passes through law against native v10;
-2D and nuisance-impact comparisons are ongoing. These methods
-require `--toys -1` and an explicit generation value for every POI. They do not
-read observed data or use a post-fit snapshot.
+2D and nuisance-impact comparisons are ongoing.
+
+The data are either the Asimov dataset generated with `-t -1`, which needs an
+explicit generation value for every POI, or an existing dataset selected with
+`-D`, as in Combine: a workspace dataset, or an object in the input file such as
+the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
+loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
+freeze options apply, so a post-fit snapshot is the starting point. A selected
+dataset counts as observed unless its name contains `asimov`; observed data run
+only with `--jax-analysis hig23006` or `synthetic`, and the default `blind` policy
+refuses them. `--setParameters` also sets RooCategory indices, such as the
+RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
@@ -130,7 +143,22 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
   --setParameters r=0 --setParameterRanges r=0,3 \
   --algo batch-impacts -P r,lumi,background_norm --backend gpu \
   --output impacts.root
+
+# A post-fit snapshot and its saved Asimov toy; impacts of the 100 leading parameters
+combine-jax -M MultiDimFit snapshot.root -D toys/toy_asimov --snapshotName MultiDimFit \
+  --redefineSignalPOIs r --X-rtd MINIMIZER_skipDiscreteIterations \
+  --algo batch-impacts --jax-impact-top 100 --backend gpu --output impacts
 ```
+
+On a RooMultiPdf card, a snapshot and `toys/toy_asimov` written by native Combine
+v10.3.3 give r = 1.00061 +0.44062 -0.39631 with `-D toys/toy_asimov --snapshotName
+MultiDimFit`, against 1.00059 +0.44093 -0.39631 natively with strategy 0 (native
+strategy 1 does not converge on this card).
+
+`--backend gpu` runs on one full CUDA GPU (any model JAX supports; MIG slices are
+refused). The native stage and the import follow the native reference, Combine
+v10.3.3 on ROOT 6.30: its RooCBShape formula, and analytic-profile values clipped at
+their bounds.
 
 Use the parameter names from the actual workspace and ranges where the native
 likelihood is defined. Invalid points remain explicit failures. Two-dimensional grids take
@@ -171,10 +199,18 @@ intervals report those choices. Both discrete drivers are supported: independent
 follows native `MINIMIZER_multiMin_maskChannels=2`). `--X-rtd` accepts the native
 discrete-profiling settings `MINIMIZER_freezeDisassociatedParams`,
 `MINIMIZER_multiMin_hideConstants`, `MINIMIZER_multiMin_maskConstraints` and
-`MINIMIZER_multiMin_maskChannels=2` with `--discrete-policy profile`, so native commands run
-unchanged. They are recorded and change nothing: the discrete fit was validated against
-native runs that use them. Large models can raise the
-compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, GPU only). On cards of
+`MINIMIZER_multiMin_maskChannels=2`, so native commands run unchanged. They are recorded
+and change nothing: the discrete fit was validated against native runs that use them.
+`MINIMIZER_skipDiscreteIterations` keeps the choices fixed, as `--discrete-policy fixed`.
+`OPTIMIZE_BOUNDS=0` keeps the stored nuisance ranges in the fit, as natively.
+`MINIMIZER_MaxCalls`, `MINIMIZER_analytic`, `FAST_VERTICAL_MORPH`,
+`SIMNLL_GROUPCONSTRAINTS` and `CACHINGPDF_NOCLONE` have no combine-jax counterpart: they
+apply to the native stage only, and are recorded. Large models can raise the
+compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, GPU only).
+Hesse and batched impacts both start from the global covariance, an exact AD Hessian
+built column by column; `--jax-hessian-batch` sets how many columns are computed
+together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes
+the speed, not the covariance. On cards of
 31 and 101 nuisances, `batched` impacts matched native Combine v10.3.3 to 0.008 and
 0.005 of the POI uncertainty, against 0.026 and 0.016 for `profile` with the default
 strategy 0, and its fit stage took 5.7 s instead of 131 s for 101 nuisances on one CPU.
@@ -271,8 +307,8 @@ needed. Shared software and credentials follow the existing inference workflow.
 
 These subcommands are development tools, not the public interface. They are
 documented here because the HIG-23-006 kl scans on a post-fit snapshot and on
-observed data still run through them; `-M MultiDimFit -D <dataset>
---snapshotName <name>` will replace them once it is validated.
+observed data were run through them. `-M MultiDimFit -D <dataset>
+--snapshotName <name>` now covers these inputs through the public interface.
 
 `import`, `fit` and `scan` need no `private_tools/` files. Use the runtime above (or refresh its code and rebundle).
 `import` runs in its isolated pip ROOT environment; `fit` and `scan` run ROOT-free

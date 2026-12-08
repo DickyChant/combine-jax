@@ -23,7 +23,16 @@ class ProfileCompiler:
         release()
         progress('compiling')
         start = time.perf_counter()
-        compiled = lowered.compile()
+        try:
+            compiled = lowered.compile()
+        except Exception as exc:
+            # XLA's autotuner can run out of device memory before any memory
+            # analysis exists; callers treat that like the static guard.
+            if 'RESOURCE_EXHAUSTED' not in str(exc):
+                raise
+            self.timings['compile_seconds'] += time.perf_counter()-start
+            raise MemoryError(f'{name} compilation ran out of device memory: '
+                              +str(exc).strip().splitlines()[0][:300]) from exc
         self.timings['compile_seconds'] += time.perf_counter()-start
         memory = compiled.memory_analysis()
         if memory is None:

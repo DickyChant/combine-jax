@@ -1,4 +1,4 @@
-"""Measured ROOT-free MultiDimFit execution on an explicitly generated Asimov."""
+"""Measured ROOT-free MultiDimFit execution on the prepared dataset (generated Asimov or selected)."""
 from importlib.metadata import version
 import json
 import os
@@ -14,15 +14,17 @@ from .resources import Resources, provenance, save_json, sha
 def resolve_impact_method(driver, config):
     """The impact method to run, and why the default fell back to profile (else None).
 
-    The default (auto) batched method needs a valid global covariance; without
-    one it falls back to Combine's sequential procedure, compiling the
-    conditional executable it then needs. An explicit method is never changed.
+    The default (auto) batched method seeds its lanes from the global
+    covariance, or from its saddle-free form when the Hessian has nonpositive
+    eigenvalues; without either it falls back to Combine's sequential
+    procedure, compiling the conditional executable it then needs. An explicit
+    method is never changed.
     """
     method = config.get('impact_method', 'profile')
     if method != 'batched' or not config.get('impact_method_default'):
         return method, None
     try:
-        driver.global_covariance()
+        driver.global_covariance(saddle_free=True)
     except RuntimeError as exc:
         driver.ensure_conditional(1)
         return 'profile', str(exc)
@@ -35,21 +37,24 @@ def main(request_path, preparation_path, output):
     stack = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
     config = json.loads(Path(request_path).read_text())
-    if config['method'] != 'MultiDimFit' or config['run'] != 'expected':
-        raise ValueError('Explicit Asimov MultiDimFit request required')
+    if config['method'] != 'MultiDimFit' or config['run'] not in ('expected', 'selected'):
+        raise ValueError('Explicit Asimov or selected-dataset MultiDimFit request required')
     if config['backend'] == 'gpu':
         os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
-    from ..methods.multidim import scan, impacts, batched_impacts, hesse_impacts, DELTA68
+    from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking,
+                                    floating_parameters, DELTA68)
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
     if preparation['generation']['config'] != config:
         raise ValueError('Generation request differs from the fit request')
-    if preparation['status'] != 'imported_native_v10_nominal_asimov':
-        raise ValueError('Only the native nominal Asimov artifact is accepted')
+    expected_status = ('imported_native_v10_selected_dataset' if config['run'] == 'selected'
+                       else 'imported_native_v10_nominal_asimov')
+    if preparation['status'] != expected_status:
+        raise ValueError('Expected a '+expected_status+' preparation')
     path = Path(preparation['model'])
     for name, checksum in preparation['model_sha256'].items():
         if sha(path/name) != checksum:
@@ -63,7 +68,7 @@ def main(request_path, preparation_path, output):
         devices=[dict(platform=d.platform, kind=d.device_kind) for d in devices],
         versions={n: version(n) for n in ('jax', 'jaxlib', 'numpy', 'scipy')},
         profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'],
-        curvature_linearization='recompute', curvature_column_batch_size=1)
+        curvature_linearization='recompute', curvature_column_batch_size=config.get('hessian_batch', 1))
     if config['backend'] == 'gpu':
         report['versions']['jax-cuda12-plugin'] = version('jax-cuda12-plugin')
     def save():
@@ -82,7 +87,8 @@ def main(request_path, preparation_path, output):
     driver = None
     try:
         method = config.get('impact_method', 'profile')
-        groups = [tuple(config['pois'])] if config['algo'] == 'grid' else [(n,) for n in config['impact_parameters']]
+        groups = ([tuple(config['pois'])] if config['algo'] == 'grid'
+                  else [(n,) for n in config['impact_parameters'] or ()])
         if config['algo'] != 'grid' and method != 'profile':
             # Batched lanes and Hesse need no conditional executable; a failed
             # lane compiles one on demand for its sequential retry.
@@ -92,6 +98,7 @@ def main(request_path, preparation_path, output):
             edm_validation=config['edm_validation'],
             global_edm_validation=config.get('global_edm_validation'),
             compile_progress=compile_progress, fit_progress=fit_progress,
+            hessian_batch_size=config.get('hessian_batch', 1),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         release_compilation_cache()
@@ -106,7 +113,18 @@ def main(request_path, preparation_path, output):
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:
                 raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
-            arguments = (driver, config['poi'], config['impact_parameters'])
+            poi = config['poi']
+            parameters = config['impact_parameters']
+            if parameters is None:
+                parameters = floating_parameters(driver, poi)
+                report['impact_parameters'] = parameters
+            if config.get('impact_top'):
+                # Rank every parameter by its Hesse impact; the chosen method then runs on the leaders.
+                ranked, ranking = hesse_ranking(driver, poi, parameters, nll0=nll0, delta_nll=delta)
+                report.update(hesse_impact_results=ranked, impact_ranking=ranking)
+                parameters = [poi]+[r['parameter'] for r in ranking[:config['impact_top']]]
+                save()
+            arguments = (driver, poi, parameters)
             method, fallback = resolve_impact_method(driver, config)
             if fallback:
                 print(f'impact method profile: {fallback}', flush=True)
@@ -115,7 +133,8 @@ def main(request_path, preparation_path, output):
                 result = hesse_impacts(*arguments, nll0=nll0, delta_nll=delta)
             elif method == 'batched':
                 result = batched_impacts(*arguments, nll0=nll0, delta_nll=delta, batch_size=config['impact_batch'])
-                report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes)
+                report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes,
+                              impact_seed_covariance=driver.impact_seed_covariance)
             else:
                 result = impacts(*arguments, nll0=nll0, delta_nll=delta)
             if driver.curvature_record:
@@ -131,6 +150,8 @@ def main(request_path, preparation_path, output):
     finally:
         if driver is not None:
             report.update(timings=driver.timings, compiler_memory=driver.compiler_memory)
+            if driver.curvature_record:  # also when the covariance failed: it holds the diagnosis
+                report['global_curvature'] = driver.curvature_record
         monitor.close()
         report.update(process_seconds=time.perf_counter()-started,
             jax_allocator_final=devices[0].memory_stats(), root_imported='ROOT' in sys.modules)

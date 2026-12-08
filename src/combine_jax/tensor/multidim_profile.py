@@ -15,6 +15,69 @@ def discrete_scan(fit):
     return scan
 
 
+def scaled_eigen(hessian, scale):
+    """Ascending eigenvalues and eigenvectors of the symmetrized Hessian in optimization-scale units."""
+    import jax
+    import jax.numpy as jnp
+    return jax.jit(lambda h, d: jnp.linalg.eigh(d[:, None]*(h+h.T)/2*d[None, :]))(hessian, jnp.asarray(scale))
+
+
+def saddle_free_covariance(values, vectors, scale):
+    """Inverse Hessian with every nonpositive scaled eigenvalue replaced by its magnitude.
+
+    ``values`` and ``vectors`` come from ``scaled_eigen``. Positive
+    eigen-directions keep their exact curvature; a negative eigenvalue gives
+    way to |lambda| and an exactly flat one to n eps max|lambda|. This is a
+    covariance for ranking parameters and seeding fits only, never for
+    reported uncertainties. Minuit's MnPosDef instead inflates the whole
+    diagonal by 0.001 lambda_max - lambda_min, which changes every direction.
+    Returns the covariance in physical units and how many eigenvalues changed.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def build(values, vectors, scale):
+        floor = values.shape[0]*jnp.finfo(values.dtype).eps*jnp.maximum(jnp.max(jnp.abs(values)), 1.)
+        magnitude = jnp.where(values > 0, values, jnp.maximum(-values, floor))
+        inverse = (vectors/magnitude[None, :])@vectors.T
+        return scale[:, None]*(inverse+inverse.T)/2*scale[None, :], jnp.sum(values <= 0)
+    covariance, replaced = jax.jit(build)(values, vectors, jnp.asarray(scale))
+    return covariance, int(replaced)
+
+
+def curvature_diagnostics(hessian, names, scale, *, count=5, members=6, eigen=None):
+    """Why a Hessian is not a covariance: its nonpositive diagonal and smallest eigen-directions.
+
+    Eigenvalues are those of the Hessian in units of each parameter's
+    optimization scale (``scaled_eigen``, or ``eigen`` when already
+    computed), so directions of different parameters compare. Each of the
+    ``count`` smallest lists the ``members`` parameters that dominate its
+    eigenvector.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    values, vectors = scaled_eigen(hessian, scale) if eigen is None else eigen
+    values = np.asarray(jax.device_get(values))
+    smallest = []
+    for k in range(min(count, len(values))):
+        vector = np.asarray(jax.device_get(vectors[:, k]))
+        order = np.argsort(-np.abs(vector))[:members]
+        smallest.append(dict(eigenvalue=float(values[k]),
+                             parameters={names[i]: float(vector[i]) for i in order}))
+    diagonal = np.asarray(jax.device_get(jnp.diagonal(hessian)))
+    bad = np.flatnonzero(~(diagonal > 0))
+    lead = smallest[0] if smallest else None
+    summary = (f'{int(np.sum(values <= 0))} nonpositive of {len(values)} scaled eigenvalues, '
+               f'{len(bad)} nonpositive diagonal entries'
+               +(f'; smallest {lead["eigenvalue"]:.3g} along '+', '.join(
+                   f'{n} {v:+.2f}' for n, v in list(lead['parameters'].items())[:3]) if lead else ''))
+    return dict(summary=summary, nonpositive_eigenvalues=int(np.sum(values <= 0)),
+                largest_eigenvalue=float(values[-1]) if len(values) else None, smallest=smallest,
+                nonpositive_diagonal={names[i]: float(diagonal[i]) for i in bad[:50]},
+                nonpositive_diagonal_count=int(len(bad)))
+
+
 class MultiDimProfiler(ProfileCompiler):
     """Global fit and fixed-parameter profiles, without limit-specific bounds.
 
@@ -28,7 +91,7 @@ class MultiDimProfiler(ProfileCompiler):
                  compiler_memory_limit_gib=8., release_compile_cache=True,
                  compile_progress=None, fit_progress=None, defer_compile=False,
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
-                 progress_path=False):
+                 progress_path=False, hessian_batch_size=1):
         import jax
         import numpy as np
         from .model import make_model_function
@@ -39,6 +102,11 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('MultiDimFit requires float64')
         if not 0 < compiler_memory_limit_gib <= 16:
             raise ValueError('Static memory guard must be positive and at most 16 GiB')
+        if type(hessian_batch_size) is not int or hessian_batch_size < 1:
+            raise ValueError('Hessian batch size must be a positive integer')
+        # Columns of the global covariance's Hessian per vmapped batch; halved if
+        # the static memory guard trips. The value is the same for every width.
+        self.hessian_batch_size = hessian_batch_size
         started = time.perf_counter()
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
@@ -72,8 +140,8 @@ class MultiDimProfiler(ProfileCompiler):
                                  edm_tolerance=.002*.1*up, edm_validation=edm_validation,
                                  column_batch_size=1, curvature_linearization='recompute',
                                  progress_every=progress_every, progress_path=progress_path)
-        self._curvature = self.curvature_record = None
-        self.failed_lanes = []
+        self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
+        self.failed_lanes, self.impact_seed_covariance = [], None
         self._pending_compile['objective'] = (jax.jit(function), self.initial)
         self._coordinates = {}
         groups = [tuple(group) for group in conditional_parameters]
@@ -171,7 +239,7 @@ class MultiDimProfiler(ProfileCompiler):
         result, record = self._fit('global', self._coordinates['global'], {}, self.arrays)
         self.global_point = result['values'][0]
         self.global_value = record['value']
-        self._curvature = self.curvature_record = None
+        self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
 
@@ -220,12 +288,17 @@ class MultiDimProfiler(ProfileCompiler):
         if self.global_point is None:
             raise RuntimeError('Run a converged global fit first')
 
-    def global_covariance(self):
+    def global_covariance(self, *, saddle_free=False):
         """Exact AD Hessian of the NLL in the global free parameters at the global minimum, inverted.
 
-        Returns ``dict(free=<global free indices>, covariance=<device matrix>)``.
-        Computed once per global fit; a Hessian that is not positive definite
-        raises, since neither Hesse nor batched impacts can then be trusted.
+        Returns ``dict(free=<global free indices>, covariance=<device matrix>,
+        saddle_free=False)``. Computed once per global fit; a Hessian that is
+        not positive definite raises, since Hesse uncertainties are then
+        undefined. A finite, symmetric one with nonpositive eigenvalues still
+        ranks parameters and seeds profile fits: with ``saddle_free`` its
+        ``saddle_free_covariance`` is returned instead, marked
+        ``saddle_free=True``. A failure is remembered, so a later call never
+        recomputes the Hessian.
 
         With profiled discrete choices it is the curvature at the global
         choice of every RooMultiPdf: the Hessian covers the parameters active
@@ -241,6 +314,10 @@ class MultiDimProfiler(ProfileCompiler):
         self._require_global()
         if self._curvature is not None:
             return self._curvature
+        if self._curvature_failure is not None:
+            if saddle_free and self._saddle_free is not None:
+                return self._saddle_free
+            raise RuntimeError(self._curvature_failure)
         coordinates = fit_coordinates(self.info)
         free = coordinates['free_indices']
         active_free, arrays = free, self.arrays
@@ -250,10 +327,30 @@ class MultiDimProfiler(ProfileCompiler):
             active = np.asarray(jax.device_get(active_parameters(self.global_indices, self.arrays)))
             active_free = free[active[free]]
         arguments = (self.global_point, jax.device_put(active_free), arrays)
-        key = 'curvature' if len(active_free) == len(free) else f'curvature_{len(active_free)}'
-        if key not in self.executables:
-            self.executables[key] = self._compile(jax.jit(make_global_curvature(self._function)),
-                                                  arguments, key, self._compiler_memory_limit_gib)
+
+        def embed(covariance, active_free):
+            if len(active_free) == len(free):
+                return covariance
+            position = {int(j): k for k, j in enumerate(free)}
+            rows = np.array([position[int(j)] for j in active_free])
+            embedded = jnp.diag(jnp.asarray(coordinates['scale'])**2)
+            return embedded.at[rows[:, None], rows[None, :]].set(covariance)
+        width = min(self.hessian_batch_size, max(len(active_free), 1))
+        while True:
+            key = 'curvature' if len(active_free) == len(free) else f'curvature_{len(active_free)}'
+            key += f'_columns{width}' if width > 1 else ''
+            if key in self.executables:
+                break
+            try:
+                self.executables[key] = self._compile(
+                    jax.jit(make_global_curvature(self._function, column_batch_size=width)),
+                    arguments, key, self._compiler_memory_limit_gib)
+                break
+            except MemoryError:
+                if width == 1:
+                    raise
+                width //= 2
+        self.hessian_batch_size = width
         start = time.perf_counter()
         result = jax.block_until_ready(self.executables[key](*arguments))
         elapsed = time.perf_counter()-start
@@ -261,19 +358,34 @@ class MultiDimProfiler(ProfileCompiler):
         summary = {n: jax.device_get(result[n]).item() for n in ('status', 'value', 'asymmetry', 'inverse_residual')}
         status = int(summary['status'])
         self.curvature_record = dict(summary, kind='curvature', covariance_status=COVARIANCE_STATUS[status],
-                                     free_parameters=int(len(free)), execution_seconds=elapsed)
+                                     free_parameters=int(len(free)), execution_seconds=elapsed,
+                                     column_batch_size=width)
         if self.discrete:
             self.curvature_record.update(active_parameters=int(len(active_free)),
                                          discrete_indices=np.asarray(jax.device_get(self.global_indices)).tolist())
         if status != 0:
-            raise RuntimeError('Global Hessian is not a valid covariance: '+COVARIANCE_STATUS[status])
-        covariance = result['covariance']
-        if len(active_free) != len(free):
-            position = {int(j): k for k, j in enumerate(free)}
-            rows = np.array([position[int(j)] for j in active_free])
-            embedded = jnp.diag(jnp.asarray(coordinates['scale'])**2)
-            covariance = embedded.at[rows[:, None], rows[None, :]].set(covariance)
-        self._curvature = dict(free=free, covariance=covariance)
+            message = 'Global Hessian is not a valid covariance: '+COVARIANCE_STATUS[status]
+            if status in (3, 4, 5):
+                try:
+                    names = [self.names[int(j)] for j in active_free]
+                    slot = {int(j): k for k, j in enumerate(free)}
+                    scale = np.asarray(coordinates['scale'])[[slot[int(j)] for j in active_free]]
+                    eigen = scaled_eigen(result['hessian'], scale)
+                    diagnostics = curvature_diagnostics(result['hessian'], names, scale, eigen=eigen)
+                    self.curvature_record['diagnostics'] = diagnostics
+                    message += '; '+diagnostics['summary']
+                    if status == 4:
+                        covariance, replaced = saddle_free_covariance(*eigen, scale)
+                        self._saddle_free = dict(free=free, saddle_free=True,
+                                                 covariance=embed(covariance, active_free))
+                        self.curvature_record['saddle_free'] = dict(replaced_eigenvalues=replaced)
+                except Exception as error:  # never mask the failure itself
+                    self.curvature_record['diagnostics_error'] = repr(error)
+            self._curvature_failure = message
+            if saddle_free and self._saddle_free is not None:
+                return self._saddle_free
+            raise RuntimeError(message)
+        self._curvature = dict(free=free, covariance=embed(result['covariance'], active_free), saddle_free=False)
         return self._curvature
 
     def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12):
@@ -295,7 +407,10 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Distinct impact parameters required')
         for name in parameters:
             self._check_parameters((name,))
-        curvature = self.global_covariance()
+        # The covariance only seeds each lane's crossing guess and BFGS metric; every
+        # end is still a converged conditional fit at the target DeltaNLL.
+        curvature = self.global_covariance(saddle_free=True)
+        self.impact_seed_covariance = 'saddle_free' if curvature['saddle_free'] else 'exact'
         coordinates = fit_coordinates(self.info)
         free = coordinates['free_indices']
         position = {int(j): k for k, j in enumerate(free)}
@@ -316,6 +431,12 @@ class MultiDimProfiler(ProfileCompiler):
                       coupled=jax.device_put(~self.union),
                       indices=(self.global_indices if self.discrete else jnp.zeros(1, dtype=jnp.int32)))
         count, width = len(specs), min(batch_size, len(specs))
+        # Each lane holds its dense conditional seed and BFGS inverse. A width
+        # whose arguments and those two matrices per lane already exceed the
+        # guard is not compiled: XLA can run out of memory while autotuning it.
+        resident = sum(getattr(x, 'nbytes', 0) for x in jax.tree_util.tree_leaves((shared, self.arrays)))
+        while width > 1 and resident+width*2*8*(len(free)-1)**2 > self._compiler_memory_limit_gib*2**30:
+            width //= 2
         while True:
             padded = specs+[specs[-1]]*(-count % width)
             lanes = jax.device_put({n: np.stack([s[n] for s in padded]) for n in LANE_FIELDS})

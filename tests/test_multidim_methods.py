@@ -101,8 +101,10 @@ def test_multidim_cli_requires_explicit_asimov():
     add_multidim_command(parser.add_subparsers(dest='command'))
     base = ['multidim', '-d', 'model.root', '--poi', 'r', '--algo', 'grid',
             '--gridPoints', '3', '--setParameterRanges', 'r=-2,2']
-    with pytest.raises(SystemExit):
-        parser.parse_args(base)
+    with pytest.raises(ValueError, match='exactly one of -t -1'):
+        request(parser.parse_args(base))
+    with pytest.raises(ValueError, match='exactly one of -t -1'):
+        request(parser.parse_args(base+['-t', '-1', '-D', 'toys/toy_asimov']))
     with pytest.raises(ValueError, match='Explicit nominal'):
         request(parser.parse_args(base+['-t', '-1']))
     config = request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1']))

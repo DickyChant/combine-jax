@@ -13,16 +13,20 @@ from .bundle import TensorBundle
 POLICY = 'combine_v11_default'
 
 
-def workspace_fit_state(workspace):
-    """Capture CLI-relevant state before extraction can move observables."""
+def workspace_fit_state(workspace, *, optimize_bounds=True):
+    """Capture CLI-relevant state before extraction can move observables.
+
+    ``optimize_bounds=False`` is Combine's ``--X-rtd OPTIMIZE_BOUNDS=0``: the
+    fitter keeps the stored nuisance ranges instead of removing them.
+    """
     config = workspace.obj('ModelConfig')
     if not config:
         raise ValueError('Missing ModelConfig')
     nuisances = config.GetNuisanceParameters()
     observables = config.GetObservables()
     optimized = sorted(v.GetName() for v in nuisances or ()
-        if v.InheritsFrom('RooRealVar') and v.getAttribute('optimizeBounds'))
-    return dict(policy=POLICY, runtime_flags=dict(OPTIMIZE_BOUNDS=1, UNBOUND_GAUSSIANS=0),
+        if optimize_bounds and v.InheritsFrom('RooRealVar') and v.getAttribute('optimizeBounds'))
+    return dict(policy=POLICY, runtime_flags=dict(OPTIMIZE_BOUNDS=int(bool(optimize_bounds)), UNBOUND_GAUSSIANS=0),
         nuisance_bounds_removed=optimized,
         fixed_real_values={v.GetName():float(v.getVal()) for v in workspace.allVars()
             if v.isConstant() or (v.getMin()==v.getMax() and v.GetName() not in optimized)},
@@ -32,14 +36,14 @@ def workspace_fit_state(workspace):
 
 
 @contextmanager
-def combine_v11_fit_context(workspace):
+def combine_v11_fit_context(workspace, *, optimize_bounds=True):
     """Use native default effective ranges during extraction, then restore them.
 
 Removal must precede extraction: bounds can enter constraint normalizations.
 The installed FitterAlgoBase::optimizeBounds policy is tested independently.
 Fixed parameters remain fixed even when their RooRealVar ranges are removed.
 """
-    state = workspace_fit_state(workspace)
+    state = workspace_fit_state(workspace, optimize_bounds=optimize_bounds)
     ranges = {n:(float(workspace.var(n).getMin()), float(workspace.var(n).getMax()))
         for n in state['nuisance_bounds_removed']}
     try:
@@ -80,7 +84,7 @@ def check_native_fit_state(workspace, model):
     expected = info.metadata.get('fit_policy')
     if expected is None:
         raise ValueError('Model lacks explicit Combine v11 fit policy; reimport before CLI fit timing')
-    actual = workspace_fit_state(workspace)
+    actual = workspace_fit_state(workspace, optimize_bounds=expected['runtime_flags']['OPTIMIZE_BOUNDS'] == 1)
     if actual != expected:
         keys = [key for key in expected if actual.get(key) != expected[key]]
         raise ValueError(f'Native/imported fit state differs: {keys}')

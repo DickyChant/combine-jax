@@ -1,4 +1,9 @@
-"""Standalone native Combine-v10 pre-fit generator (CMSSW Python 3.9 compatible)."""
+"""Standalone native Combine-v10 data preparation (CMSSW Python 3.9 compatible).
+
+Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
+(-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
+freeze handling as Combine, and records the native initial NLL.
+"""
 import fnmatch
 import hashlib
 import json
@@ -60,7 +65,13 @@ def discrete_snapshot(workspace):
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
-    if config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
+    selected = config.get('dataset') is not None
+    if selected:
+        if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
+            raise ValueError('A selected dataset is a MultiDimFit request')
+        if config['dataset']['kind'] == 'observed' and config['dataset']['analysis'] not in ('hig23006', 'synthetic'):
+            raise ValueError('Observed data are not authorized for this analysis')
+    elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
         raise ValueError('Native generation is blinded, pre-fit background-only')
     if not multidim and config['signal_strength'] != 0.:
         raise ValueError('Background-only Asimov is required')
@@ -91,6 +102,11 @@ def generate(request_path, directory):
     if not handle or handle.IsZombie():
         raise OSError(config['workspace'])
     ws = handle.Get('w')
+    if config.get('snapshot'):
+        # Combine loads --snapshotName before any range, value or freeze option.
+        if not ws.getSnapshot(config['snapshot']):
+            raise ValueError('Snapshot not found: '+config['snapshot'])
+        ws.loadSnapshot(config['snapshot'])
     mc = ws.obj('ModelConfig')
     requested_pois = config.get('pois', [config['poi']])
     poi = ws.var(requested_pois[0])
@@ -124,6 +140,13 @@ def generate(request_path, directory):
         variable.setRange(*limits)
     for name, value in config['parameters'].items():
         variable = ws.var(name)
+        category = None if variable else ws.cat(name)
+        if category:
+            # --setParameters also selects RooCategory states, such as RooMultiPdf indices.
+            if value != int(value) or not category.hasIndex(int(value)):
+                raise ValueError('Invalid category index for '+name)
+            category.setIndex(int(value))
+            continue
         if not variable:
             raise ValueError('Unknown assigned parameter '+name)
         if not variable.getMin() <= value <= variable.getMax():
@@ -141,6 +164,8 @@ def generate(request_path, directory):
         if not members:
             raise ValueError('Unknown nuisance group '+group)
         frozen.update(v.GetName() for v in members)
+    for attribute in config.get('freeze_attributes', []):
+        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
     if set(requested_pois) & frozen:
         raise ValueError('Cannot freeze a requested POI')
     for name in frozen:
@@ -159,6 +184,8 @@ def generate(request_path, directory):
         if set(definitions)-{'REMOVE_CONSTANT_ZERO_POINT'} or any(v not in (0, 1) for v in definitions.values()):
             raise ValueError('Unsupported MultiDimFit native runtime definitions')
         flags.update(definitions)
+        flags.update(config.get('native_definitions', {}))
+        flags.update(config.get('discrete_definitions', {}))
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)
@@ -169,26 +196,42 @@ def generate(request_path, directory):
     generation_values = {n: float(ws.var(n).getVal()) for n in requested_pois}
     signal_strength = generation_values[requested_pois[0]] if multidim else 0.
     generation_values[requested_pois[0]] = signal_strength
-    data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
-    if not data or data.sumEntries() <= 0:
-        raise RuntimeError('Empty native Asimov dataset')
-    for name, value in nominal.items():
-        if ws.var(name).getVal() != value:
-            raise RuntimeError('Generation changed nominal '+name)
-    if discrete_snapshot(ws)!=discrete:
-        raise RuntimeError('Generation changed nominal discrete configuration')
-    name = 'combine_jax_asimov_nominal' if multidim else 'combine_jax_asimov_bonly'
-    if ws.data(name):
-        raise ValueError('Reserved Asimov name already exists')
-    data.convertToTreeStore()
-    if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
-        raise RuntimeError('Asimov workspace import failed')
+    if selected:
+        name = config['dataset']['name']
+        data = ws.data(name)
+        if not data:
+            data = handle.Get(name)
+            if not data or not data.InheritsFrom('RooAbsData'):
+                raise ValueError('Dataset not found in the workspace or the input file: '+name)
+            name = 'combine_jax_selected_data'
+            if ws.data(name):
+                raise ValueError('Reserved dataset name already exists')
+            if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
+                raise RuntimeError('Selected dataset import failed')
+            data = ws.data(name)
+        if data.numEntries() <= 0 or data.sumEntries() <= 0:
+            raise RuntimeError('Empty selected dataset')
+    else:
+        data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
+        if not data or data.sumEntries() <= 0:
+            raise RuntimeError('Empty native Asimov dataset')
+        for name, value in nominal.items():
+            if ws.var(name).getVal() != value:
+                raise RuntimeError('Generation changed nominal '+name)
+        if discrete_snapshot(ws)!=discrete:
+            raise RuntimeError('Generation changed nominal discrete configuration')
+        name = 'combine_jax_asimov_nominal' if multidim else 'combine_jax_asimov_bonly'
+        if ws.data(name):
+            raise ValueError('Reserved Asimov name already exists')
+        data.convertToTreeStore()
+        if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
+            raise RuntimeError('Asimov workspace import failed')
     poi.setVal(signal_strength); poi.setConstant(False)
     nll0 = None
     removed_bounds = {}
     if multidim:
-        # FitterAlgoBase applies OPTIMIZE_BOUNDS before constructing its NLL.
-        for variable in mc.GetNuisanceParameters() or ():
+        # FitterAlgoBase applies OPTIMIZE_BOUNDS (default 1) before constructing its NLL.
+        for variable in (mc.GetNuisanceParameters() or ()) if config.get('optimize_bounds', True) else ():
             if variable.InheritsFrom('RooRealVar') and variable.getAttribute('optimizeBounds'):
                 removed_bounds[variable.GetName()] = (variable.getMin(), variable.getMax())
                 variable.removeMin(); variable.removeMax()
@@ -213,8 +256,11 @@ def generate(request_path, directory):
     saved = check.Get('w').data(name)
     if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
         raise RuntimeError('Saved Asimov differs on reopen')
-    report = dict(status='generated_native_v10_nominal_asimov' if multidim else 'generated_native_v10_background_asimov',
-        generation_kind='combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
+    report = dict(status='selected_native_v10_dataset' if selected else
+        'generated_native_v10_nominal_asimov' if multidim else 'generated_native_v10_background_asimov',
+        generation_kind='combine_selected_dataset' if selected else
+        'combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
+        selected_dataset=config['dataset'] if selected else None, snapshot=config.get('snapshot'),
         config=config, workspace=str(target), workspace_sha256=digest(target),
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),

@@ -154,7 +154,7 @@ def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
     return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll) for name in parameters}
 
 
-def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
+def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=False):
     """Impacts from the global covariance, as combineTool -M Impacts --approx hesse.
 
     No conditional fits run. Each parameter's interval is theta_i +-
@@ -163,9 +163,13 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
     is quadratic: asymmetric lnN, low counts, bounds and discrete choices make
     the profile impacts differ. With profiled RooMultiPdf choices the
     covariance is taken at the global choices, which every point keeps.
+    ``saddle_free`` accepts the saddle-free covariance of a Hessian that is
+    not positive definite (``MultiDimProfiler.global_covariance``); each
+    interval then says so in its algorithm.
     """
     _start(driver, parameters)
-    curvature = driver.global_covariance()
+    curvature = driver.global_covariance(saddle_free=saddle_free)
+    algorithm = 'hesse_saddle_free_covariance' if curvature['saddle_free'] else 'hesse_covariance'
     covariance = np.asarray(curvature['covariance'])
     free = [int(i) for i in curvature['free']]
     center = np.asarray(driver.global_point)
@@ -193,8 +197,32 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
         output[name] = dict(rows=impact_rows(driver, poi, name, *points, nll0=nll0),
                             interval=dict(parameter=name, center=float(center[i]), lower=ends['lower'],
                                           upper=ends['upper'], delta_nll=delta_nll,
-                                          sigma=math.sqrt(variance), algorithm='hesse_covariance', **choices))
+                                          sigma=math.sqrt(variance), algorithm=algorithm, **choices))
     return output
+
+
+def floating_parameters(driver, poi):
+    """The POI, then every other parameter left floating in the global fit (combineTool's default set)."""
+    from ..tensor.parameter_info import fit_coordinates
+    free = [driver.names[int(i)] for i in fit_coordinates(driver.info)['free_indices']]
+    if poi not in free:
+        raise ValueError('The POI is not floating: '+poi)
+    return [poi]+[n for n in free if n != poi]
+
+
+def hesse_ranking(driver, poi, parameters, *, nll0, delta_nll=.5):
+    """Hesse impacts of ``parameters`` and the non-POI ones by decreasing POI shift.
+
+    The shift is the larger of |POI(lower) - POI| and |POI(upper) - POI|, the
+    quantity impact plots rank by. Returns (impacts, ranking). A Hessian
+    that is not positive definite only along a few flat directions still
+    ranks, through its saddle-free covariance.
+    """
+    result = hesse_impacts(driver, poi, parameters, nll0=nll0, delta_nll=delta_nll, saddle_free=True)
+    center = float(np.asarray(driver.global_point)[driver.names.index(poi)])
+    shift = {n: max(abs(r['rows'][k]['parameters'][poi]-center) for k in (1, 2)) for n, r in result.items()}
+    ranked = sorted((n for n in parameters if n != poi), key=lambda n: -shift[n])
+    return result, [dict(parameter=n, hesse_poi_shift=shift[n]) for n in ranked]
 
 
 def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8, tolerance=5e-4,

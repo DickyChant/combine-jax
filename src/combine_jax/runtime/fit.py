@@ -14,7 +14,7 @@ def verify(backend, *, threads=None):
     from .cpu_threads import configure_cpu_threads
     configure_cpu_threads(backend, threads)
     if backend == 'gpu' and 'MIG-' in os.environ.get('CUDA_VISIBLE_DEVICES', ''):
-        raise RuntimeError('MIG allocations are unsupported; request a full A100/H100 GPU')
+        raise RuntimeError('MIG allocations are unsupported; request a full GPU')
     import jax
     devices = jax.devices()
     if not jax.config.x64_enabled or 'ROOT' in sys.modules:
@@ -22,8 +22,6 @@ def verify(backend, *, threads=None):
     if backend == 'gpu':
         if len(devices) != 1 or devices[0].platform != 'gpu':
             raise RuntimeError('Exactly one assigned GPU is required')
-        if not any(name in devices[0].device_kind for name in ('H100','A100')):
-            raise RuntimeError('Only H100/A100 is supported for this blinded campaign')
     elif any(d.platform != 'cpu' for d in devices):
         raise RuntimeError('CPU backend selected but non-CPU devices found')
     print('Devices verified:', [(d.platform,d.device_kind) for d in devices],

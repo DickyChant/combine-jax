@@ -164,7 +164,7 @@ def evaluate_model_numpy(model,theta):
     return np.sum(constraints)+np.sum(channels)+template_sum+model.arrays['offset']
 
 
-def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',analysis=None,dataset_kind=None,discrete_profile_mode='independent'):
+def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',analysis=None,dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
     """Complete supported workspace+card import; other shapes fail by name.
 
     Existing extraction is reused once at the boundary, including exact native
@@ -185,7 +185,7 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     if fit_policy!='workspace':
         from .fit_policy import POLICY,combine_v11_fit_context,attach_fit_policy
         if fit_policy!=POLICY:raise ValueError(f'Unsupported fit policy: {fit_policy}')
-        with combine_v11_fit_context(workspace) as (state,ranges):
+        with combine_v11_fit_context(workspace,optimize_bounds=optimize_bounds) as (state,ranges):
             model=from_workspace(workspace,datacard,data=data,analytic_barlow_beeston=analytic_barlow_beeston,
                 compact_shape_data=compact_shape_data,compact_density_storage=compact_density_storage,
                 template_convention=template_convention,discrete_policy=discrete_policy,

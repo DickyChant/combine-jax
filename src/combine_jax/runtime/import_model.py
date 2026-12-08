@@ -1,4 +1,4 @@
-"""Isolated pip ROOT import; consume only the native pre-fit Asimov dataset."""
+"""Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected)."""
 from importlib.metadata import version
 import json
 import os
@@ -39,7 +39,9 @@ def main(request_path, generation_path, directory):
     config = json.loads(Path(request_path).read_text())
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
-    assert generation['status'] == ('generated_native_v10_nominal_asimov' if multidim
+    selected = config.get('dataset') is not None
+    assert generation['status'] == ('selected_native_v10_dataset' if selected else
+                                    'generated_native_v10_nominal_asimov' if multidim
                                     else 'generated_native_v10_background_asimov')
     assert generation['config'] == config
     if not multidim:
@@ -56,8 +58,14 @@ def main(request_path, generation_path, directory):
         data = workspace.data(name)
         assert data.numEntries() == generation['dataset']['entries']
         assert data.sumEntries() == generation['dataset']['sum_weights']
+        # The native reference is Combine v10.3.3 on ROOT 6.30: follow its RooCBShape
+        # formula and its clipping of analytic-profile values at their bounds.
+        if not generation['root_version'].startswith('6.30'):
+            raise RuntimeError('Native reference must be ROOT 6.30; got '+generation['root_version'])
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
+            cbshape_convention='root630', profile_bounds_policy='clip',
+            optimize_bounds=config.get('optimize_bounds', True),
             discrete_policy='profile' if config['discrete_policy']=='profile' else 'fixed',
             discrete_profile_mode=config.get('discrete_profile_mode', 'independent'))
     assert model.metadata['provenance']['dataset']['identity'] == identity
@@ -67,18 +75,22 @@ def main(request_path, generation_path, directory):
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(
-        poi=config['poi'], signal_strength=generation['signal_strength'], mode='prefit',
+        poi=config['poi'], signal_strength=generation['signal_strength'], mode='selected' if selected else 'prefit',
+        selected_dataset=config.get('dataset'), snapshot=config.get('snapshot'),
         dataset=name, dataset_identity=identity, source_workspace_sha256=generation['source_workspace_sha256'],
         native_asimov_workspace_sha256=generation['workspace_sha256'],
         globals=generation['globals'], root_version=generation['root_version'], combine_version='10.3.3',
-        template_convention='v10_density', native_generation=True,
-        fit_bounds_policy='optimize_bounds_multidimfit' if multidim else 'workspace_ranges_asymptotic',
+        template_convention='v10_density', native_generation=not selected,
+        cbshape_convention='root630', profile_bounds_policy='clip',
+        fit_bounds_policy=('optimize_bounds_multidimfit' if config.get('optimize_bounds', True)
+                           else 'stored_ranges_multidimfit') if multidim else 'workspace_ranges_asymptotic',
         conditional_fit=None,
         discrete_policy=config['discrete_policy'] if choices else 'profile',
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
         native_discrete=generation.get('discrete',{}))
     model.save(directory/'model')
-    report = dict(status='imported_native_v10_nominal_asimov' if multidim else 'imported_native_v10_background_asimov',
+    report = dict(status='imported_native_v10_selected_dataset' if selected else
+        'imported_native_v10_nominal_asimov' if multidim else 'imported_native_v10_background_asimov',
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
         dataset=dict(name=name, identity=identity), generation=generation,

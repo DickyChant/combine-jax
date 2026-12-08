@@ -48,7 +48,7 @@ def run_limit(args):
                            args.freezeParameters, args.mass is not None, args.workdir,args.template_convention)):
         raise ValueError('Workspace preparation options cannot change a prepared --model; prepare a new model')
     if args.backend == 'gpu' and (args.workspace or not os.environ.get('_CONDOR_SCRATCH_DIR')):
-        raise ValueError('GPU limits require a prepared --model inside an authorized HTCondor A100/H100 job')
+        raise ValueError('GPU limits require a prepared --model inside an HTCondor GPU job')
     os.environ['JAX_ENABLE_X64'] = 'true'
     os.environ['JAX_PLATFORMS'] = 'cuda' if args.backend == 'gpu' else 'cpu'
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
@@ -62,7 +62,7 @@ def run_limit(args):
     devices = jax.devices()
     assert devices and all(d.platform == args.backend for d in devices)
     if args.backend == 'gpu':
-        assert len(devices) == 1 and any(x in devices[0].device_kind for x in ('A100','H100'))
+        assert len(devices) == 1
     start = time.perf_counter()
     from ..runtime.cpu_threads import thread_configuration
     report = dict(status='running', method='AsymptoticLimits', host=platform.node(),

@@ -74,6 +74,49 @@ def test_batched_impacts_match_exact_profile_impacts_without_a_conditional_execu
         np.testing.assert_allclose(ends(single, name), ends(result, name), rtol=1e-9, atol=1e-12)
 
 
+def test_lane_width_follows_device_memory(counting, monkeypatch):
+    from combine_jax.tensor.profile_compiler import ProfileCompiler
+    model, names, _ = counting
+
+    class Unlowered:  # XLA fails while compiling, before any memory analysis exists
+        def __init__(self, message):
+            self.message = message
+
+        def lower(self, *arguments):
+            return self
+
+        def compile(self):
+            raise RuntimeError(self.message)
+    fitted = driver(model)
+    exhausted = 'RESOURCE_EXHAUSTED: Failed to get configs for: 2 out of 743 instructions.\nAutotuning failed'
+    with pytest.raises(MemoryError, match='lanes compilation ran out of device memory: RESOURCE_EXHAUSTED: '
+                                          'Failed to get configs for: 2 out of 743 instructions.$'):
+        fitted._compile(Unlowered(exhausted), (), 'lanes', 16)
+    with pytest.raises(RuntimeError, match='INVALID_ARGUMENT'):
+        fitted._compile(Unlowered('INVALID_ARGUMENT: other'), (), 'lanes', 16)
+    reference = batched_impacts(fitted, 'r', names, nll0=0., batch_size=1)
+    original, attempted = ProfileCompiler._compile, []
+
+    def compile(self, function, arguments, name, limit):
+        if name.startswith('impact_lanes'):
+            attempted.append(int(name.rsplit('x', 1)[1]))
+            function = Unlowered(exhausted) if attempted[-1] > 2 else function
+        return original(self, function, arguments, name, 16)
+    monkeypatch.setattr(MultiDimProfiler, '_compile', compile)
+    # Out of device memory while compiling: the width halves, as for the static guard.
+    halved = driver(model)
+    result = batched_impacts(halved, 'r', names, nll0=0., batch_size=4)
+    assert attempted == [4, 2] and halved.impact_batch_size == 2
+    for name in names:
+        np.testing.assert_allclose(ends(result, name), ends(reference, name), rtol=1e-9, atol=1e-12)
+    # A width whose two dense matrices per lane already exceed the guard is never compiled.
+    attempted.clear()
+    tight = driver(model)
+    tight._compiler_memory_limit_gib = 1e-9
+    batched_impacts(tight, 'r', names, nll0=0., batch_size=4)
+    assert attempted == [1] and tight.impact_batch_size == 1
+
+
 def test_hesse_impacts_are_the_linear_covariance_prediction(counting):
     import jax
     model, names, exact = counting
@@ -96,6 +139,58 @@ def test_hesse_impacts_are_the_linear_covariance_prediction(counting):
         # A linear prediction: close to the profile impacts on this mildly non-Gaussian card.
         np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.1*np.sqrt(covariance[r, r]))
     assert [r['kind'] for r in fitted.records] == ['global'] and fitted.curvature_record['status'] == 0
+    assert fitted.global_covariance()['saddle_free'] is False
+
+
+def test_a_saddle_ranks_and_seeds_but_reports_no_hesse_impacts(counting, monkeypatch):
+    """A Hessian with a negative eigenvalue: its saddle-free inverse ranks and seeds lanes only."""
+    import jax
+    import jax.numpy as jnp
+    from combine_jax.methods.multidim import hesse_ranking
+    from combine_jax.runtime.multidim_fit import resolve_impact_method
+    from combine_jax.tensor import batched_impacts as kernels
+    model, names, exact = counting
+    sigma = sigmas(driver(model))
+    original = kernels.make_global_curvature
+
+    def saddle(function, **options):
+        curvature = original(function, **options)
+
+        def flipped(point, free, arrays):  # the first free parameter curves downward
+            result = curvature(point, free, arrays)
+            h = result['hessian'].at[0, 0].multiply(-1.)
+            return dict(result, hessian=h, covariance=jnp.linalg.inv(h), status=jnp.int32(4))
+        return flipped
+    monkeypatch.setattr(kernels, 'make_global_curvature', saddle)
+    fitted = driver(model)
+    with pytest.raises(RuntimeError, match='nonpositive_curvature; 1 nonpositive of'):
+        hesse_impacts(fitted, 'r', names, nll0=0.)
+    record = fitted.curvature_record
+    curvature = fitted.global_covariance(saddle_free=True)
+    assert curvature['saddle_free'] and fitted.curvature_record is record
+    # |lambda| for the one negative scaled eigenvalue, exact everywhere else.
+    free = fit_coordinates(fitted.info)['free_indices']
+    scale = np.asarray(fit_coordinates(fitted.info)['scale'])
+    point = np.asarray(fitted.global_point)
+    function = make_model_function(model)
+    arrays = jax.device_put({n: a for n, a in model.arrays.items() if not n.startswith('parameter_info__')})
+    h = np.array(jax.hessian(lambda x: function(jnp.asarray(point).at[free].set(x), arrays))(point[free]))
+    h[0, 0] *= -1
+    values, vectors = np.linalg.eigh(scale[:, None]*h*scale[None, :])
+    assert np.sum(values < 0) == 1
+    expected = scale[:, None]*(vectors/np.abs(values))@vectors.T*scale[None, :]
+    np.testing.assert_allclose(np.asarray(curvature['covariance']), expected, rtol=1e-6,
+                               atol=1e-9*np.max(np.abs(expected)))
+    ranked, ranking = hesse_ranking(fitted, 'r', names, nll0=0.)
+    assert {r['interval']['algorithm'] for r in ranked.values()} == {'hesse_saddle_free_covariance'}
+    assert sorted(r['parameter'] for r in ranking) == sorted(n for n in names if n != 'r')
+    assert resolve_impact_method(fitted, dict(impact_method='batched', impact_method_default=True)) == ('batched', None)
+    # Lanes seeded by the saddle-free covariance still end on converged profile crossings.
+    result = batched_impacts(fitted, 'r', names, nll0=0., batch_size=4)
+    assert fitted.impact_seed_covariance == 'saddle_free' and fitted.curvature_record is record
+    for name in names:
+        np.testing.assert_allclose(ends(result, name), ends(exact, name), atol=1e-3*sigma[name])
+        np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.02*sigma['r'])
 
 
 @pytest.fixture(scope='module')
@@ -199,7 +294,7 @@ def test_impact_method_options():
     config = request(parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '16']))
     assert config['static_guard_gib'] == 16. and request(parser.parse_args(base+discrete))['static_guard_gib'] == 8.
     for extra, message in [(['--jax-discrete-mode', 'native-batched'], 'requires --discrete-policy profile'),
-                           (['--X-rtd', 'MINIMIZER_multiMin_hideConstants'], 'applies with --discrete-policy profile'),
+                           (discrete+['--X-rtd', 'MINIMIZER_skipDiscreteIterations'], 'keeps the RooMultiPdf choices fixed'),
                            (discrete+['--X-rtd', 'MINIMIZER_multiMin_maskChannels=1'], 'Unsupported'),
                            (discrete+['--jax-static-memory-limit-gib', '12', '--backend', 'cpu'], 'requires --backend gpu')]:
         with pytest.raises(ValueError, match=message):
@@ -229,7 +324,8 @@ def test_default_falls_back_to_profile_without_covariance():
         def __init__(self, valid):
             self.valid, self.conditional = valid, []
 
-        def global_covariance(self):
+        def global_covariance(self, saddle_free=False):
+            assert saddle_free  # the default may seed lanes from a saddle-free covariance
             if not self.valid:
                 raise RuntimeError('Global Hessian is not a valid covariance: not positive definite')
 

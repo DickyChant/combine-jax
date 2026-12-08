@@ -133,7 +133,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     try:
         # Fail a bad CUDA allocation before spending time generating/importing.
         run('device_check',lcg+['-m','combine_jax.runtime.fit','--verify',args.backend],environment)
-        run('native_asimov',['bash',str(module/'run_native.sh'),native,
+        native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
+        run(native_stage,['bash',str(module/'run_native.sh'),native,
             str(module/'native_asimov.py'),str(config_path),str(workdir/'native')],environment)
         importer_env = {k:v for k,v in environment.items() if k in
             ('HOME','USER','TMPDIR','LANG','CUDA_VISIBLE_DEVICES')}
@@ -201,13 +202,14 @@ def run_limits(args, *, method='AsymptoticLimits'):
             checksum = sha(output)
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('device_check','native_asimov','import')),
-            receipt=dict(expected_only=True,root_sha256=checksum,
+                for n in ('device_check',native_stage,'import')),
+            receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
+                         dataset=config.get('dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))
         if not multidim:
             print('Expected quantiles:',[(r['quantile'],r['limit'],r['status']) for r in fit['rows']],flush=True)
         else:
-            print('Asimov MultiDimFit complete:',config['algo'],flush=True)
+            print('MultiDimFit complete:',config['algo'],flush=True)
             if 'saved_workspace' in report:
                 saved = report['saved_workspace']
                 print('Saved workspace w with snapshot',saved['snapshot']+'; start Combine from it with:',
