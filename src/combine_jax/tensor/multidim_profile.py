@@ -1,4 +1,5 @@
 """MultiDimFit profiles with reusable conditional executables and device starts."""
+import math
 import time
 
 from .profile_compiler import ProfileCompiler
@@ -13,6 +14,51 @@ def discrete_scan(fit):
                      {n: a['discrete_fit__'+n] for n in COORDINATE_FIELDS}, a)
         return {n: v[None, ...] for n, v in result.items()}
     return scan
+
+
+def make_seed_scale(function, free, *, batch_size=1):
+    """Migrad's starting metric V0 = diag(1/g2) (MnSeedGenerator), as coordinate scales 1/sqrt(g2).
+
+    Returns ``evaluate(inputs, arrays)``; ``inputs`` rows are the full
+    parameter vector, its lower and upper bounds and the current scales. g2
+    is the central second difference of the NLL along each ``free``
+    parameter, with step 0.1*scale shortened to half the room to the nearer
+    bound (Minuit's Numerical2PGradientCalculator takes g2 the same way, with
+    its own step). Without room for a step, or with g2 <= 0 or not finite, a
+    parameter keeps its scale. That costs 2n NLL evaluations for n free
+    parameters, ``batch_size`` of them vectorized at a time (one: in
+    sequence). Returns the full scale vector.
+    """
+    import jax
+    import jax.numpy as jnp
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError('Seed batch size must be a positive integer')
+
+    def evaluate(inputs, arrays):
+        point, lower, upper, scale = inputs
+        step = jnp.minimum(.1*scale, .5*jnp.minimum(point-lower, upper-point))[free]
+        usable = step > 0
+        step = jnp.where(usable, step, 1.)
+        center = function(point, arrays)
+
+        def pair(column):
+            index, h = column
+            shift = jnp.zeros_like(point).at[index].set(h)
+            return function(point+shift, arrays)+function(point-shift, arrays)
+        sums = jax.lax.map(pair, (jnp.asarray(free), step), batch_size=batch_size if batch_size > 1 else None)
+        g2 = (sums-2*center)/step**2
+        seeded = jnp.where(usable & jnp.isfinite(g2) & (g2 > 0), 1/jnp.sqrt(g2), scale[free])
+        return scale.at[free].set(seeded)
+    return evaluate
+
+
+def seeded(coordinates, reference, scale):
+    """One coordinate row around ``reference``, its free parameters scaled by the full ``scale`` vector."""
+    free = coordinates['free_indices'][0]
+    scale = scale[free][None, :]
+    return {**coordinates, 'reference': reference, 'scale': scale,
+            'lower': (coordinates['physical_lower']-reference[:, free])/scale,
+            'upper': (coordinates['physical_upper']-reference[:, free])/scale}
 
 
 def scaled_eigen(hessian, scale):
@@ -85,13 +131,33 @@ class MultiDimProfiler(ProfileCompiler):
     and impact fits do. Runtime coordinate indices let different nuisances share
     a single executable. Only the number of fixed parameters affects its shape.
     The full minimizer loop and the saved parameter vectors stay on the device.
+
+    BFGS starts from Migrad's seed metric diag(1/g2) (``make_seed_scale``,
+    2n NLL evaluations, timed as ``timings['seed_seconds']``). The global fit
+    of a model without RooMultiPdf indices takes g2 at its start, also when
+    restarted from another point (``global_seed_scale``); conditional fits
+    take g2 at the global minimum, once per global fit (``seed_scale``),
+    reusing the start's g2 only when the global fit ended exactly there.
+    Those fits run with ``seed_metric``: the estimated EDM may stop them
+    after one accepted step, never at iteration 0 unless the gradient is
+    exactly zero. Models with RooMultiPdf indices keep the identity in the
+    imported scales and the usual rule (one secant update) for every fit:
+    their driver also runs short fits in its own coordinates and refits
+    after index switches, and seeded conditional fits changed which of two
+    nearly tied choices they ended on. Batched impact lanes keep their
+    conditional-covariance metric.
+    ``seed_batch_size`` vectorizes that many seed evaluations at a time.
     """
 
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
                  compiler_memory_limit_gib=8., release_compile_cache=True,
                  compile_progress=None, fit_progress=None, defer_compile=False,
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
-                 progress_path=False, hessian_batch_size=1):
+                 progress_path=False, hessian_batch_size=1, minimizer_tolerance=.1, discrete_tolerance=.001,
+                 seed_batch_size=1):
+        """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
+        stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
+        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL."""
         import jax
         import numpy as np
         from .model import make_model_function
@@ -104,9 +170,14 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Static memory guard must be positive and at most 16 GiB')
         if type(hessian_batch_size) is not int or hessian_batch_size < 1:
             raise ValueError('Hessian batch size must be a positive integer')
+        if not (math.isfinite(minimizer_tolerance) and minimizer_tolerance > 0):
+            raise ValueError('Minimizer tolerance must be positive and finite')
         # Columns of the global covariance's Hessian per vmapped batch; halved if
         # the static memory guard trips. The value is the same for every width.
         self.hessian_batch_size = hessian_batch_size
+        if type(seed_batch_size) is not int or seed_batch_size < 1:
+            raise ValueError('Seed batch size must be a positive integer')
+        self.seed_batch_size = seed_batch_size
         started = time.perf_counter()
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
@@ -137,16 +208,26 @@ class MultiDimProfiler(ProfileCompiler):
         # resets the requested global delta68 error definition to 0.5.
         up = .5
         self._fit_options = dict(max_iterations=max_iterations, stopping_criterion='edm',
-                                 edm_tolerance=.002*.1*up, edm_validation=edm_validation,
+                                 edm_tolerance=.002*minimizer_tolerance*up, edm_validation=edm_validation,
                                  column_batch_size=1, curvature_linearization='recompute',
                                  progress_every=progress_every, progress_path=progress_path)
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.failed_lanes, self.impact_seed_covariance = [], None
         self._pending_compile['objective'] = (jax.jit(function), self.initial)
+        # Migrad's seed: the global fit's at its start, the conditional fits' at the global point.
+        self.global_seed_scale = self.seed_scale = self._seed_point = None
+        seed = fit_coordinates(self.info)
+        scale = np.ones(len(self.names))
+        scale[seed['free_indices']] = seed['scale']
+        a = self.info.arrays
+        self._seed_free = seed['free_indices']
+        self._seed_inputs = jax.device_put(np.stack([a['initial'], a['lower'], a['upper'], scale]))
         self._coordinates = {}
         groups = [tuple(group) for group in conditional_parameters]
         for group in groups:
             self._check_parameters(group)
+        # The seed executable compiles at its first use (``_seed``), halving its
+        # batch width when the static memory guard trips.
         representatives = {len(group): group for group in groups}
         representatives[0] = ()
         self.discrete_driver = None
@@ -164,7 +245,8 @@ class MultiDimProfiler(ProfileCompiler):
                 raise ValueError('Unknown imported discrete profile driver: '+repr(self.discrete_driver))
 
             def discrete_fit(options):
-                return factory(model, _full_function=function, _channel_function=small, **options)
+                return factory(model, _full_function=function, _channel_function=small,
+                               discrete_tolerance=discrete_tolerance, **options)
             short = fit_coordinates(self.info, fixed={n: float(v) for n, v, used in
                 zip(self.names, self.info.arrays['initial'], self.union, strict=True) if not used})
             self.arrays.update(jax.device_put({'discrete_fit__'+n: short[n] for n in COORDINATE_FIELDS}))
@@ -178,7 +260,7 @@ class MultiDimProfiler(ProfileCompiler):
             if self.discrete:
                 scan = discrete_scan(self._discrete_conditional_fit if count else discrete_fit(options))
             else:
-                scan = make_profile_scan_function(function, **options)
+                scan = make_profile_scan_function(function, seed_metric=True, **options)
             key = 'global' if count == 0 else 'conditional_'+str(count)
             self._coordinates[key] = jax.device_put(coordinates)
             self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
@@ -203,6 +285,38 @@ class MultiDimProfiler(ProfileCompiler):
         from .parameter_info import fit_coordinates, COORDINATE_FIELDS
         coordinates = fit_coordinates(self.info, fixed=fixed)
         return {n: coordinates[n][None, ...] for n in COORDINATE_FIELDS}
+
+    def _seed_function(self):
+        import jax
+        evaluate = make_seed_scale(self._function, self._seed_free, batch_size=self.seed_batch_size)
+        # Argument: (point, rows); the point replaces the imported start row.
+        return (jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays)),
+                (self.initial, self._seed_inputs))
+
+    def _seed(self, point, arrays):
+        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use."""
+        import jax
+        while 'seed_scale' not in self.executables:
+            function, argument = self._seed_function()
+            try:
+                self.executables['seed_scale'] = self._compile(function, (argument, self.arrays), 'seed_scale',
+                                                               self._compiler_memory_limit_gib)
+            except MemoryError:
+                # 2n NLL evaluations, ``seed_batch_size`` at a time: halve as the Hessian columns do.
+                if self.seed_batch_size == 1:
+                    raise
+                self.seed_batch_size //= 2
+        start = time.perf_counter()
+        scale = jax.block_until_ready(self.executables['seed_scale']((point, self._seed_inputs), arrays))
+        self.timings['seed_seconds'] = self.timings.get('seed_seconds', 0.)+time.perf_counter()-start
+        return scale
+
+    def _conditional_seed(self, arrays):
+        """Migrad's seed at the global point, taken once per global point."""
+        if self._seed_point is not self.global_point:
+            self.seed_scale = self._seed(self.global_point, arrays)
+            self._seed_point = self.global_point
+        return self.seed_scale
 
     def compile(self):
         for name in tuple(self._pending_compile):
@@ -234,11 +348,47 @@ class MultiDimProfiler(ProfileCompiler):
             raise RuntimeError('Nonconverged MultiDimFit profile: '+repr(record))
         return result, record
 
-    def global_minimum(self):
+    def global_minimum(self, start=None):
+        """The global fit, from the imported initial values or from ``start``.
+
+        ``start`` is a full parameter vector, e.g. that of a conditional fit
+        that went below the global fit; parameters frozen in the global fit
+        must keep their values. The same executable runs, with its reference
+        point and scaled bounds moved there. Without RooMultiPdf indices the
+        fit starts from Migrad's seed taken at its start point.
+        """
+        import jax.numpy as jnp
         self.initial_nll = float(self.executables['objective'](self.initial, self.arrays))
-        result, record = self._fit('global', self._coordinates['global'], {}, self.arrays)
+        c = self._coordinates['global']
+        reference = c['reference']
+        if start is not None:
+            reference = jnp.asarray(start)[None, :]
+            if reference.shape != c['reference'].shape:
+                raise ValueError('A global restart needs a full parameter vector')
+            free = c['free_indices'][0]
+            frozen = jnp.ones(reference.shape[1], dtype=bool).at[free].set(False)
+            if bool(jnp.any(frozen & (reference[0] != c['reference'][0]))):
+                raise ValueError('A global restart cannot move parameters frozen in the global fit')
+        if not self.discrete:
+            # A fresh Migrad seeds at its start (MnSeedGenerator).
+            self.global_seed_scale = self._seed(reference[0], self.arrays)
+            c = seeded(c, reference, self.global_seed_scale)
+        elif start is not None:
+            free = c['free_indices'][0]
+            c = {**c, 'reference': reference,
+                 'lower': (c['physical_lower']-reference[:, free])/c['scale'],
+                 'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+        result, record = self._fit('global', c, {}, self.arrays)
+        if start is not None:
+            record['restart'] = True
         self.global_point = result['values'][0]
         self.global_value = record['value']
+        # Conditional fits take g2 at the global minimum: the start's when the fit ended there.
+        if not self.discrete and bool(jnp.all(self.global_point == reference[0])):
+            self.seed_scale, self._seed_point = self.global_seed_scale, self.global_point
+        else:
+            self.seed_scale = self._seed_point = None
+        self.failed_lanes, self.impact_seed_covariance = [], None
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
@@ -257,12 +407,15 @@ class MultiDimProfiler(ProfileCompiler):
         c = jax.device_put(self._coordinate_template(fixed))
         indices = jnp.asarray([self.names.index(n) for n in fixed], dtype=jnp.int32)
         reference = self.global_point.at[indices].set(jnp.asarray(list(fixed.values())))[None, :]
-        free = c['free_indices'][0]
-        c = {**c, 'reference': reference,
-             'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-             'upper': (c['physical_upper']-reference[:, free])/c['scale']}
-        arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices}
-                  if self.discrete else self.arrays)
+        if self.discrete:
+            arrays = {**self.arrays, 'binned__discrete_indices': self.global_indices}
+            free = c['free_indices'][0]
+            c = {**c, 'reference': reference,
+                 'lower': (c['physical_lower']-reference[:, free])/c['scale'],
+                 'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+        else:
+            arrays = self.arrays
+            c = seeded(c, reference, self._conditional_seed(arrays))
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
 
@@ -280,7 +433,7 @@ class MultiDimProfiler(ProfileCompiler):
         self._coordinates[key] = jax.device_put(self._coordinate_template(
             {n: float(a['initial'][self.names.index(n)]) for n in group}))
         scan = (discrete_scan(self._discrete_conditional_fit) if self.discrete
-                else make_profile_scan_function(self._function, **self._fit_options))
+                else make_profile_scan_function(self._function, seed_metric=True, **self._fit_options))
         self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
         self.compile()
 

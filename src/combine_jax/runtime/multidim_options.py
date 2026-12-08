@@ -4,52 +4,16 @@ import math
 from pathlib import Path
 
 from .options import assignments, ranges, add_host_memory_option, host_memory_limit_gib
+# Shared with AsymptoticLimits; kept importable from here.
+from .combine_args import DISCRETE_DEFINITIONS, NATIVE_DEFINITIONS, split_runtime_definitions  # noqa: F401
 from ..progress_display import add_progress_options, progress_every
 
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
 DISCRETE_MODES = ('independent', 'native-batched')
-# Native discrete-profiling minimizer settings and the values combine-jax's
-# discrete fit follows; they do not change Asimov generation.
-DISCRETE_DEFINITIONS = {'MINIMIZER_freezeDisassociatedParams': 1, 'MINIMIZER_multiMin_hideConstants': 1,
-                        'MINIMIZER_multiMin_maskConstraints': 1, 'MINIMIZER_multiMin_maskChannels': 2}
-# Native minimizer and caching settings with no combine-jax counterpart: applied
-# to the native stage (initial NLL and data preparation) and recorded. None
-# accepts any positive integer.
-NATIVE_DEFINITIONS = {'MINIMIZER_MaxCalls': None, 'MINIMIZER_analytic': 1, 'FAST_VERTICAL_MORPH': 1,
-                      'SIMNLL_GROUPCONSTRAINTS': None, 'CACHINGPDF_NOCLONE': 1}
 ANALYSES = ('blind', 'hig23006', 'synthetic')
-
-
-def split_runtime_definitions(texts, discrete_policy):
-    """Split --X-rtd NAME[=VALUE] into the groups each stage uses.
-
-    Returns (runtime, discrete, native, optimize_bounds, discrete_policy).
-    MINIMIZER_skipDiscreteIterations is Combine's way to keep the RooMultiPdf
-    choices fixed, so it selects --discrete-policy fixed.
-    """
-    runtime, discrete, native, optimize_bounds = {}, {}, {}, True
-    for definition in texts:
-        name, _, value = definition.partition('=')
-        if name == 'REMOVE_CONSTANT_ZERO_POINT' and value in ('', '0', '1'):
-            runtime[name] = int(value or '1')
-        elif name in DISCRETE_DEFINITIONS and value in ('', str(DISCRETE_DEFINITIONS[name])):
-            discrete[name] = DISCRETE_DEFINITIONS[name]
-        elif name == 'MINIMIZER_skipDiscreteIterations' and value in ('', '1'):
-            if discrete_policy == 'profile':
-                raise ValueError(name+' keeps the RooMultiPdf choices fixed; it cannot be used with '
-                                 '--discrete-policy profile')
-            discrete_policy = 'fixed'
-            native[name] = 1
-        elif name == 'OPTIMIZE_BOUNDS' and value in ('0', '1'):
-            optimize_bounds = value == '1'
-            native[name] = int(value)
-        elif name in NATIVE_DEFINITIONS and (value.isdigit() and int(value) > 0 if NATIVE_DEFINITIONS[name] is None
-                                             else value in ('', str(NATIVE_DEFINITIONS[name]))):
-            native[name] = int(value or NATIVE_DEFINITIONS[name])
-        else:
-            raise ValueError('Unsupported MultiDimFit runtime definition: '+definition)
-    return runtime, discrete, native, optimize_bounds, discrete_policy
+# Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
+IMPACT_ALGOS = ('impact', 'batch-impacts')
 
 
 def dataset_kind(name):
@@ -73,7 +37,7 @@ def add_static_memory_option(parser):
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_pois, add_strategy, non_native
+    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
     add_pois(parser)
@@ -83,6 +47,13 @@ def add_multidim_command(commands):
                         help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact, '
                              'the parameters for batch-impacts (default: the POI and every floating '
                              'parameter). Comma-separated; may be repeated, as in Combine')
+    parser.add_argument('--floatOtherPOIs', type=int, choices=(0, 1),
+                        help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed (0). Default as Combine: '
+                             '1 for impact, 0 otherwise. Every POI of grid and singles is in -P, so it changes '
+                             'nothing there; impact and batch-impacts implement 1 only')
+    parser.add_argument('--saveInactivePOI', type=int, choices=(0, 1),
+                        help='Write the POIs not in -P in the output tree (1) or not (0). Default as Combine: 1 '
+                             'for impact, 0 otherwise; grid and singles have no such POI')
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
@@ -104,17 +75,9 @@ def add_multidim_command(commands):
     parser.add_argument('--saveNLL', action='store_true')
     parser.add_argument('--saveWorkspace', action='store_true',
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
-    parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
-                        help='Supported native settings: REMOVE_CONSTANT_ZERO_POINT=0 or 1; OPTIMIZE_BOUNDS=0 '
-                             'or 1 (0 keeps the stored nuisance ranges); MINIMIZER_skipDiscreteIterations '
-                             '(fixed RooMultiPdf choices, as --discrete-policy fixed); the discrete-profiling '
-                             'settings MINIMIZER_freezeDisassociatedParams, MINIMIZER_multiMin_hideConstants, '
-                             'MINIMIZER_multiMin_maskConstraints and MINIMIZER_multiMin_maskChannels=2; and '
-                             'MINIMIZER_MaxCalls, MINIMIZER_analytic, FAST_VERTICAL_MORPH, '
-                             'SIMNLL_GROUPCONSTRAINTS and CACHINGPDF_NOCLONE, which have no combine-jax '
-                             'counterpart and apply to the native stage only')
+    add_runtime_definitions(parser)
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
-    add_strategy(parser)
+    add_minimizer(parser)
     parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
     extra = non_native(parser)
@@ -177,8 +140,9 @@ def grid_counts(args, pois):
 
 def request(args):
     from ..methods.multidim import grid_points
-    from .combine_args import edm_validation, resolve_input
+    from .combine_args import assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input
     resolve_input(args)
+    minimizer = minimizer_request(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
     bounds = ranges(args.setParameterRanges)
@@ -199,7 +163,7 @@ def request(args):
         raise ValueError('--jax-static-memory-limit-gib above 8 requires --backend gpu')
     if not all(pois) or len(set(pois)) != len(pois):
         raise ValueError('Distinct nonempty POIs required')
-    if selection is None and set(pois)-values.keys():
+    if selection is None and any(assigned_value(values, poi) is None for poi in pois):
         raise ValueError('Explicit nominal Asimov --setParameters values required for every POI')
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
@@ -224,6 +188,13 @@ def request(args):
         if args.algo == 'impact' and (len(parameters) != 1 or parameters == pois):
             raise ValueError('Impact requires one nuisance parameter')
         points = []
+    # Every POI of grid and singles is in -P: only the impacts have another POI.
+    impact = args.algo in IMPACT_ALGOS
+    float_other_pois = bool(impact if args.floatOtherPOIs is None else args.floatOtherPOIs)
+    save_inactive_poi = bool(impact if args.saveInactivePOI is None else args.saveInactivePOI)
+    if impact and not float_other_pois:
+        raise ValueError(f'--floatOtherPOIs 0 with --algo {args.algo} is not implemented: combine-jax floats '
+                         'the POI in every fit, as --floatOtherPOIs 1 (Combine\'s default for impact)')
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
     if args.saveWorkspace and args.discrete_policy == 'profile':
@@ -253,10 +224,11 @@ def request(args):
     return dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
         workspace=str(args.workspace.resolve()), datacard=str(args.datacard.resolve()) if args.datacard else None,
         mass=args.mass, parameters=values, ranges=bounds, points=points, impact_parameters=parameters,
-        freeze=list(filter(None, args.freezeParameters.split(','))),
+        freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected' if selection is None else 'selected', no_fit_asimov=selection is None,
-        signal_strength=values.get(pois[0]), dataset=selection, snapshot=args.snapshotName,
+        signal_strength=assigned_value(values, pois[0]), dataset=selection, snapshot=args.snapshotName,
+        toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi, **minimizer,
         freeze_attributes=list(filter(None, args.freezeWithAttributes.split(','))),
         optimize_bounds=optimize_bounds, native_definitions=native_definitions, impact_top=args.impact_top,
         backend=args.backend, discrete_policy=args.discrete_policy, template_convention='v10_density',

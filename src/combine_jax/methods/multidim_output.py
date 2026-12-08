@@ -2,7 +2,15 @@
 from pathlib import Path
 
 
-def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0.):
+def drop_inactive_poi(rows, poi, parameter):
+    """Combine's --saveInactivePOI 0: the impact rows of a parameter other than the POI have no POI branch."""
+    if parameter == poi:
+        return rows
+    return [dict(row, parameters={n: v for n, v in row['parameters'].items() if n != poi}) for row in rows]
+
+
+def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
+    """``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0."""
     import numpy as np
     import uproot
     if not rows or rows[0]['quantile'] != -1 or rows[0]['deltaNLL'] != 0:
@@ -29,6 +37,7 @@ def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0.):
         raise ValueError('Nonfinite MultiDimFit output')
     arrays['mh'][:] = mass
     arrays['iSeed'][:] = seed
+    arrays['iToy'][:] = toy
     arrays['syst'][:] = 1
     arrays['t_real'][:] = wall_seconds
     path = Path(path)

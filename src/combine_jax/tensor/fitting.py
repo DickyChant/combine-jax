@@ -34,7 +34,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       stopping_criterion='projected_gradient', edm_tolerance=1e-4, max_edm_refinements=3,
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
-                      progress_every=0, progress_path=False):
+                      progress_every=0, progress_path=False, seed_metric=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -86,6 +86,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     are passed to the optimizer; see ``make_bfgs``. ``progress_path=True``
     adds the physical values of all parameters to every progress record,
     for ``combine_jax.fit_path``; it never changes the fit.
+    ``seed_metric=True`` declares the coordinate ``scale`` to be Migrad's seed
+    1/sqrt(g2) (``multidim_profile.make_seed_scale``), so the initial identity
+    metric is diag(1/g2): the estimated EDM may then stop the fit after its
+    first accepted step instead of its first secant update, never at
+    iteration 0 (see ``make_bfgs``). Exact-Hessian refinements are unchanged.
     """
     import jax
     import jax.numpy as jnp
@@ -110,7 +115,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         rescale_small_secants=rescale_small_secants,
         edm_directional_check=edm_validation=='directional',
         edm_curvature_function=guard_objective if edm_curvature_function is not None else None,
-        edm_guard_patience=edm_guard_patience,progress_every=progress_every,
+        edm_guard_patience=edm_guard_patience,progress_every=progress_every,seed_metric=seed_metric,
         progress_parameters=(lambda z,data:physical_parameters(z,data['coordinates'])) if progress_path else None)
     curvature=make_value_gradient_hessian(objective,column_batch_size=column_batch_size,
         linearization=curvature_linearization)
@@ -120,7 +125,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         data=dict(coordinates=c,model=arrays)
         # An optional initial_inverse field (free x free, scaled coordinates)
         # seeds the BFGS search metric, e.g. from a nearby exact covariance.
-        # Estimated-EDM acceptance still needs one accepted secant update.
+        # Estimated-EDM acceptance still needs one accepted secant update
+        # (with seed_metric, one accepted step).
         result=optimize(jnp.zeros(n,dtype=jnp.float64),data,c['lower'],c['upper'],
                         initial_inverse=c.get('initial_inverse'))
         if n and (covariance or (stopping_criterion=='edm' and edm_validation=='exact_hessian')):
@@ -167,7 +173,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                         iteration_budget=max_iterations-previous['iteration'],
                         progress_offset=previous['iteration'])
                     for key in ('iteration','function_evaluations','gradient_evaluations','line_search_evaluations',
-                                'resets','skipped_updates','roundoff_accepts'):
+                                'resets','skipped_updates','accepted_steps','roundoff_accepts'):
                         current[key]=current[key]+previous[key]
                     current['maximum_roundoff_allowance']=jnp.maximum(current['maximum_roundoff_allowance'],previous['maximum_roundoff_allowance'])
                     return current,check(current),count+1,calls+(current['status']==0).astype(jnp.int32)

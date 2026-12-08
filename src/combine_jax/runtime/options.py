@@ -18,13 +18,19 @@ def add_host_memory_option(parser):
 
 
 def assignments(text):
+    """--setParameters NAME=VALUE,...; NAME may be Combine's rgx{regex}, applied by the native stage."""
+    from .combine_args import regex
     result = {}
     for item in filter(None, text.split(',')):
         name, value = item.split('=', 1)
         value = float(value)
         if not name or not math.isfinite(value):
             raise ValueError('Parameter assignments must have a name and finite value')
+        regex(name, '--setParameters')
         # Combine/dhi can repeat a scanned parameter; the final assignment wins.
+        # Combine applies them in order, and an rgx{} can overlap a name: keep
+        # each at its last position, which gives every parameter its last value.
+        result.pop(name, None)
         result[name] = value
     return result
 
@@ -33,6 +39,8 @@ def ranges(text):
     result = {}
     for item in filter(None, text.split(':')):
         name, values = item.split('=', 1)
+        if name.startswith(('rgx{', 'var{')):
+            raise ValueError('--setParameterRanges: '+name+' is not supported; name the parameters')
         low, high = map(float, values.split(','))
         if not name or not math.isfinite(low) or not math.isfinite(high) or low >= high:
             raise ValueError('Parameter ranges must be finite, increasing pairs')
@@ -43,10 +51,13 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_pois, add_strategy, non_native
+    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
+    parser.add_argument('--toys', '-t', type=int, choices=(-1,),
+                        help='-1 only: accepted and written as iToy -1. The pre-fit expected limits never read '
+                             'the data, so the Asimov data set changes nothing')
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
@@ -60,7 +71,10 @@ def add_limits_command(commands):
     parser.add_argument('--rRelAcc', type=float, default=.005)
     parser.add_argument('--seed', '-s', type=int, default=123456)
     parser.add_argument('--name', '-n', default='Test')
-    add_strategy(parser)
+    add_minimizer(parser)
+    add_runtime_definitions(parser, '. On AsymptoticLimits REMOVE_CONSTANT_ZERO_POINT and OPTIMIZE_BOUNDS '
+                            'change nothing: limits use NLL differences, and Combine reads OPTIMIZE_BOUNDS in '
+                            'its fit methods only')
     extra = non_native(parser)
     add_host_memory_option(extra)
     add_threads_option(extra)
@@ -76,10 +90,14 @@ def add_limits_command(commands):
 
 
 def request(args):
-    from .combine_args import resolve_input
+    from .combine_args import freeze_patterns, minimizer_request, resolve_input, split_runtime_definitions
     resolve_input(args)
     if args.cminDefaultMinimizerStrategy != 0:
         raise ValueError('AsymptoticLimits implements --cminDefaultMinimizerStrategy 0 only')
+    minimizer = minimizer_request(args)
+    # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
+    runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(
+        args.runtime_definitions, args.discrete_policy, 'AsymptoticLimits')
     if args.run == 'expected' and not args.noFitAsimov:
         raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:
@@ -94,10 +112,11 @@ def request(args):
         datacard=str(args.datacard.resolve()) if args.datacard else None,
         poi=args.poi, mass=args.mass, parameters=assignments(args.setParameters),
         ranges=ranges(args.setParameterRanges),
-        freeze=[s for s in args.freezeParameters.split(',') if s],
+        freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=[s for s in args.freezeNuisanceGroups.split(',') if s],
-        r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0.,
-        backend=args.backend, discrete_policy=args.discrete_policy,
+        r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
+        backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
+        discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
         cpu_threads=getattr(args, 'threads', None),
         template_convention='v10_density', float64=True, static_guard_gib=8.,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),

@@ -23,13 +23,20 @@ Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
 
 These Combine options keep their meaning: the workspace given positionally or
-with `-d/--datacard`, `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
-`--setParameters`, `--setParameterRanges`, `--freezeParameters`,
-`--freezeNuisanceGroups`, `--freezeWithAttributes`, `-t -1`, `-D/--dataset`,
+with `-d/--datacard`, or a text datacard in its place (converted first by the native stack's
+`text2workspace.py`, as Combine does: `-m`, `--for-fits` for MultiDimFit, `-v` above 1
+as `--verbose v-1`, then the `--text2workspace` options), `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
+`--setParameters` (also `rgx{regex}=value`), `--setParameterRanges`, `--freezeParameters`
+(also `rgx{regex}` and `var{regex}`), `--freezeNuisanceGroups`, `--freezeWithAttributes`,
+`-t -1` (written as `iToy` -1), `-D/--dataset`,
 `--snapshotName`, `--points`, `--gridPoints`, `--alignEdges`
 (default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
-`--saveWorkspace`, `--robustFit`, `--X-rtd`, `--rMax`, `-C/--cl`, `--rAbsAcc`,
-`--rRelAcc`, `-s/--seed` (default 123456) and `-n/--name`. Output files are named
+`--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
+`-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
+`--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
+`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning with a
+different default, and `--cminFallbackAlgo` is checked and recorded but never run (see
+[below](#combines-minimizer-options-and-patterns)). Output files are named
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
 
 Options with no Combine equivalent are listed under **Non-native combine-jax
@@ -86,7 +93,12 @@ workspace ranges; without it they are preserved. `--rMax` changes the initial
 POI range used by the native stepping procedure, which can expand its bracket.
 Only one POI is supported. `--run blind` also selects pre-fit background Asimov.
 `--run expected` without `--noFitAsimov` is rejected: this entrypoint never fits
-real data to construct an Asimov dataset. There is no observed mode.
+real data to construct an Asimov dataset. There is no observed mode. `-t -1` is
+accepted and changes only the `iToy` branch (-1, as in Combine): these pre-fit
+expected limits never read the data. `--X-rtd` takes the same definitions as
+MultiDimFit (below); `REMOVE_CONSTANT_ZERO_POINT` and `OPTIMIZE_BOUNDS` change nothing
+here, as limits use NLL differences and Combine reads `OPTIMIZE_BOUNDS` in its fit
+methods only.
 
 The native v10 process generates the pre-fit background-only Asimov, with nominal
 nuisances/global observables and the requested mass. The importer consumes those
@@ -201,6 +213,8 @@ discrete-profiling settings `MINIMIZER_freezeDisassociatedParams`,
 `MINIMIZER_multiMin_hideConstants`, `MINIMIZER_multiMin_maskConstraints` and
 `MINIMIZER_multiMin_maskChannels=2`, so native commands run unchanged. They are recorded
 and change nothing: the discrete fit was validated against native runs that use them.
+`TMCSO_AdaptivePseudoAsimov=0` and `TMCSO_PseudoAsimov=0` are the native Asimov
+generation's own settings; other values stop.
 `MINIMIZER_skipDiscreteIterations` keeps the choices fixed, as `--discrete-policy fixed`.
 `OPTIMIZE_BOUNDS=0` keeps the stored nuisance ranges in the fit, as natively.
 `MINIMIZER_MaxCalls`, `MINIMIZER_analytic`, `FAST_VERTICAL_MORPH`,
@@ -230,6 +244,26 @@ against the exact final AD Hessian, which costs at least one Hessian per fit.
 directions require an explicit `--global-edm-validation estimated` choice and
 independent validation; that choice does not certify global covariance. AsymptoticLimits
 implements strategy 0 only.
+
+`--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
+`batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so
+there they change nothing. The impacts float the POI in every fit, which is
+`--floatOtherPOIs 1`; `--floatOtherPOIs 0` (the POI fixed, also in the global fit)
+stops. `--saveInactivePOI 0` leaves the POI's branch out of a nuisance's impact tree.
+
+MultiDimFit fits start BFGS from Migrad's seed metric diag(1/g2), where g2 is the central
+second difference of the NLL along each free parameter. This costs 2n NLL evaluations for
+n free parameters (`seed_seconds` in the timings). The global fit takes g2 at its start,
+also when it restarts from a lower conditional fit. Grid points, profile intervals and
+`profile` impacts take g2 once per global fit, at the global minimum. Migrad's iteration
+loop is a do-while: a line search and an update come before each EDM test. So from the
+seed, a fit takes one accepted step before its estimated EDM can stop it, even when that
+step is too short for a secant update (e.g. a global fit that starts at its minimum).
+Only an exactly zero gradient stops a fit at its start. In a near-degenerate valley
+(correlation -0.999 between r and a nuisance), stopping at the start on the diagonal
+seed's EDM hid impacts of 0.1-0.2 sigma_r. Fits that start from the identity metric still
+need one secant update: the AsymptoticLimits fits and all fits of models with RooMultiPdf
+indices. `batched` impact lanes start from the conditional covariance.
 
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
@@ -276,6 +310,30 @@ PullsAndImpacts tasks copy the finished batch files; the fits run on the request
 HTCondor GPU. `PlotPullsAndImpacts` consumes the same merged result. Full covariance
 matrices, snapshot fits and discrete-component nuisance impacts are not supplied
 by this implementation.
+
+## Combine's minimizer options and patterns
+
+The fits run BFGS on the JAX NLL with Migrad's EDM stopping rule, so the
+CascadeMinimizer options map as follows. Other values stop with the option's name.
+
+| Option | combine-jax |
+|---|---|
+| `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
+| `--cminDefaultMinimizerStrategy` | 0 (default here), 1 or 2: the EDM check, see above; AsymptoticLimits 0 only |
+| `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
+| `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
+| `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
+| `--cminRunAllDiscreteCombinations` | not implemented, stops: the indices are profiled with Combine's default short combinations |
+
+`--freezeParameters` reads `rgx{regex}` as Combine does: the ModelConfig nuisance
+parameters the regex matches in full; a regex matching none freezes none. A `rgx{}`
+may contain commas and ends at its first `}`. `var{regex}` matches every workspace
+variable in full; a RooCategory match stops. A plain name is an `fnmatch` pattern
+that must match a variable (Combine reads it literally and only warns when it is
+missing). `--setParameters rgx{regex}=value` sets every variable and RooCategory the
+regex matches in full, in order with the other assignments. Regexes use Python's `re`,
+which agrees with Combine's ECMAScript `std::regex` on ordinary patterns.
+`--setParameterRanges` does not take `rgx{}`.
 
 ## DHI / law integration
 

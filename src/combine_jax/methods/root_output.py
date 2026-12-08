@@ -27,11 +27,12 @@ def audit_crossings(result):
     return rows
 
 
-def write_limit_tree(path, rows, *, mass=125., seed=0, wall_seconds=0.):
+def write_limit_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
     """Write a TTree (not an RNTuple) compatible with dhi's unchanged loader.
 
     The five expected rows are ordered as native Combine. Unresolved rows are
     NaN, with reasons in the required caller's JSON sidecar. No observed row.
+    ``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0.
     """
     import numpy as np
     import uproot
@@ -47,6 +48,7 @@ def write_limit_tree(path, rows, *, mass=125., seed=0, wall_seconds=0.):
     arrays.update(limit=np.array([r['limit'] if r['limit'] is not None else np.nan for r in rows]),
         limitErr=np.full(5, np.nan), mh=np.full(5, float(mass)),
         syst=np.ones(5, dtype=np.int32), iSeed=np.full(5, seed, dtype=np.int32),
+        iToy=np.full(5, toy, dtype=np.int32),
         t_real=np.full(5, wall_seconds, dtype=np.float32),
         quantileExpected=np.array(QUANTILES, dtype=np.float32))
     temporary = path.with_name(path.name+'.tmp')

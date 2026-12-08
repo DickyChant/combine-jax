@@ -8,7 +8,7 @@ from .contracts import validate_expected_model
 def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=10000,
                        compiler_memory_limit_gib=8., discrete_policy='profile',
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
-                       progress_every=0, progress_path=False):
+                       progress_every=0, progress_path=False, discrete_tolerance=.001):
     provenance = validate_expected_model(model, poi, discrete_policy=discrete_policy)
     choices = model.metadata.get('provenance', {}).get('discrete_choices')
     from ..tensor.limit_profile import LimitProfiler
@@ -17,7 +17,8 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         r_max=r_max, max_iterations=max_iterations, compiler_memory_limit_gib=compiler_memory_limit_gib,
         release_compile_cache=release_compile_cache, compile_progress=compile_progress,
         fit_progress=fit_progress, defer_compile=True, progress_every=progress_every,
-        progress_path=progress_path)
+        progress_path=progress_path, minimizer_tolerance=options.minimizer_tolerance,
+        discrete_tolerance=discrete_tolerance)
     # The runtime passes a temporary model, so these large host arrays can be
     # reclaimed before GPU compilation. Metadata and device inputs stay owned
     # by the profiler; callers that retain their model keep their own ownership.

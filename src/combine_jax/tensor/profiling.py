@@ -9,7 +9,7 @@ PROFILE_FIELDS = ('status', 'value', 'values', 'iteration', 'free_gradient',
     'edm_refinement_enabled', 'hessian_evaluations')
 
 
-def make_profile_scan_function(function, **fit_options):
+def make_profile_scan_function(function, *, seed_metric=False, **fit_options):
     """Return ``scan(stacked_coordinates, arrays)`` for an outer JIT.
 
     All points share the same free-coordinate layout and each fit starts from
@@ -22,12 +22,17 @@ def make_profile_scan_function(function, **fit_options):
     EDM diagnostics and Hessian counts are retained for every point. Estimated
     EDM alone does not certify curvature or a minimum at a clipping surface.
     No parameter vectors or intermediate fit states are copied to the host.
+    Other ``fit_options`` go to ``make_fit_function``. With ``seed_metric``
+    every point's ``scale`` must be Migrad's seed 1/sqrt(g2)
+    (``multidim_profile.make_seed_scale`` and ``seeded``); each fit then
+    needs one accepted step, not a secant update, before its estimated EDM
+    can stop it, and never stops at iteration 0 unless exactly stationary.
     """
     import jax
     from .fitting import make_fit_function
     if 'covariance' in fit_options:
         raise ValueError('Profile scans omit final covariance calculations')
-    fit = make_fit_function(function, covariance=False, **fit_options)
+    fit = make_fit_function(function, covariance=False, seed_metric=seed_metric, **fit_options)
 
     def scan(coordinates, arrays):
         def point(c):

@@ -163,3 +163,17 @@ def test_native_batched_card_impacts_with_constrained_nuisances(shared_card_path
             _, record = driver.profile({name: interval[side]['value']})
             assert record['discrete_indices'] == interval[side]['discrete_indices']
         np.testing.assert_allclose(ends(batched, 'r')[name], ends(sequential, 'r')[name], atol=.03*sigma)
+
+
+def test_a_discrete_global_fit_restarts_from_a_conditional_point(multipdf_path):
+    # A restart from a profiled point re-runs the discrete global fit with the same executable.
+    driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[('r',)])
+    driver.global_minimum()
+    value, indices = driver.global_value, list(np.asarray(driver.global_indices))
+    r = float(driver.global_point[driver.names.index('r')])
+    point, record = driver.profile({'r': r+.5})
+    assert record['value'] > value
+    restart = driver.global_minimum(start=point)
+    assert restart['restart'] and abs(driver.global_value-value) < 1e-4
+    assert list(np.asarray(driver.global_indices)) == indices
+    assert abs(float(driver.global_point[driver.names.index('r')])-r) < .02

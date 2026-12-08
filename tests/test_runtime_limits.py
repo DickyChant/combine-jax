@@ -92,6 +92,8 @@ def test_failed_batch_fit_transfers_checkpoint_without_masking_failure(tmp_path,
         native_library_sha256='test', native_cmssw='/unused', lcg_view='/unused')))
     output = tmp_path/'limit.root'
     workdir = tmp_path/'work'
+    monkeypatch.chdir(tmp_path)  # the relative workspace.root must exist, as for Combine
+    (tmp_path/'workspace.root').write_bytes(b'stand-in')
     checkpoint = dict(status='failed', profiles=[dict(status=0, value=12.5)],
         resources=dict(peak_rss_mib=1234.))
 

@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -22,6 +23,55 @@ def digest(path):
         for block in iter(lambda: stream.read(8*1024**2), b''):
             result.update(block)
     return result.hexdigest()
+
+
+def regex(text, prefix='rgx'):
+    """The regex of Combine's rgx{regex} (or var{regex}) syntax, else None."""
+    if text.startswith(prefix+'{') and text.endswith('}'):
+        return re.compile(text[4:-1])
+    return None
+
+
+def freeze_targets(pattern, variables, nuisances, categories=()):
+    """The names one --freezeParameters entry freezes, as Combine.cc's parseRegex.
+
+    rgx{regex}: the ModelConfig nuisance parameters it matches in full (after
+    --redefineSignalPOIs). var{regex}: the workspace RooRealVars it matches in
+    full; a RooCategory match stops, as freezing an index is not implemented.
+    An expression matching nothing freezes nothing, as in Combine. Any other
+    entry is an fnmatch pattern over the RooRealVars that must match one
+    (Combine reads it literally and only warns when it is missing).
+    """
+    expression = regex(pattern)
+    if expression:
+        return [name for name in nuisances if expression.fullmatch(name)]
+    expression = regex(pattern, 'var')
+    if expression:
+        indices = [name for name in categories if expression.fullmatch(name)]
+        if indices:
+            raise ValueError(pattern+' matches RooCategory '+indices[0]+'; freezing an index is not implemented')
+        return [name for name in variables if expression.fullmatch(name)]
+    found = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
+    if not found:
+        raise ValueError('Freeze pattern matches no variable: '+pattern)
+    return found
+
+
+def assignment_targets(name, variables, categories):
+    """The (variables, categories) one --setParameters NAME sets, as utils::setModelParameters.
+
+    rgx{regex} sets every RooRealVar and RooCategory it matches in full, and
+    may match none; a plain name must exist.
+    """
+    expression = regex(name)
+    if expression:
+        return ([n for n in variables if expression.fullmatch(n)],
+                [n for n in categories if expression.fullmatch(n)])
+    if name in variables:
+        return [name], []
+    if name in categories:
+        return [], [name]
+    raise ValueError('Unknown assigned parameter '+name)
 
 
 def discrete_snapshot(workspace):
@@ -138,27 +188,25 @@ def generate(request_path, directory):
         if not variable:
             raise ValueError('Unknown ranged parameter '+name)
         variable.setRange(*limits)
-    for name, value in config['parameters'].items():
-        variable = ws.var(name)
-        category = None if variable else ws.cat(name)
-        if category:
+    variables = {v.GetName(): v for v in ws.allVars()}
+    categories = [c.GetName() for c in ws.allCats()]
+    for key, value in config['parameters'].items():
+        reals, indices = assignment_targets(key, variables, categories)
+        for name in indices:
             # --setParameters also selects RooCategory states, such as RooMultiPdf indices.
+            category = ws.cat(name)
             if value != int(value) or not category.hasIndex(int(value)):
                 raise ValueError('Invalid category index for '+name)
             category.setIndex(int(value))
-            continue
-        if not variable:
-            raise ValueError('Unknown assigned parameter '+name)
-        if not variable.getMin() <= value <= variable.getMax():
-            raise ValueError('Assigned value outside range for '+name)
-        variable.setVal(value)
-    variables = {v.GetName(): v for v in ws.allVars()}
+        for name in reals:
+            variable = variables[name]
+            if not variable.getMin() <= value <= variable.getMax():
+                raise ValueError('Assigned value outside range for '+name)
+            variable.setVal(value)
     frozen = set()
+    nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
     for pattern in config['freeze']:
-        matches = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
-        if not matches:
-            raise ValueError('Freeze pattern matches no variable: '+pattern)
-        frozen.update(matches)
+        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
     for group in config['freeze_groups']:
         members = ws.set('group_'+group)
         if not members:
@@ -179,13 +227,15 @@ def generate(request_path, directory):
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
-    if multidim:
-        definitions = config.get('runtime_definitions', {})
-        if set(definitions)-{'REMOVE_CONSTANT_ZERO_POINT'} or any(v not in (0, 1) for v in definitions.values()):
-            raise ValueError('Unsupported MultiDimFit native runtime definitions')
-        flags.update(definitions)
-        flags.update(config.get('native_definitions', {}))
-        flags.update(config.get('discrete_definitions', {}))
+    # --X-rtd of both methods; AsymptoticLimits' native stage builds no NLL, so they change nothing there.
+    definitions = config.get('runtime_definitions', {})
+    if set(definitions)-{'REMOVE_CONSTANT_ZERO_POINT'} or any(v not in (0, 1) for v in definitions.values()):
+        raise ValueError('Unsupported native runtime definitions')
+    flags.update(definitions)
+    flags.update(config.get('native_definitions', {}))
+    flags.update(config.get('discrete_definitions', {}))
+    if flags['TMCSO_AdaptivePseudoAsimov'] or flags['TMCSO_PseudoAsimov']:
+        raise ValueError('The native Asimov dataset is generated with TMCSO_*PseudoAsimov=0 only')
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)

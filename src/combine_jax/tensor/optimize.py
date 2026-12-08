@@ -11,7 +11,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               stopping_criterion='projected_gradient', edm_tolerance=1e-4,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
               edm_directional_check=False, edm_curvature_function=None, edm_guard_patience=0,
-              progress_every=0, progress_parameters=None):
+              progress_every=0, progress_parameters=None, seed_metric=False):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -23,6 +23,21 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     At least one accepted secant update is required before using the estimate,
     except at an exactly stationary point. This prevents accepting a small
     gradient solely because the initial identity metric has the wrong scale.
+    ``seed_metric=True`` declares the initial metric (the identity in the
+    caller's coordinates, or ``initial_inverse``) to be Migrad's seed
+    diag(1/g2), g2 the objective's second derivative along each coordinate
+    (Minuit2 MnSeedGenerator; ``multidim_profile.make_seed_scale`` builds
+    coordinates scaled by 1/sqrt(g2)). The estimate is then usable after the
+    first accepted line-search step, even when that step's secant update is
+    skipped (a start at the minimum may never get one). It is never usable
+    at iteration 0, except at an exactly stationary point: Minuit2's
+    VariableMetricBuilder is a do-while loop that makes one line search and
+    one Davidon update before its first EDM test. A diagonal seed can make
+    the start's estimate small in a near-degenerate valley that one step
+    exposes. The uncertainty factor still starts at one (Migrad's seed
+    Dcovar). A failed line search is not a step: until one is accepted the
+    estimate stays unusable, as without the seed. ``accepted_steps`` counts
+    accepted line searches.
     Feasible Armijo backtracking uses NLL-only trials; derivatives are evaluated
     at accepted points. The inverse BFGS approximation is a search metric, never
     a reported covariance. Equal-bound coordinates must be removed by the caller.
@@ -78,6 +93,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         raise ValueError('inverse_transpose_gather must be boolean and requires a positive inverse update block size')
     if type(rescale_small_secants) is not bool:
         raise ValueError('rescale_small_secants must be boolean')
+    if type(seed_metric) is not bool:
+        raise ValueError('seed_metric must be boolean')
     if type(edm_directional_check) is not bool:
         raise ValueError('edm_directional_check must be boolean')
     if edm_curvature_function is not None and not callable(edm_curvature_function):
@@ -140,7 +157,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         state = dict(x=initial, value=value, gradient=gradient, inverse=seed_inverse,
                      iteration=jnp.int32(0), function_evaluations=jnp.int32(1),
                      gradient_evaluations=jnp.int32(1), line_search_evaluations=jnp.int32(0),
-                     resets=jnp.int32(0), skipped_updates=jnp.int32(0),
+                     resets=jnp.int32(0), skipped_updates=jnp.int32(0), accepted_steps=jnp.int32(0),
                      inverse_uncertainty=jnp.float64(initial_inverse_uncertainty),
                      edm_directional_checks=jnp.int32(0), edm_metric_repairs=jnp.int32(0),
                      edm_stalled_repairs=jnp.int32(0), edm_repair_reference=jnp.float64(jnp.inf),
@@ -174,6 +191,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 return jnp.max(jnp.abs(pg), initial=0.) <= gradient_tolerance
             edm = .5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty'])
             updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.)
+            if seed_metric:
+                # Migrad's do-while: one step and update before the first test.
+                updated = updated | (s['accepted_steps'] > 0)
             return jnp.all(pg == 0.) | (updated & jnp.isfinite(edm) & (edm >= 0.) & (edm < edm_tolerance))
 
         def converged(s):
@@ -280,6 +300,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                         line_search_evaluations=s['line_search_evaluations']+line['evaluations'],
                         resets=s['resets']+(~descent).astype(jnp.int32),
                         skipped_updates=s['skipped_updates']+(~adequate).astype(jnp.int32),
+                        accepted_steps=s['accepted_steps']+accepted,
                         inverse_uncertainty=uncertainty,
                         roundoff_accepts=s['roundoff_accepts']+line['roundoff_used'].astype(jnp.int32),
                         maximum_roundoff_allowance=jnp.maximum(s['maximum_roundoff_allowance'],allowance),

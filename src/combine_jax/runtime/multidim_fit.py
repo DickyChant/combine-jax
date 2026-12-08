@@ -10,6 +10,9 @@ import time
 from .fit import verify
 from .resources import Resources, provenance, save_json, sha
 
+# Global refits allowed after conditional fits that went below the global fit.
+MAX_GLOBAL_RESTARTS = 3
+
 
 def resolve_impact_method(driver, config):
     """The impact method to run, and why the default fell back to profile (else None).
@@ -29,6 +32,40 @@ def resolve_impact_method(driver, config):
         driver.ensure_conditional(1)
         return 'profile', str(exc)
     return method, None
+
+
+def with_global_restarts(driver, run, pois, report, save=lambda: None, max_restarts=MAX_GLOBAL_RESTARTS):
+    """``run()``, refitting globally whenever a conditional fit goes below the global fit.
+
+    Such a fit means the global fit stopped short of the minimum (e.g. in a
+    flat or multimodal direction), so nothing measured from it may be
+    reported. The global fit restarts from that conditional fit's point and
+    ``run`` starts again. Each restart, with the POIs before and after, is
+    listed in report['global_restarts'].
+    """
+    import jax
+    from ..methods.multidim import BelowGlobalMinimum, BELOW_GLOBAL_TOLERANCE
+    restarts = report['global_restarts'] = []
+    ids = [driver.names.index(n) for n in pois]
+    while True:
+        report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
+        try:
+            return run()
+        except BelowGlobalMinimum as below:
+            if len(restarts) == max_restarts:
+                raise
+            previous, before = driver.global_value, jax.device_get(driver.global_point)
+            driver.global_minimum(start=below.values)
+            after = jax.device_get(driver.global_point)
+            restarts.append(dict(trigger=below.record, previous_global_value=previous,
+                                 global_value=driver.global_value,
+                                 pois={n: dict(previous=float(before[i]), restarted=float(after[i]))
+                                       for n, i in zip(pois, ids)}))
+            print('global restart', restarts[-1], flush=True)
+            save()
+            if driver.global_value > previous-BELOW_GLOBAL_TOLERANCE:
+                raise RuntimeError('A global restart from a lower conditional fit did not lower the '
+                                   'global minimum: '+repr(restarts[-1])) from below
 
 
 def main(request_path, preparation_path, output):
@@ -99,17 +136,22 @@ def main(request_path, preparation_path, output):
             global_edm_validation=config.get('global_edm_validation'),
             compile_progress=compile_progress, fit_progress=fit_progress,
             hessian_batch_size=config.get('hessian_batch', 1),
+            # Migrad's seed takes 2n NLL evaluations; batch them as wide as the Hessian columns.
+            seed_batch_size=config.get('hessian_batch', 1),
+            minimizer_tolerance=config.get('minimizer_tolerance', .1),
+            discrete_tolerance=config.get('discrete_tolerance', .001),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         release_compilation_cache()
         driver.compile()
         begin = time.perf_counter()
         driver.global_minimum()
-        report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
         nll0 = preparation['generation']['native_initial_offset_nll']
-        if config['algo'] == 'grid':
-            report['rows'] = scan(driver, config['pois'], config['points'], nll0=nll0)
-        else:
+
+        def run_method():
+            if config['algo'] == 'grid':
+                report['rows'] = scan(driver, config['pois'], config['points'], nll0=nll0)
+                return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:
                 raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
@@ -142,6 +184,9 @@ def main(request_path, preparation_path, output):
             report.update(impact_results=result, impact_method=method)
             if config['algo'] != 'batch-impacts':
                 report['rows'] = next(iter(result.values()))['rows']
+
+        with_global_restarts(driver, run_method, config['pois'] if config['algo'] == 'grid' else [config['poi']],
+                             report, save)
         report.update(status='complete', all_fits_converged=all(r['status'] == 0 for r in driver.records),
             execution_wall_seconds=time.perf_counter()-begin)
     except BaseException as exc:
@@ -149,7 +194,8 @@ def main(request_path, preparation_path, output):
         raise
     finally:
         if driver is not None:
-            report.update(timings=driver.timings, compiler_memory=driver.compiler_memory)
+            report.update(timings=driver.timings, compiler_memory=driver.compiler_memory,
+                          seed_batch_size_used=driver.seed_batch_size)
             if driver.curvature_record:  # also when the covariance failed: it holds the diagnosis
                 report['global_curvature'] = driver.curvature_record
         monitor.close()

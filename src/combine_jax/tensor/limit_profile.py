@@ -1,4 +1,5 @@
 """Reusable conditional profiles for expected limits, with device-resident starts."""
+import math
 import time
 
 
@@ -21,7 +22,11 @@ class LimitProfiler(ProfileCompiler):
                  global_up=None, global_start_fraction=.01,
                  compile_kinds=('global', 'conditional', 'unprofiled'),
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
-                 defer_compile=False, progress_every=0, progress_path=False):
+                 defer_compile=False, progress_every=0, progress_path=False,
+                 minimizer_tolerance=.1, discrete_tolerance=.001):
+        """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
+        stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
+        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL."""
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -31,6 +36,8 @@ class LimitProfiler(ProfileCompiler):
 
         if not jax.config.x64_enabled:
             raise ValueError('Expected limits require JAX float64')
+        if not (math.isfinite(minimizer_tolerance) and minimizer_tolerance > 0):
+            raise ValueError('Minimizer tolerance must be positive and finite')
         if not 0 < compiler_memory_limit_gib <= 8:
             raise ValueError('The expected-limit static guard must not exceed 8 GiB')
         if (not compile_kinds or len(set(compile_kinds)) != len(compile_kinds)
@@ -110,12 +117,12 @@ class LimitProfiler(ProfileCompiler):
             if name not in compile_kinds:
                 continue
             options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                edm_tolerance=.002*.1*up,edm_validation='estimated',progress_every=progress_every,
+                edm_tolerance=.002*minimizer_tolerance*up,edm_validation='estimated',progress_every=progress_every,
                 progress_path=progress_path)
             if self.discrete:
                 from .discrete_fit import make_discrete_fit_function
                 discrete_fit=make_discrete_fit_function(model,_full_function=function,
-                    _channel_function=short_function,**options)
+                    _channel_function=short_function,discrete_tolerance=discrete_tolerance,**options)
                 def scan(coordinates,arrays,discrete_fit=discrete_fit):
                     result=discrete_fit({n:v[0] for n,v in coordinates.items()},
                         {n:arrays['discrete_fit__'+n] for n in COORDINATE_FIELDS},arrays)

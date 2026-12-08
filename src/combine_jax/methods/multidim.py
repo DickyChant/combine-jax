@@ -7,6 +7,22 @@ from scipy.special import chdtrc, chdtri
 
 
 DELTA68 = .5*float(chdtri(1, .32))
+# A conditional fit this far below the global fit means the global fit missed the minimum.
+BELOW_GLOBAL_TOLERANCE = .01
+
+
+class BelowGlobalMinimum(RuntimeError):
+    """A conditional fit ended more than BELOW_GLOBAL_TOLERANCE below the global fit.
+
+    ``values`` is that fit's full parameter vector: the MultiDimFit runtime
+    restarts the global fit from it (``MultiDimProfiler.global_minimum``)
+    and reruns the method, instead of reporting results about a point that
+    is not the minimum.
+    """
+
+    def __init__(self, record, values):
+        super().__init__('Conditional fit improves global baseline by more than 0.01: '+repr(record))
+        self.record, self.values = record, values
 
 
 def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
@@ -50,10 +66,10 @@ def scan(driver, pois, points, *, nll0):
     for point in points:
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
-        _, record = driver.profile(point)
+        values, record = driver.profile(point)
         delta = record['value']-baseline
-        if delta < -.01:
-            raise RuntimeError('Conditional fit improves global baseline by more than 0.01: '+repr(record))
+        if delta < -BELOW_GLOBAL_TOLERANCE:
+            raise BelowGlobalMinimum(record, values)
         rows.append(dict(parameters=dict(point), deltaNLL=delta,
                          quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common))
     return rows
@@ -80,7 +96,9 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     target = driver.global_value+delta_nll
     trace = []
     def evaluate(value):
-        _, record = driver.profile({name: float(value)})
+        values, record = driver.profile({name: float(value)})
+        if record['value'] < driver.global_value-BELOW_GLOBAL_TOLERANCE:
+            raise BelowGlobalMinimum(record, values)
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
         return record['value']-target
     ends = []
@@ -238,8 +256,8 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
                                     tolerance=tolerance, max_rounds=max_rounds)
     below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
     if below:
-        raise RuntimeError('Conditional fit improves global baseline by more than 0.01: '
-                           +repr({k: v for k, v in below[0].items() if k != 'values'}))
+        lowest = min(below, key=lambda lane: lane['delta_nll'])
+        raise BelowGlobalMinimum({k: v for k, v in lowest.items() if k != 'values'}, lowest['values'])
     sides = {}
     for lane in lanes:
         sides.setdefault(lane['parameter'], {})[lane['side']] = lane

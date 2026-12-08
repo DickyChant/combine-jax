@@ -82,7 +82,12 @@ def run_limits(args, *, method='AsymptoticLimits'):
         config = request(args)
         from ..methods.asymptotic import LimitOptions
         LimitOptions(confidence_level=config['confidence_level'],
-            r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'])
+            r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'],
+            minimizer_tolerance=config['minimizer_tolerance'])
+    source = Path(config['workspace'])
+    if not source.exists():
+        raise FileNotFoundError(f'File {source} does not exist')
+    text_datacard = source.suffix != '.root'
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
     if not prefix:
         raise ValueError('Set DHI_COMBINE_JAX or use --runtime with scripts/setup_runtime.sh output')
@@ -133,6 +138,24 @@ def run_limits(args, *, method='AsymptoticLimits'):
     try:
         # Fail a bad CUDA allocation before spending time generating/importing.
         run('device_check',lcg+['-m','combine_jax.runtime.fit','--verify',args.backend],environment)
+        if text_datacard:
+            # As Combine.cc: convert with the native stack's text2workspace.py, then fit the binary.
+            from .combine_args import text2workspace_command
+            scripts = sorted(Path(native).glob('bin/*/text2workspace.py'))
+            if len(scripts) != 1:
+                raise RuntimeError(f'Expected one text2workspace.py in the native CMSSW {native}, found {len(scripts)}')
+            converted = workdir/'text2workspace.root'
+            command = text2workspace_command(scripts[0], source, converted, mass=config['mass'],
+                verbose=getattr(args, 'verbose', 0), multidim=multidim, extra=getattr(args, 'text2workspace', ''))
+            report['text_datacard'] = dict(path=str(source), sha256=sha(source), command=command)
+            try:
+                run('text2workspace',['bash',str(module/'run_native.sh'),native,*command],environment)
+                converted.stat()
+            except (RuntimeError, OSError) as error:
+                raise RuntimeError('Failed to convert the input datacard from LandS to RooStats format. '
+                                   'The lines above probably contain more information about the error.') from error
+            config['workspace'] = str(converted)
+            save_json(config_path,config)
         native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
         run(native_stage,['bash',str(module/'run_native.sh'),native,
             str(module/'native_asimov.py'),str(config_path),str(workdir/'native')],environment)
@@ -172,13 +195,22 @@ def run_limits(args, *, method='AsymptoticLimits'):
         if not fit['all_fits_converged']:
             raise RuntimeError('Failed profile fit; refusing a successful ROOT output')
         elapsed = time.perf_counter()-started
+        # iToy as Combine writes it: -1 for -t -1, else 0.
+        toy = config.get('toys') or 0
+        def rows_for(rows, parameter):
+            # --saveInactivePOI 0 (impacts only; grid and singles have no inactive POI).
+            if multidim and config['algo'] in ('impact','batch-impacts') and not config.get('save_inactive_poi',True):
+                from ..methods.multidim_output import drop_inactive_poi
+                return drop_inactive_poi(rows,config['poi'],parameter)
+            return rows
         if multidim and config['algo'] == 'batch-impacts':
             from ..methods.multidim_output import write_multidim_tree
             output.mkdir()
             output_files = {}
             for i, (parameter, result) in enumerate(fit['impact_results'].items()):
                 target = output/('fit_'+str(i)+'.root')
-                write_multidim_tree(target,result['rows'],mass=args.mass,seed=args.seed,wall_seconds=elapsed)
+                write_multidim_tree(target,rows_for(result['rows'],parameter),mass=args.mass,seed=args.seed,
+                                    wall_seconds=elapsed,toy=toy)
                 output_files[parameter] = dict(path=str(target),sha256=sha(target))
             report['output_files'] = output_files
             checksum = None
@@ -187,22 +219,23 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 from ..methods.multidim_output import write_multidim_tree as writer
             else:
                 from ..methods.root_output import write_limit_tree as writer
+            rows = rows_for(fit['rows'],(config.get('impact_parameters') or [None])[0])
             if config.get('save_workspace'):
                 # Combine's layout: the limit tree and workspace w in one file. Assemble
                 # it in the workdir, so a failed save never leaves a partial output.
                 staged = workdir/output.name
-                writer(staged,fit['rows'],mass=args.mass,seed=args.seed,wall_seconds=elapsed)
+                writer(staged,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
                 run('save_workspace',['bash',str(module/'run_native.sh'),native,
                     str(module/'native_save_workspace.py'),str(workdir/'native/generation.json'),
                     str(workdir/'fit.json'),str(staged),str(workdir/'save_workspace.json')],environment)
                 report['saved_workspace'] = json.loads((workdir/'save_workspace.json').read_text())
                 shutil.move(staged,output)
             else:
-                writer(output,fit['rows'],mass=args.mass,seed=args.seed,wall_seconds=elapsed)
+                writer(output,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
             checksum = sha(output)
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('device_check',native_stage,'import')),
+                for n in ('device_check','text2workspace',native_stage,'import') if n in report['stages']),
             receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
                          dataset=config.get('dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))

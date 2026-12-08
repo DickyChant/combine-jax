@@ -16,6 +16,11 @@ def test_small_secant_restart_preserves_failure_and_requires_update(block):
     original=jax.device_get(jax.jit(make_bfgs(objective,**settings))(*args))
     assert original['status']==1
     assert original['skipped_updates']==original['iteration']==4
+    # From Migrad's seed diag(1/g2) = 0.5 the start at the minimum still takes
+    # one step before its EDM check (Migrad's do-while), then stops.
+    seeded=jax.device_get(jax.jit(make_bfgs(objective,seed_metric=True,**settings))(
+        *args,initial_inverse=jnp.array([[.5]])))
+    assert seeded['status']==0 and seeded['iteration']==seeded['accepted_steps']==1
     corrected=jax.device_get(jax.jit(make_bfgs(objective,rescale_small_secants=True,**settings))(*args))
     assert corrected['status']==0
     assert corrected['iteration']>corrected['skipped_updates']

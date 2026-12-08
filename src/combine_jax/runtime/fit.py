@@ -75,9 +75,11 @@ def main(request_path, preparation_path, output):
     try:
         result = run_expected_model(TensorBundle.load(model_path), config['poi'],
             options=LimitOptions(confidence_level=config['confidence_level'],
-                r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy']),
+                r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'],
+                minimizer_tolerance=config.get('minimizer_tolerance',.1)),
             r_max=config['r_max'],compiler_memory_limit_gib=config['static_guard_gib'],
             discrete_policy='fixed' if config['discrete_policy']=='fixed' else 'profile',
+            discrete_tolerance=config.get('discrete_tolerance',.001),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,
             progress_every=config.get('progress_every',0),progress_path=config.get('progress_path',False))
         rows = audit_crossings(result)

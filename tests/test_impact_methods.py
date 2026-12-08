@@ -341,3 +341,92 @@ def test_default_falls_back_to_profile_without_covariance():
     explicit = dict(impact_method='batched', impact_method_default=False)
     assert resolve_impact_method(Driver(False), explicit) == ('batched', None)
     assert resolve_impact_method(Driver(False), dict(impact_method='hesse')) == ('hesse', None)
+
+
+def stuck(model, groups=(), shift=2.):
+    """A driver whose global fit stopped short of the minimum: r is ``shift`` sigma off its best fit."""
+    fitted = driver(model, groups=groups)
+    truth = np.asarray(fitted.global_point), fitted.global_value
+    objective = fitted.executables['objective']
+    # The fit's NLL and the objective agree, so a hand-placed point is a faithful stuck fit.
+    assert abs(float(objective(fitted.global_point, fitted.arrays))-fitted.global_value) < 1e-6
+    sigma = sigmas(fitted)['r']
+    fitted.global_point = fitted.global_point.at[fitted.names.index('r')].add(shift*sigma)
+    fitted.global_value = float(objective(fitted.global_point, fitted.arrays))
+    fitted._curvature = fitted.curvature_record = fitted._curvature_failure = fitted._saddle_free = None
+    assert fitted.global_value > truth[1]+1.5
+    return fitted, truth, sigma
+
+
+def test_a_global_fit_restarts_from_another_point(counting):
+    model, names, _ = counting
+    fitted = driver(model)
+    point, value = np.asarray(fitted.global_point), fitted.global_value
+    sigma = sigmas(fitted)
+    start = fitted.global_point
+    for name in names[:3]:
+        start = start.at[fitted.names.index(name)].add(1.5*sigma[name])
+    record = fitted.global_minimum(start=start)
+    assert record['restart'] and record['status'] == 0 and abs(fitted.global_value-value) < 1e-4
+    for name in names:
+        i = fitted.names.index(name)
+        assert abs(float(fitted.global_point[i])-point[i]) <= .02*sigma[name]
+    with pytest.raises(ValueError, match='full parameter vector'):
+        fitted.global_minimum(start=start[:-1])
+    frozen = sorted(set(range(len(fitted.names)))-{int(i) for i in fit_coordinates(fitted.info)['free_indices']})
+    if frozen:
+        with pytest.raises(ValueError, match='frozen'):
+            fitted.global_minimum(start=start.at[frozen[0]].add(1.))
+
+
+def test_a_stuck_global_fit_restarts_before_any_result(counting):
+    from combine_jax.methods.multidim import BelowGlobalMinimum, scan
+    from combine_jax.runtime.multidim_fit import with_global_restarts
+    model, names, exact = counting
+
+    def check(report, fitted, truth, sigma):
+        (restart,) = report['global_restarts']
+        assert restart['global_value'] < restart['previous_global_value']-1.5
+        assert abs(restart['pois']['r']['restarted']-truth[0][fitted.names.index('r')]) <= .02*sigma
+        assert abs(fitted.global_value-truth[1]) < 1e-4
+        assert report['global_values']['r'] == restart['pois']['r']['restarted']
+
+    # Grid scan: the first point below the stuck fit triggers the restart, then every deltaNLL is >= 0.
+    fitted, truth, sigma = stuck(model, groups=[('r',)])
+    centre = float(truth[0][fitted.names.index('r')])
+    points = [{'r': centre+k*sigma} for k in (-1, 0, 1)]
+    with pytest.raises(BelowGlobalMinimum) as caught:
+        scan(fitted, ['r'], points, nll0=0.)
+    assert caught.value.values.shape == fitted.global_point.shape
+    report = {}
+    rows = with_global_restarts(fitted, lambda: scan(fitted, ['r'], points, nll0=0.), ['r'], report)
+    check(report, fitted, truth, sigma)
+    reference = driver(model, groups=[('r',)])
+    expected = scan(reference, ['r'], points, nll0=0.)
+    assert min(row['deltaNLL'] for row in rows[1:]) > -1e-4
+    np.testing.assert_allclose([row['deltaNLL'] for row in rows[1:]],
+                               [row['deltaNLL'] for row in expected[1:]], atol=2e-4)
+
+    # Batched impacts: the lowest lane restarts the global fit; the impacts then match the exact ones.
+    fitted, truth, sigma = stuck(model)
+    report = {}
+    result = with_global_restarts(fitted, lambda: batched_impacts(fitted, 'r', names, nll0=0., batch_size=4),
+                                  ['r'], report)
+    check(report, fitted, truth, sigma)
+    assert report['global_restarts'][0]['trigger']['status'] == 'below_global_minimum'
+    widths = sigmas(fitted)
+    for name in names:
+        np.testing.assert_allclose(ends(result, name), ends(exact, name), atol=1e-3*widths[name])
+        np.testing.assert_allclose(poi_values(result, name), poi_values(exact, name), atol=.02*widths['r'])
+
+    # Sequential profile impacts stop at the first conditional fit below the stuck one.
+    fitted, truth, sigma = stuck(model, groups=[('r',)])
+    report = {}
+    result = with_global_restarts(fitted, lambda: impacts(fitted, 'r', ['r'], nll0=0.), ['r'], report)
+    check(report, fitted, truth, sigma)
+    np.testing.assert_allclose(ends(result, 'r'), ends(exact, 'r'), atol=1e-3*sigma)
+
+    # The number of restarts is capped; past it the error reaches the user.
+    fitted, *_ = stuck(model, groups=[('r',)])
+    with pytest.raises(BelowGlobalMinimum, match='improves global baseline'):
+        with_global_restarts(fitted, lambda: scan(fitted, ['r'], points, nll0=0.), ['r'], {}, max_restarts=0)
