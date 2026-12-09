@@ -181,9 +181,12 @@ def test_minimizer_strategy_picks_the_edm_check():
     scan = ['multidim', 'a.root', '--redefineSignalPOIs', 'r', '--algo', 'singles', '-t', '-1', '--setParameters', 'r=1']
     # Default 0, as Minuit2 strategy 0: the estimated EDM, with no Hessian.
     assert multidim_options.request(parser.parse_args(scan))['edm_validation'] == 'estimated'
-    for strategy in ('1', '2'):
+    # 1: Minuit2 strategy 1, the exact Hessian while Dcovar > 0.05; 2: on every converged fit.
+    for strategy, validation in (('1', 'minuit'), ('2', 'exact_hessian')):
         config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', strategy]))
-        assert config['edm_validation'] == 'exact_hessian'
+        assert config['edm_validation'] == validation
+    config = multidim_options.request(parser.parse_args(scan+['--edm-validation', 'minuit']))
+    assert config['edm_validation'] == 'minuit'
     config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '1',
                                                               '--edm-validation', 'estimated']))
     assert config['edm_validation'] == 'estimated'

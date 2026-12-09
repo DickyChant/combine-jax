@@ -45,7 +45,7 @@ def make_batched_discrete_fit_function(model, *, _full_function=None, _channel_f
         result=full_fit(coordinates,dict(arrays={**arrays,'binned__discrete_indices':indices},
                        active=active,reference=coordinates['reference']))
         result['values']=jnp.where(active,result['values'],coordinates['reference'])
-        return {name:result[name] for name in (*PROFILE_FIELDS,'inverse_uncertainty')}
+        return {name:result[name] for name in PROFILE_FIELDS}
 
     def trial(number,point,indices,active,enabled,payload):
         result=short_fit(recenter(payload['short_coordinates'],point),dict(

@@ -238,9 +238,14 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
 
 `--cminDefaultMinimizerStrategy` picks the convergence check. combine-jax defaults to 0,
 where Combine defaults to 1. With 0 a fit stops on the optimizer's estimated EDM and no
-Hessian is computed, as in Minuit2 strategy 0. With 1 or 2 the EDM is also checked
-against the exact final AD Hessian, which costs at least one Hessian per fit.
-`--edm-validation` overrides the choice. With strategy 1 or 2, flat global POI
+Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
+strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite differences:
+only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
+few iterations), with MnPosDef applied before the EDM is recomputed; a fit above the EDM
+target continues from that inverse Hessian and is checked again by the same rule. With 2
+every converged fit is checked against the exact Hessian, which costs at least one Hessian
+per fit. `--edm-validation` overrides the choice (`estimated`, `minuit`, `exact_hessian`);
+the reported covariance is always the raw inverse Hessian. With strategy 1 or 2, flat global POI
 directions require an explicit `--global-edm-validation estimated` choice and
 independent validation; that choice does not certify global covariance. AsymptoticLimits
 implements strategy 0 only.
@@ -319,7 +324,7 @@ CascadeMinimizer options map as follows. Other values stop with the option's nam
 | Option | combine-jax |
 |---|---|
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
-| `--cminDefaultMinimizerStrategy` | 0 (default here), 1 or 2: the EDM check, see above; AsymptoticLimits 0 only |
+| `--cminDefaultMinimizerStrategy` | 0 (default here), 1 (Minuit2's rule, exact Hessian) or 2 (exact Hessian on every fit): the EDM check, see above; AsymptoticLimits 0 only |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
 | `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |

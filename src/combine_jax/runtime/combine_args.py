@@ -61,15 +61,17 @@ def resolve_input(args):
 def add_strategy(parser):
     parser.add_argument('--cminDefaultMinimizerStrategy', type=int, choices=(0, 1, 2), default=0,
                         help='0 (default here; Combine defaults to 1): stop on the optimizer\'s estimated EDM, '
-                             'with no Hessian, as Minuit2 strategy 0. 1 or 2: also check the EDM against the '
-                             'exact final Hessian')
+                             'with no Hessian, as Minuit2 strategy 0. 1: as Minuit2 strategy 1, check a '
+                             'converged fit against the exact Hessian while Migrad\'s covariance estimate is '
+                             'uncertain (Dcovar > 0.05). 2: check every converged fit against the exact Hessian, '
+                             'as Minuit2 strategy 2 at the end of each fit')
 
 
 def edm_validation(args):
     """The EDM check for --cminDefaultMinimizerStrategy, unless --edm-validation overrides it."""
     if getattr(args, 'edm_validation', None):
         return args.edm_validation
-    return 'estimated' if args.cminDefaultMinimizerStrategy == 0 else 'exact_hessian'
+    return ('estimated', 'minuit', 'exact_hessian')[args.cminDefaultMinimizerStrategy]
 
 
 # CascadeMinimizer's minimizerAlgoMap_: the types and algorithms --cminFallbackAlgo may name.

@@ -6,7 +6,7 @@ PROFILE_FIELDS = ('status', 'value', 'values', 'iteration', 'free_gradient',
     'gradient_evaluations', 'line_search_evaluations', 'roundoff_accepts',
     'maximum_roundoff_allowance', 'estimated_edm', 'corrected_estimated_edm',
     'hessian_edm', 'edm_curvature_validated', 'edm_refinements',
-    'edm_refinement_enabled', 'hessian_evaluations')
+    'edm_refinement_enabled', 'hessian_evaluations', 'inverse_uncertainty', 'hessian_made_posdef')
 
 
 def make_profile_scan_function(function, *, seed_metric=False, **fit_options):

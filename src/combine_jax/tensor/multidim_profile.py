@@ -182,12 +182,12 @@ class MultiDimProfiler(ProfileCompiler):
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
         self.discrete = 'discrete_profile' in model.metadata
-        if edm_validation not in ('estimated', 'exact_hessian'):
+        if edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown EDM validation policy')
         global_edm_validation = global_edm_validation or edm_validation
-        if global_edm_validation not in ('estimated', 'exact_hessian'):
+        if global_edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown global EDM validation policy')
-        if self.discrete and 'exact_hessian' in (edm_validation, global_edm_validation):
+        if self.discrete and {'minuit', 'exact_hessian'} & {edm_validation, global_edm_validation}:
             raise NotImplementedError('Inactive discrete-shape curvature cannot certify an exact full-space EDM')
         self.union = (model.arrays['discrete_profile__parameter_union'].copy()
                       if self.discrete else np.zeros(len(self.names), dtype=bool))
@@ -336,6 +336,7 @@ class MultiDimProfiler(ProfileCompiler):
         fields = ('status', 'value', 'iteration', 'function_evaluations',
                   'gradient_evaluations', 'corrected_estimated_edm',
                   'hessian_edm', 'edm_curvature_validated', 'hessian_evaluations')
+        fields += tuple(n for n in ('inverse_uncertainty', 'hessian_made_posdef') if n in result)
         record = {n: v.item() for n, v in jax.device_get({n: result[n][0] for n in fields}).items()}
         record.update(kind=key, fixed=dict(fixed), execution_seconds=elapsed)
         if self.discrete:

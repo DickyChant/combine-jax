@@ -10,6 +10,40 @@ COVARIANCE_STATUS = {0: 'positive_definite', 1: 'fit_not_converged',
                      4: 'nonpositive_curvature', 5: 'inverse_failed',
                      6: 'not_requested', 7: 'all_fixed'}
 
+# Minuit2 strategy 1 (VariableMetricBuilder) checks a converged Migrad with
+# MnHesse only while its covariance estimate is uncertain: Dcovar > 0.05.
+MINUIT_DCOVAR_LIMIT = .05
+
+
+def minuit_posdef(matrix):
+    """Minuit2's MnPosDef on a symmetric matrix: ``(matrix, modified)``.
+
+    MnHesse applies it to the second-derivative matrix before inverting it.
+    A nonpositive smallest diagonal element d shifts every diagonal element
+    by 0.5 + 1e-6 - d; then, if the smallest eigenvalue of the correlation
+    form is not above 1e-6 times its largest (at least one), every diagonal
+    element is multiplied by 1 + 0.001*largest - smallest. Positive definite
+    matrices are returned unchanged.
+    """
+    import jax.numpy as jnp
+    n = matrix.shape[0]
+    epspdf = 1e-6  # max(1e-6, MnMachinePrecision.Eps2()) in double precision
+    if n == 1:
+        small = matrix[0, 0] < jnp.finfo(matrix.dtype).eps
+        return jnp.where(small, jnp.ones_like(matrix), matrix), small
+    diagonal = jnp.diag(matrix)
+    dgmin = jnp.min(diagonal)
+    shift = jnp.where(dgmin <= 0., .5+epspdf-dgmin, 0.)
+    diagonal = diagonal+shift
+    diagonal = jnp.where(diagonal < 0., 1., diagonal)
+    shifted = matrix-jnp.diag(jnp.diag(matrix))+jnp.diag(diagonal)
+    inverse_sqrt = 1./jnp.sqrt(diagonal)
+    eigenvalues = jnp.linalg.eigvalsh(shifted*inverse_sqrt[:, None]*inverse_sqrt[None, :])
+    pmin, pmax = eigenvalues[0], jnp.maximum(jnp.abs(eigenvalues[-1]), 1.)
+    positive = pmin > epspdf*pmax
+    scaled = shifted-jnp.diag(diagonal)+jnp.diag(diagonal*(1.+.001*pmax-pmin))
+    return jnp.where(positive, shifted, scaled), (shift > 0.) | ~positive
+
 
 def physical_parameters(z, coordinates):
     """Map feasible coordinates to physical bounds with affine AD derivatives.
@@ -91,6 +125,16 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     metric is diag(1/g2): the estimated EDM may then stop the fit after its
     first accepted step instead of its first secant update, never at
     iteration 0 (see ``make_bfgs``). Exact-Hessian refinements are unchanged.
+    ``edm_validation='minuit'`` is Minuit2's strategy 1 with the exact AD
+    Hessian in place of MnHesse's finite differences: a converged fit is
+    checked only while Migrad's covariance estimate is uncertain (its Dcovar,
+    ``inverse_uncertainty``, above 0.05). The Hessian then goes through
+    MnPosDef (``minuit_posdef``) to give the EDM and the metric of a continued
+    search, which starts with Dcovar 0; the continued fit is checked by the
+    same rule. A fit still above 10 times the EDM tolerance after
+    ``max_edm_refinements`` fails, as Minuit2's final MnAboveMaxEdm check.
+    The reported covariance stays the raw inverse, never the MnPosDef matrix.
+    ``'exact_hessian'`` checks every converged fit, as Minuit2's strategy 2.
     """
     import jax
     import jax.numpy as jnp
@@ -100,8 +144,10 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         raise ValueError('edm_curvature_function must be callable or None')
     if type(max_edm_refinements) is not int or max_edm_refinements<0:
         raise ValueError('max_edm_refinements must be a nonnegative integer')
-    if edm_validation not in ('exact_hessian','estimated','directional'):
-        raise ValueError('edm_validation must be exact_hessian, directional or estimated')
+    if edm_validation not in ('exact_hessian','minuit','estimated','directional'):
+        raise ValueError('edm_validation must be exact_hessian, minuit, directional or estimated')
+    hessian_check=stopping_criterion=='edm' and edm_validation in ('exact_hessian','minuit')
+    minuit=stopping_criterion=='edm' and edm_validation=='minuit'
     if type(progress_path) is not bool:raise ValueError('progress_path must be boolean')
 
     def objective(z, data):return function(physical_parameters(z,data['coordinates']),data['model'])
@@ -129,7 +175,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         # (with seed_metric, one accepted step).
         result=optimize(jnp.zeros(n,dtype=jnp.float64),data,c['lower'],c['upper'],
                         initial_inverse=c.get('initial_inverse'))
-        if n and (covariance or (stopping_criterion=='edm' and edm_validation=='exact_hessian')):
+        if n and (covariance or hessian_check):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)
                 finite=jnp.all(jnp.isfinite(h))
@@ -147,21 +193,34 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                 eps=32*jnp.finfo(jnp.float64).eps*(1+jnp.abs(state['x']))
                 blocked=((state['x']<=c['lower']+eps)&(state['gradient']>0))|((state['x']>=c['upper']-eps)&(state['gradient']<0))
                 reduced=jnp.where(blocked[:,None]|blocked[None,:],jnp.eye(n,dtype=h.dtype),h)
+                made=jnp.array(False)
+                if minuit:
+                    # MnHesse: the search metric and EDM use MnPosDef's matrix.
+                    reduced,made=minuit_posdef(reduced)
                 metric=jnp.linalg.inv(reduced) if stopping_criterion=='edm' else inverse
-                return h,inverse,code,asymmetry,residual,metric
+                return h,inverse,code,asymmetry,residual,metric,made
             invalid=jnp.full((n,n),jnp.nan,dtype=jnp.float64)
+            def uncertain(state):
+                # Minuit2 strategy 1: MnHesse only while Dcovar > 0.05.
+                return (state['status']==0)&(state['inverse_uncertainty']>MINUIT_DCOVAR_LIMIT)
+            def computes(state):
+                return uncertain(state) if minuit and not covariance else state['status']==0
             def check(state):
-                return jax.lax.cond(state['status']==0,evaluate,
-                    lambda _:(invalid,invalid,jnp.int64(1),jnp.float64(jnp.nan),jnp.float64(jnp.nan),invalid),state)
+                return jax.lax.cond(computes(state),evaluate,
+                    lambda _:(invalid,invalid,jnp.int64(1),jnp.float64(jnp.nan),jnp.float64(jnp.nan),invalid,
+                              jnp.array(False)),state)
             checked=check(result)
             refinements=jnp.int32(0)
-            hessian_evaluations=(result['status']==0).astype(jnp.int32)
-            if stopping_criterion=='edm' and edm_validation=='exact_hessian':
+            hessian_evaluations=computes(result).astype(jnp.int32)
+            if hessian_check:
                 def exact_edm(state, matrix):
                     pg=state['projected_gradient']
                     return .5*jnp.dot(pg,matrix@pg)
-                def needs_refinement(state, curvature_result):
+                def needs_refinement(state, curvature_result, factor=1.):
                     edm=exact_edm(state,curvature_result[5])
+                    if minuit:
+                        return uncertain(state)&jnp.all(jnp.isfinite(curvature_result[5]))&(
+                            (edm>=factor*edm_tolerance)|~jnp.isfinite(edm))
                     return (state['status']==0)&(curvature_result[2]==0)&((edm>=edm_tolerance)|(edm<0)|~jnp.isfinite(edm))
                 def condition(state):
                     current,matrices,count,calls=state
@@ -176,12 +235,14 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                                 'resets','skipped_updates','accepted_steps','roundoff_accepts'):
                         current[key]=current[key]+previous[key]
                     current['maximum_roundoff_allowance']=jnp.maximum(current['maximum_roundoff_allowance'],previous['maximum_roundoff_allowance'])
-                    return current,check(current),count+1,calls+(current['status']==0).astype(jnp.int32)
+                    return current,check(current),count+1,calls+computes(current).astype(jnp.int32)
                 result,checked,refinements,hessian_evaluations=jax.lax.while_loop(condition,body,
                     (result,checked,refinements,hessian_evaluations))
-                failed=needs_refinement(result,checked)
+                # Minuit2 fails a fit whose final EDM is above 10 times its target.
+                failed=needs_refinement(result,checked,10. if minuit else 1.)
                 result['status']=jnp.where(failed,5,result['status'])
-            h,inv,code,asymmetry,residual,metric=checked
+            h,inv,code,asymmetry,residual,metric,made=checked
+            result['hessian_made_posdef']=made
             result['hessian_edm']=.5*jnp.dot(result['projected_gradient'],metric@result['projected_gradient'])
             result['edm_curvature_validated']=(code==0)&jnp.isfinite(result['hessian_edm'])&(result['hessian_edm']>=0)&(result['hessian_edm']<edm_tolerance)
             result['edm_refinements']=refinements
@@ -214,7 +275,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         result.setdefault('edm_curvature_validated',(result['status']==0)&(n==0))
         result.setdefault('edm_refinements',jnp.int32(0))
         result.setdefault('hessian_evaluations',jnp.int32(0))
-        result['edm_refinement_enabled']=jnp.array(stopping_criterion=='edm' and edm_validation=='exact_hessian')
+        result.setdefault('hessian_made_posdef',jnp.array(False))
+        result['edm_refinement_enabled']=jnp.array(hessian_check)
         result['errors']=jnp.sqrt(jnp.diag(result['covariance']))
         result['curvature_errors']=result['errors']
         result['converged']=result['status']==0

@@ -86,9 +86,9 @@ def add_multidim_command(commands):
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
-    extra.add_argument('--edm-validation', choices=('estimated', 'exact_hessian'),
+    extra.add_argument('--edm-validation', choices=('estimated', 'minuit', 'exact_hessian'),
                        help='Overrides the EDM check chosen by --cminDefaultMinimizerStrategy')
-    extra.add_argument('--global-edm-validation', choices=('estimated', 'exact_hessian'),
+    extra.add_argument('--global-edm-validation', choices=('estimated', 'minuit', 'exact_hessian'),
                        help='Explicit separate global-fit policy for models with unidentified POI directions')
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
