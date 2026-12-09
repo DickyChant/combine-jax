@@ -150,6 +150,27 @@ def test_multidim_cli_takes_combine_argument_names():
     assert config['impact_parameters'] == ['lumi'] and config['datacard'].endswith('card.txt')
 
 
+def test_algo_none_is_combines_default_global_fit():
+    import argparse
+    from combine_jax.runtime.multidim_options import add_multidim_command, request
+    parser = argparse.ArgumentParser()
+    add_multidim_command(parser.add_subparsers(dest='command'))
+    base = ['multidim', 'a.root', '--redefineSignalPOIs', 'r', '-t', '-1', '--setParameters', 'r=1']
+    # No --algo: the global fit only, as Combine; no grid points and no conditional parameters.
+    for extra in ([], ['--algo', 'none'], ['-P', 'r']):
+        config = request(parser.parse_args(base+extra))
+        assert (config['algo'], config['points'], config['impact_parameters']) == ('none', [], [])
+        assert config['impact_method'] == 'profile'
+    config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-t', '-1',
+                                        '--setParameters', 'r=1,s=1']))
+    assert config['pois'] == ['r', 's'] and config['points'] == []
+    with pytest.raises(ValueError, match='-P must name'):
+        request(parser.parse_args(base+['-P', 'lumi']))
+    for method in ('batched', 'hesse'):
+        with pytest.raises(ValueError, match='applies to'):
+            request(parser.parse_args(base+['--impact-method', method]))
+
+
 def test_minimizer_strategy_picks_the_edm_check():
     import argparse
     from combine_jax.runtime import options, multidim_options

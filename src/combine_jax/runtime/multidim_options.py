@@ -11,7 +11,7 @@ from ..progress_display import add_progress_options, progress_every
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
 DISCRETE_MODES = ('independent', 'native-batched')
-ANALYSES = ('blind', 'hig23006', 'synthetic')
+ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
 IMPACT_ALGOS = ('impact', 'batch-impacts')
 
@@ -41,8 +41,9 @@ def add_multidim_command(commands):
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
     add_pois(parser)
-    parser.add_argument('--algo', choices=('grid', 'singles', 'impact', 'batch-impacts'), required=True,
-                        help='Combine algorithms; batch-impacts is non-native (many impacts in one job)')
+    parser.add_argument('--algo', choices=('none', 'grid', 'singles', 'impact', 'batch-impacts'), default='none',
+                        help='Combine algorithms; none (default, as Combine) is the global fit only; '
+                             'batch-impacts is non-native (many impacts in one job)')
     parser.add_argument('-P', '--parameters', action='append', default=[],
                         help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact, '
                              'the parameters for batch-impacts (default: the POI and every floating '
@@ -114,7 +115,8 @@ def add_multidim_command(commands):
                             'the largest Hesse impact, reusing one global fit and covariance')
     extra.add_argument('--jax-analysis', choices=ANALYSES, default='blind',
                        help='Data policy for -D: an observed (non-Asimov) dataset is allowed only for '
-                            'hig23006 or synthetic; blind (default) allows Asimov datasets only')
+                            'hig23006, hig21012 (published) or synthetic; blind (default) allows Asimov '
+                            'datasets only')
     extra.add_argument('--impact-batch', type=int,
                        help='Lanes vmapped together by --impact-method batched: default 1 on cpu, where '
                             'wider lanes ran slower, and 16 on gpu; halved if the memory guard trips')
@@ -176,6 +178,11 @@ def request(args):
         points = grid_points(pois, bounds, grid_counts(args, pois), args.firstPoint, args.lastPoint,
                              align_edges=bool(args.alignEdges))
         parameters = []
+    elif args.algo == 'none':
+        # Combine's default: the global fit, written as the best-fit row, and nothing else.
+        if names and names != pois:
+            raise ValueError('-P must name the --redefineSignalPOIs for --algo none')
+        points, parameters = [], []
     else:
         if len(pois) != 1:
             raise ValueError('Impacts and singles currently require one POI')
@@ -203,7 +210,7 @@ def request(args):
     if impact_method_default:
         args.impact_method = 'batched' if args.algo in ('impact', 'batch-impacts') else 'profile'
     elif args.impact_method != 'profile':
-        if args.algo == 'grid' or (args.impact_method == 'hesse' and args.algo == 'singles'):
+        if args.algo in ('none', 'grid') or (args.impact_method == 'hesse' and args.algo == 'singles'):
             raise ValueError(f'--impact-method {args.impact_method} applies to '
                              +('impacts' if args.impact_method == 'hesse' else 'impacts and singles'))
     if args.impact_top is not None:

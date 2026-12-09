@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`) or a selected dataset (`-D`, with `--snapshotName`); `--algo grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
+| `-M MultiDimFit` | Asimov data (`-t -1`) or a selected dataset (`-D`, with `--snapshotName`); `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.

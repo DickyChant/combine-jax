@@ -41,6 +41,11 @@ def test_selected_dataset_and_snapshot(parse):
         parse(['--algo', 'singles', '-D', 'data_obs'])
     observed = parse(['--algo', 'singles', '-D', 'data_obs', '--jax-analysis', 'hig23006'])
     assert observed['dataset']['kind'] == 'observed' and observed['dataset']['observed_data_accessed']
+    published = parse(['-D', 'data_obs', '--jax-analysis', 'hig21012'])
+    assert published['dataset']['authorization'] == 'SQ published HIG-21-012'
+    from combine_jax.datasets import dataset_selection
+    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
+        dataset_selection('data_obs', analysis='hig21012', kind='observed', parameter_names=('r_hhvv',))
     with pytest.raises(ValueError, match='not yet supported with -D'):
         parse(['--algo', 'singles', '-D', 'toys/toy_asimov', '--saveWorkspace'])
 

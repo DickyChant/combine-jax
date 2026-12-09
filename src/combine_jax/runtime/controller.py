@@ -177,7 +177,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 recorder = FitPath()
             follow = ProgressFollower(workdir/'progress.jsonl', show=bool(args.show_progress), recorder=recorder,
                 lanes=args.show_progress == 'lanes',
-                total=1+len(config['points']) if config.get('algo') == 'grid' else None)
+                total=1+len(config['points']) if config.get('algo') in ('none', 'grid') else None)
         try:
             run('fit',lcg+['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',str(config_path),
                 str(workdir/'import/preparation.json'),str(workdir/'fit.json')],fit_environment,

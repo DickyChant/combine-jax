@@ -149,7 +149,8 @@ def main(request_path, preparation_path, output):
         nll0 = preparation['generation']['native_initial_offset_nll']
 
         def run_method():
-            if config['algo'] == 'grid':
+            if config['algo'] in ('none', 'grid'):
+                # --algo none has no points: the best-fit row only, as Combine writes it.
                 report['rows'] = scan(driver, config['pois'], config['points'], nll0=nll0)
                 return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
@@ -185,7 +186,8 @@ def main(request_path, preparation_path, output):
             if config['algo'] != 'batch-impacts':
                 report['rows'] = next(iter(result.values()))['rows']
 
-        with_global_restarts(driver, run_method, config['pois'] if config['algo'] == 'grid' else [config['poi']],
+        with_global_restarts(driver, run_method,
+                             config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
                              report, save)
         report.update(status='complete', all_fits_converged=all(r['status'] == 0 for r in driver.records),
             execution_wall_seconds=time.perf_counter()-begin)

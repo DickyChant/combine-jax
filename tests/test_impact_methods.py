@@ -379,6 +379,17 @@ def test_a_global_fit_restarts_from_another_point(counting):
             fitted.global_minimum(start=start.at[frozen[0]].add(1.))
 
 
+def test_algo_none_writes_the_global_fit_as_the_best_fit_row(counting):
+    from combine_jax.methods.multidim import scan
+    model, _, _ = counting
+    fitted = driver(model, groups=[])
+    # --algo none: scan() with no points, as the MultiDimFit runtime calls it.
+    (row,) = scan(fitted, ['r'], [], nll0=0.)
+    assert row['parameters'] == {'r': float(fitted.global_point[fitted.names.index('r')])}
+    assert (row['deltaNLL'], row['quantile']) == (0., -1.)
+    assert row['nll'] == fitted.global_value-fitted.initial_nll
+
+
 def test_a_stuck_global_fit_restarts_before_any_result(counting):
     from combine_jax.methods.multidim import BelowGlobalMinimum, scan
     from combine_jax.runtime.multidim_fit import with_global_restarts
