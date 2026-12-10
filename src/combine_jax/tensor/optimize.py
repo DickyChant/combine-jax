@@ -11,7 +11,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               stopping_criterion='projected_gradient', edm_tolerance=1e-4,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
               edm_directional_check=False, edm_curvature_function=None, edm_guard_patience=0,
-              progress_every=0, progress_parameters=None, seed_metric=False):
+              progress_every=0, progress_parameters=None, seed_metric=False, migrad=False,
+              migrad_internal_scale=None):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -72,6 +73,21 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     samples use it; ordinary optimization values, gradients and line searches
     keep ``function``. This permits sequential shape pullbacks for infrequent
     guard work without changing the ordinary search-gradient schedule.
+    ``migrad=True`` (EDM stopping, dense inverse) takes Migrad's steps instead
+    (Minuit2 VariableMetricBuilder, strategy 0/1): MnLineSearch's parabolic line
+    search (``migrad_line_search``, confined to the box), the Davidon update
+    with Fletcher's switch to BFGS when dx.dg > dg.V.dg, MnPosDef on a metric
+    that gives no descent direction, the EDM from the metric before the
+    update, and Dcovar from the update's packed (upper-triangle) L1 norm. That
+    norm, unlike the steps, depends on the coordinates: Minuit takes it in its
+    internal coordinates (sin-transformed for bounded parameters). An optional
+    ``migrad_internal_scale(x, arrays)`` gives d(internal)/dx per coordinate at
+    ``x``, and the metric is measured in those units; without it, in the
+    caller's coordinates. A
+    line search that lowers the NLL by no more than 4 eps |NLL| ends the
+    iterations, as in Migrad: the fit converged if its corrected EDM is below
+    10 times the threshold or eps2*|NLL| (Minuit's post-loop rule), and
+    otherwise failed its line search (status 2).
     Positive ``edm_guard_patience`` bounds the guard, as Minuit bounds its
     Hessian re-checks: a failed check counts as stalled when the NLL is not
     lower than at the previous failed check by more than ``edm_tolerance``.
@@ -95,6 +111,11 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         raise ValueError('rescale_small_secants must be boolean')
     if type(seed_metric) is not bool:
         raise ValueError('seed_metric must be boolean')
+    if type(migrad) is not bool or (migrad and (stopping_criterion != 'edm' or inverse_update_block_size
+                                                or rescale_small_secants)):
+        raise ValueError('migrad must be boolean and needs EDM stopping with the dense inverse update')
+    if migrad_internal_scale is not None and not (migrad and callable(migrad_internal_scale)):
+        raise ValueError('migrad_internal_scale must be callable and needs migrad')
     if type(edm_directional_check) is not bool:
         raise ValueError('edm_directional_check must be boolean')
     if edm_curvature_function is not None and not callable(edm_curvature_function):
@@ -120,6 +141,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     if isinstance(armijo_roundoff_multiplier,bool) or not math.isfinite(armijo_roundoff_multiplier) or armijo_roundoff_multiplier<0:
         raise ValueError('armijo_roundoff_multiplier must be finite and nonnegative')
     vg = jax.value_and_grad(function)
+    if migrad:
+        from .fitting import minuit_posdef
+        from .migrad_line_search import migrad_line_search
     curvature_gradient = jax.grad(edm_curvature_function or function)
     from .gradient_bundle import make_local_gradient_hull
     local_hull = make_local_gradient_hull(jax.value_and_grad(edm_curvature_function or function),
@@ -154,7 +178,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             seed_inverse=deferred_identity(gradient,block_size=inverse_update_block_size)
         else:
             seed_inverse=identity
+        pg0 = projected(initial, gradient)
         state = dict(x=initial, value=value, gradient=gradient, inverse=seed_inverse,
+                     migrad_edm=.5*jnp.dot(pg0, seed_inverse@pg0) if migrad and n else jnp.float64(0.),
                      iteration=jnp.int32(0), function_evaluations=jnp.int32(1),
                      gradient_evaluations=jnp.int32(1), line_search_evaluations=jnp.int32(0),
                      resets=jnp.int32(0), skipped_updates=jnp.int32(0), accepted_steps=jnp.int32(0),
@@ -185,16 +211,31 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                      line_ok=jnp.array(True),
                      finite=jnp.isfinite(value) & jnp.all(jnp.isfinite(gradient)) & jnp.all(jnp.isfinite(seed_inverse)))
 
+        def raw_edm(s):
+            # Migrad estimates the EDM at a new point with the metric of the step to it.
+            if migrad:
+                return s['migrad_edm']
+            pg = projected(s['x'], s['gradient'])
+            return .5*jnp.dot(pg, s['inverse']@pg)
+
         def estimated_converged(s):
             pg = projected(s['x'], s['gradient'])
             if stopping_criterion == 'projected_gradient':
                 return jnp.max(jnp.abs(pg), initial=0.) <= gradient_tolerance
-            edm = .5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty'])
+            edm = raw_edm(s)*(1+3*s['inverse_uncertainty'])
             updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.)
             if seed_metric:
                 # Migrad's do-while: one step and update before the first test.
                 updated = updated | (s['accepted_steps'] > 0)
-            return jnp.all(pg == 0.) | (updated & jnp.isfinite(edm) & (edm >= 0.) & (edm < edm_tolerance))
+            answer = jnp.all(pg == 0.) | (updated & jnp.isfinite(edm) & (edm >= 0.) & (edm < edm_tolerance))
+            if migrad:
+                # VariableMetricBuilder after its loop: a line search that cannot lower the NLL
+                # ends the iterations, and the point stands below 10 times the EDM threshold
+                # ("close to limit") or the machine limit eps2*|NLL|, from the seed on.
+                eps2 = 2*jnp.sqrt(4*jnp.finfo(initial.dtype).eps)
+                limit = jnp.maximum(10*edm_tolerance, eps2*jnp.abs(s['value']))
+                answer |= ~s['line_ok'] & s['finite'] & jnp.isfinite(edm) & (edm >= 0.) & (edm < limit)
+            return answer
 
         def converged(s):
             answer = estimated_converged(s)
@@ -225,6 +266,13 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             p = jnp.where(s['guard_direction_active'], s['guard_direction'], p)
             eps = 32 * jnp.finfo(initial.dtype).eps * (1 + jnp.abs(x))
             p = jnp.where(((x <= lower + eps) & (p < 0)) | ((x >= upper - eps) & (p > 0)), 0., p)
+            if migrad and n:
+                # MnPosDef: a metric that gives no descent direction is made positive definite.
+                def positive_definite(_):
+                    fixed = minuit_posdef(metric)[0]
+                    q = -fixed@pg
+                    return fixed, jnp.where(((x <= lower + eps) & (q < 0)) | ((x >= upper - eps) & (q > 0)), 0., q)
+                metric, p = jax.lax.cond(jnp.dot(g, p) < 0, lambda _: (metric, p), positive_definite, None)
             descent = jnp.dot(g, p) < 0
             p = jnp.where(descent, p, -pg)
             if not inverse_update_block_size or not n:
@@ -251,7 +299,23 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 return dict(alpha=jnp.where(accepted, t['alpha'], .5*t['alpha']), x=candidate,
                             value=v, accepted=accepted, evaluations=t['evaluations']+1,roundoff_used=accepted&~strict)
 
-            line = jax.lax.while_loop(search_condition, search_body, search)
+            if migrad:
+                def point(t):
+                    c = jnp.clip(x + t*p, lower, upper)
+                    c = jnp.where((p < 0) & (t == bound), lower, c)
+                    return jnp.where((p > 0) & (t == bound), upper, c)
+                lowest = jnp.max(jnp.where(p > 0, (lower-x)/safe, jnp.where(p < 0, (upper-x)/safe, -jnp.inf)),
+                                 initial=-jnp.inf)
+                ratios = jnp.where((p != 0) & (x != 0), jnp.abs(x/safe), jnp.inf)
+                slamin = jnp.min(ratios, initial=jnp.inf)
+                xvmin, fvmin, evaluations = migrad_line_search(
+                    lambda t: function(point(t), arrays), s['value'], slope,
+                    slamin=jnp.where(jnp.isfinite(slamin), slamin, 0.), lowest=jnp.minimum(lowest, 0.),
+                    highest=jnp.min(bound, initial=jnp.inf))
+                lowered = jnp.isfinite(fvmin) & (jnp.abs(fvmin-s['value']) > 4*jnp.finfo(initial.dtype).eps*jnp.abs(s['value']))
+                line = dict(accepted=lowered, x=point(xvmin), evaluations=evaluations, roundoff_used=jnp.array(False))
+            else:
+                line = jax.lax.while_loop(search_condition, search_body, search)
             candidate = jnp.where(line['accepted'], line['x'], x)
             newvalue, newgradient = jax.lax.cond(line['accepted'], lambda q: vg(q, arrays),
                                                 lambda q: (s['value'], g), candidate)
@@ -276,6 +340,30 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 inverse, relative_change, finite_inverse = blocked_bfgs_update(
                     s['inverse'], step, change, block_size=inverse_update_block_size,
                     blocked=blocked, reset=~descent, update=adequate,transpose_gather=inverse_transpose_gather)
+            elif migrad:
+                # DavidonErrorUpdator: rank two (DFP), plus BFGS's term when dx.dg > dg.V.dg.
+                delgam, hy = jnp.dot(step, change), base@change
+                gvg = jnp.dot(change, hy)
+                adequate = line['accepted'] & (delgam != 0.) & (gvg > 0.)
+
+                def update(_):
+                    d, c = jnp.where(delgam != 0., delgam, 1.), jnp.where(gvg > 0., gvg, 1.)
+                    w = step/d-hy/c
+                    result = jnp.outer(step, step)/d-jnp.outer(hy, hy)/c+jnp.where(delgam > gvg, gvg, 0.)*jnp.outer(w, w)
+                    return .5*(result+result.T)
+                change_matrix = jax.lax.cond(adequate, update, lambda _: jnp.zeros_like(base), operand=None)
+                inverse = base+change_matrix
+
+                # Dcovar in Minuit's internal coordinates: V_int = J V J with J = d(internal)/dx.
+                w = (jnp.ones_like(x) if migrad_internal_scale is None
+                     else migrad_internal_scale(candidate, arrays))
+                weight = jnp.outer(w, w)
+
+                def packed(m):
+                    m = jnp.abs(m*weight)
+                    return .5*(jnp.sum(m)+jnp.sum(jnp.diag(m)))
+                relative_change = packed(change_matrix)/jnp.maximum(packed(inverse), jnp.finfo(initial.dtype).tiny)
+                finite_inverse = jnp.all(jnp.isfinite(inverse))
             else:
                 def update(_):
                     hy = base @ change
@@ -290,6 +378,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 previous_uncertainty = jnp.where(descent, uncertainty, 1.)
                 uncertainty = jnp.where(adequate, .5*(previous_uncertainty+relative_change), previous_uncertainty)
             accepted = line['accepted'].astype(jnp.int32)
+            if migrad:
+                pg1 = projected(candidate, newgradient)
+                s = dict(s, migrad_edm=jnp.where(line['accepted'], .5*jnp.dot(pg1, base@pg1), s['migrad_edm']))
             return dict(s, x=candidate, value=newvalue, gradient=newgradient, inverse=inverse,
                         edm_directional_validated=jnp.array(False),
                         edm_guard_validated=jnp.array(False),edm_bundle_validated=jnp.array(False),
@@ -423,7 +514,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             pg = projected(s['x'], s['gradient'])
             extra = {} if progress_parameters is None else dict(parameters=progress_parameters(s['x'], arrays))
             return dict(extra, iteration=s['iteration']+progress_offset, value=s['value'],
-                edm=.5*jnp.dot(pg, s['inverse']@pg)*(1+3*s['inverse_uncertainty']),
+                edm=raw_edm(s)*(1+3*s['inverse_uncertainty']),
                 max_gradient=jnp.max(jnp.abs(pg), initial=0.),
                 directional_edm=s['edm_directional_max'], repairs=s['edm_metric_repairs'],
                 validating=estimated_converged(s) & ~converged(s), active=condition(s),
@@ -474,7 +565,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         pg = projected(result['x'], result['gradient'])
         return dict(result, status=status, projected_gradient=pg,
                     edm_hvp_evaluations=2*result['edm_directional_checks']+result['edm_bundle_hvps'],
-                    estimated_edm=.5*jnp.dot(pg, result['inverse']@pg),
-                    corrected_estimated_edm=.5*jnp.dot(pg, result['inverse']@pg)*(1+3*result['inverse_uncertainty']))
+                    estimated_edm=raw_edm(result),
+                    corrected_estimated_edm=raw_edm(result)*(1+3*result['inverse_uncertainty']))
 
     return optimize

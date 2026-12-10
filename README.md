@@ -250,6 +250,17 @@ directions require an explicit `--global-edm-validation estimated` choice and
 independent validation; that choice does not certify global covariance. AsymptoticLimits
 implements strategy 0 only.
 
+MultiDimFit's `--jax-minimizer migrad` takes Migrad's steps instead of BFGS's: Minuit2's
+parabolic line search (MnLineSearch), the Davidon update with Fletcher's switch to BFGS, the
+EDM from the metric before each update, Dcovar from the update's packed L1 norm in Minuit's
+internal (sin-transformed) coordinates, and Migrad's acceptance of a fit whose line search can
+no longer lower the NLL. On the public CMS HIG-21-012 model (1109 parameters) a 100-point
+observed scan then takes 1796 iterations against 1813 for Combine's codegen backend (2233
+with BFGS), and strategy 1 computes the exact Hessian at the scan points where Combine computes
+its numerical one: r = 8.5, 9.5 and 10.5 of the observed scan; the global fit and the first
+four of Combine's six on the Asimov scan (BFGS's larger Dcovar checks every point). Box bounds
+stay box bounds (Minuit transforms bounded parameters), and discrete fits keep BFGS.
+
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
 `batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so
 there they change nothing. The impacts float the POI in every fit, which is

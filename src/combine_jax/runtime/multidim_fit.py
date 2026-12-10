@@ -105,7 +105,8 @@ def main(request_path, preparation_path, output):
         devices=[dict(platform=d.platform, kind=d.device_kind) for d in devices],
         versions={n: version(n) for n in ('jax', 'jaxlib', 'numpy', 'scipy')},
         profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'],
-        curvature_linearization='reuse', curvature_column_batch_size=config.get('hessian_batch', 1))
+        gradient_policy='structural', curvature_linearization='reuse',
+        curvature_column_batch_size=config.get('hessian_batch', 1))
     if config['backend'] == 'gpu':
         report['versions']['jax-cuda12-plugin'] = version('jax-cuda12-plugin')
     def save():
@@ -139,7 +140,7 @@ def main(request_path, preparation_path, output):
             # Migrad's seed takes 2n NLL evaluations; batch them as wide as the Hessian columns.
             seed_batch_size=config.get('hessian_batch', 1),
             minimizer_tolerance=config.get('minimizer_tolerance', .1),
-            discrete_tolerance=config.get('discrete_tolerance', .001),
+            discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         release_compilation_cache()
@@ -198,6 +199,7 @@ def main(request_path, preparation_path, output):
         if driver is not None:
             report.update(timings=driver.timings, compiler_memory=driver.compiler_memory,
                           seed_batch_size_used=driver.seed_batch_size,
+                          gradient_policy=driver.gradient_policy,
                           curvature_linearization=driver.curvature_linearization)
             if driver.curvature_record:  # also when the covariance failed: it holds the diagnosis
                 report['global_curvature'] = driver.curvature_record

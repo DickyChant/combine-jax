@@ -45,6 +45,22 @@ def minuit_posdef(matrix):
     return jnp.where(positive, shifted, scaled), (shift > 0.) | ~positive
 
 
+def minuit_internal_scale(z, coordinates):
+    """d(Minuit internal)/dz per free coordinate: the coordinate scale times Minuit's
+    SinParameterTransformation derivative for doubly bounded parameters,
+    du/dx = 2/((b-a) cos u), cos u = 2 sqrt((x-a)(b-x))/(b-a), held at Minuit's
+    limit u = +-(pi/2 - 8 sqrt(eps2)) at a bound; one for other parameters."""
+    import jax.numpy as jnp
+    c = coordinates
+    x = c['reference'][c['free_indices']]+z*c['scale']
+    a, b = c['physical_lower'], c['physical_upper']
+    bounded = jnp.isfinite(a) & jnp.isfinite(b)
+    half = jnp.where(bounded, .5*(b-a), 1.)
+    cos_u = jnp.sqrt(jnp.maximum(jnp.where(bounded, (x-a)*(b-x), 0.), 0.))/half
+    floor = jnp.sin(8*jnp.sqrt(2*jnp.sqrt(4*jnp.finfo(jnp.float64).eps)))
+    return c['scale']*jnp.where(bounded, 1/(half*jnp.maximum(cos_u, floor)), 1.)
+
+
 def physical_parameters(z, coordinates):
     """Map feasible coordinates to physical bounds with affine AD derivatives.
 
@@ -68,7 +84,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       stopping_criterion='projected_gradient', edm_tolerance=1e-4, max_edm_refinements=3,
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
-                      progress_every=0, progress_path=False, seed_metric=False):
+                      progress_every=0, progress_path=False, seed_metric=False, migrad=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -161,7 +177,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         rescale_small_secants=rescale_small_secants,
         edm_directional_check=edm_validation=='directional',
         edm_curvature_function=guard_objective if edm_curvature_function is not None else None,
-        edm_guard_patience=edm_guard_patience,progress_every=progress_every,seed_metric=seed_metric,
+        edm_guard_patience=edm_guard_patience,progress_every=progress_every,seed_metric=seed_metric,migrad=migrad,
+        migrad_internal_scale=(lambda z,data:minuit_internal_scale(z,data['coordinates'])) if migrad else None,
         progress_parameters=(lambda z,data:physical_parameters(z,data['coordinates'])) if progress_path else None)
     curvature=make_value_gradient_hessian(objective,column_batch_size=column_batch_size,
         linearization=curvature_linearization)

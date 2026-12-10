@@ -103,10 +103,12 @@ def test_lane_width_follows_device_memory(counting, monkeypatch):
             function = Unlowered(exhausted) if attempted[-1] > 2 else function
         return original(self, function, arguments, name, 16)
     monkeypatch.setattr(MultiDimProfiler, '_compile', compile)
-    # Out of device memory while compiling: the width halves, as for the static guard.
+    # Out of device memory while compiling, as for the static guard: the lanes are rebuilt with
+    # sequential shape pullbacks at the same width, then the width halves.
     halved = driver(model)
     result = batched_impacts(halved, 'r', names, nll0=0., batch_size=4)
-    assert attempted == [4, 2] and halved.impact_batch_size == 2
+    assert attempted == [4, 4, 2] and halved.impact_batch_size == 2
+    assert halved.gradient_policy == 'structural_sequential'
     for name in names:
         np.testing.assert_allclose(ends(result, name), ends(reference, name), rtol=1e-9, atol=1e-12)
     # A width whose two dense matrices per lane already exceed the guard is never compiled.

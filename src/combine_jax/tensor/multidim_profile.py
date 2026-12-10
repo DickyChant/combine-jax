@@ -8,6 +8,11 @@ from .profile_compiler import ProfileCompiler
 HESSIAN_EDM_VALIDATIONS = ('minuit', 'exact_hessian')
 
 
+def _executable_kind(edm_validation):
+    """What a fit executable differentiates, for the memory guard's fallback."""
+    return 'hessian' if edm_validation in HESSIAN_EDM_VALIDATIONS else 'gradient'
+
+
 def discrete_scan(fit):
     """Wrap a discrete fit(coordinates, short, arrays) as a one-row profile scan."""
     from .parameter_info import COORDINATE_FIELDS
@@ -157,10 +162,12 @@ class MultiDimProfiler(ProfileCompiler):
                  compile_progress=None, fit_progress=None, defer_compile=False,
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
                  progress_path=False, hessian_batch_size=1, minimizer_tolerance=.1, discrete_tolerance=.001,
-                 seed_batch_size=1):
+                 seed_batch_size=1, minimizer='bfgs'):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
-        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL."""
+        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
+        ``minimizer`` 'migrad' takes Migrad's steps (``make_bfgs(migrad=True)``) in
+        continuous fits; discrete fits keep BFGS."""
         import jax
         import numpy as np
         from .model import make_model_function
@@ -172,6 +179,8 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Static memory guard must be positive and at most 16 GiB')
         if type(hessian_batch_size) is not int or hessian_batch_size < 1:
             raise ValueError('Hessian batch size must be a positive integer')
+        if minimizer not in ('bfgs', 'migrad'):
+            raise ValueError('minimizer must be bfgs or migrad')
         if not (math.isfinite(minimizer_tolerance) and minimizer_tolerance > 0):
             raise ValueError('Minimizer tolerance must be positive and finite')
         # Columns of the global covariance's Hessian per vmapped batch; halved if
@@ -204,24 +213,31 @@ class MultiDimProfiler(ProfileCompiler):
                                      if not n.startswith('parameter_info__')})
         self.initial = jax.device_put(self.info.arrays['initial'])
         self.global_point = self.global_value = self.global_indices = None
-        function = make_model_function(model, binned_gradient='structural_sequential')
-        self._function = function
+        # Gradients pull back through all instances of a shape operator at once,
+        # and exact AD Hessians (strategy 1 and 2 EDM checks, the global
+        # covariance) reuse the gradient's linearization for every column. The
+        # first executable to trip the static guard switches this driver to the
+        # memory-saving pair, sequential shape pullbacks with Hessian
+        # intermediates recomputed per column (``_economize``): on HIG-21-012
+        # a gradient takes 32 ms instead of 2.4 ms and a Hessian 69 s instead of
+        # 2 s, the same to 1e-11. Discrete fits are built once, here, so a
+        # discrete model keeps sequential pullbacks throughout.
+        self._functions = {policy: make_model_function(model, binned_gradient=policy) for policy in
+                           (('structural_sequential',) if self.discrete else ('structural', 'structural_sequential'))}
+        self.gradient_policy = next(iter(self._functions))
+        self.curvature_linearization = 'reuse'
+        function = self._function = self._functions[self.gradient_policy]
         # Native cached-NLL minimization recreates RooMinimizer and
         # resets the requested global delta68 error definition to 0.5.
         up = .5
-        # Exact AD Hessians (strategy 1 and 2 EDM checks, the global covariance)
-        # reuse the gradient's linearization for every column. The first
-        # Hessian executable to trip the static guard switches this driver to
-        # recomputing those intermediates in each column instead: less memory,
-        # about twice the time (``_recompute_curvature``).
-        self.curvature_linearization = 'reuse'
         self._fit_options = dict(max_iterations=max_iterations, stopping_criterion='edm',
                                  edm_tolerance=.002*minimizer_tolerance*up, edm_validation=edm_validation,
                                  column_batch_size=1, curvature_linearization='reuse',
+                                 migrad=minimizer == 'migrad' and not self.discrete,
                                  progress_every=progress_every, progress_path=progress_path)
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.failed_lanes, self.impact_seed_covariance = [], None
-        self._pending_compile['objective'] = (lambda: jax.jit(function), self.initial, False)
+        self._pending_compile['objective'] = (lambda: jax.jit(function), self.initial, None)
         # Migrad's seed: the global fit's at its start, the conditional fits' at the global point.
         self.global_seed_scale = self.seed_scale = self._seed_point = None
         seed = fit_coordinates(self.info)
@@ -271,10 +287,10 @@ class MultiDimProfiler(ProfileCompiler):
                 # built now and hold no reference to the host model.
                 scan = jax.jit(discrete_scan(self._discrete_conditional_fit if count else
                                              discrete_fit(dict(self._fit_options, edm_validation=validation))))
-                self._pending_compile[key] = (lambda scan=scan: scan, self._coordinates[key], False)
+                self._pending_compile[key] = (lambda scan=scan: scan, self._coordinates[key], None)
             else:
                 self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
-                                              validation in HESSIAN_EDM_VALIDATIONS)
+                                              _executable_kind(validation))
         jax.block_until_ready(self.arrays)
         self.timings['prepare_seconds'] = time.perf_counter()-started
         if not defer_compile:
@@ -330,40 +346,48 @@ class MultiDimProfiler(ProfileCompiler):
         return self.seed_scale
 
     def _scan_builder(self, edm_validation):
-        """The profile scan for the driver's current Hessian linearization: built now,
-        and again only if a guard trip switches the policy before it compiles."""
+        """The profile scan for the driver's current memory policies: built now, and
+        again only if a guard trip switches them before it compiles."""
         import jax
         from .profiling import make_profile_scan_function
-        function, built = self._function, {}
+        built = {}
 
         def current():
-            policy = self.curvature_linearization
+            policy = self.gradient_policy, self.curvature_linearization
             if policy not in built:
-                built[policy] = jax.jit(make_profile_scan_function(function, seed_metric=True, **dict(
-                    self._fit_options, edm_validation=edm_validation, curvature_linearization=policy)))
+                built[policy] = jax.jit(make_profile_scan_function(self._function, seed_metric=True, **dict(
+                    self._fit_options, edm_validation=edm_validation, curvature_linearization=policy[1])))
             return built[policy]
         current()
         return current
 
-    def _recompute_curvature(self):
-        """After a Hessian executable trips the static guard: build this and every
-        later one recomputing the gradient's intermediates in each Hessian column.
-        Returns False if this driver already does."""
-        if self.curvature_linearization == 'recompute':
+    def _economize(self, kind):
+        """After an executable of ``kind`` ('gradient', 'hessian' or None for NLL
+        only) trips the static guard: switch this and every later executable to
+        sequential shape pullbacks and recomputed Hessian intermediates. Returns
+        False if nothing is left to change for that kind."""
+        if kind is None:
             return False
-        self.curvature_linearization = self._fit_options['curvature_linearization'] = 'recompute'
-        return True
+        if self.gradient_policy == 'structural':
+            self.gradient_policy = 'structural_sequential'
+            self._function = self._functions[self.gradient_policy]
+            self.curvature_linearization = self._fit_options['curvature_linearization'] = 'recompute'
+            return True
+        if kind == 'hessian' and self.curvature_linearization == 'reuse':
+            self.curvature_linearization = self._fit_options['curvature_linearization'] = 'recompute'
+            return True
+        return False
 
     def compile(self):
         for name in tuple(self._pending_compile):
-            build, argument, curvature = self._pending_compile.pop(name)
+            build, argument, kind = self._pending_compile.pop(name)
             while True:
                 try:
                     self.executables[name] = self._compile(build(), (argument, self.arrays),
                                                           name, self._compiler_memory_limit_gib)
                     break
                 except MemoryError:
-                    if not (curvature and self._recompute_curvature()):
+                    if not self._economize(kind):
                         raise
 
     def _fit(self, key, coordinates, fixed, arrays):
@@ -476,11 +500,11 @@ class MultiDimProfiler(ProfileCompiler):
             {n: float(a['initial'][self.names.index(n)]) for n in group}))
         if self.discrete:
             scan = jax.jit(discrete_scan(self._discrete_conditional_fit))
-            self._pending_compile[key] = (lambda: scan, self._coordinates[key], False)
+            self._pending_compile[key] = (lambda: scan, self._coordinates[key], None)
         else:
             validation = self._fit_options['edm_validation']
             self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
-                                          validation in HESSIAN_EDM_VALIDATIONS)
+                                          _executable_kind(validation))
         self.compile()
 
     def _require_global(self):
@@ -547,8 +571,8 @@ class MultiDimProfiler(ProfileCompiler):
                     arguments, key, self._compiler_memory_limit_gib)
                 break
             except MemoryError:
-                # Recompute the gradient's intermediates before narrowing the columns.
-                if self._recompute_curvature():
+                # Economize memory before narrowing the columns.
+                if self._economize('hessian'):
                     continue
                 if width == 1:
                     raise
@@ -562,7 +586,8 @@ class MultiDimProfiler(ProfileCompiler):
         status = int(summary['status'])
         self.curvature_record = dict(summary, kind='curvature', covariance_status=COVARIANCE_STATUS[status],
                                      free_parameters=int(len(free)), execution_seconds=elapsed,
-                                     column_batch_size=width, linearization=self.curvature_linearization)
+                                     column_batch_size=width, linearization=self.curvature_linearization,
+                                     gradient_policy=self.gradient_policy)
         if self.discrete:
             self.curvature_record.update(active_parameters=int(len(active_free)),
                                          discrete_indices=np.asarray(jax.device_get(self.global_indices)).tolist())
@@ -655,8 +680,7 @@ class MultiDimProfiler(ProfileCompiler):
                                                       self._compiler_memory_limit_gib)
                 break
             except MemoryError:
-                if (self._fit_options['edm_validation'] in HESSIAN_EDM_VALIDATIONS
-                        and self._recompute_curvature()):
+                if self._economize(_executable_kind(self._fit_options['edm_validation'])):
                     continue
                 if width == 1:
                     raise

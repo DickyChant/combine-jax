@@ -90,6 +90,10 @@ def add_multidim_command(commands):
                        help='Overrides the EDM check chosen by --cminDefaultMinimizerStrategy')
     extra.add_argument('--global-edm-validation', choices=('estimated', 'minuit', 'exact_hessian'),
                        help='Explicit separate global-fit policy for models with unidentified POI directions')
+    extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
+                       help="The fits' steps: bfgs (default; Armijo line search, BFGS update) or migrad "
+                            "(Minuit2 Migrad's parabolic line search and Davidon/BFGS update, with its EDM "
+                            "and Dcovar). Both stop at Migrad's EDM threshold")
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
                        help='RooMultiPdf handling: reject, keep nominal choices, or profile')
@@ -246,5 +250,5 @@ def request(args):
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         save_workspace=args.saveWorkspace, impact_method=args.impact_method, impact_method_default=impact_method_default,
-        impact_batch=args.impact_batch, hessian_batch=args.hessian_batch,
+        impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))
