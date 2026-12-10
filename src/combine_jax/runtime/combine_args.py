@@ -5,8 +5,10 @@ Combine takes the workspace or datacard as a positional argument or with
 spellings (--workspace, --poi) stay accepted as aliases, so existing callers
 such as the inference jax backend keep working.
 
---cminDefaultMinimizerStrategy picks the convergence check. combine-jax
-defaults to 0, where Combine defaults to 1. The other CascadeMinimizer options,
+--cminDefaultMinimizerStrategy picks the convergence check. MultiDimFit
+defaults to 1, as Combine, and to 0 with --discrete-policy profile, whose
+discrete fits have no exact full-space Hessian; AsymptoticLimits implements 0
+only. The other CascadeMinimizer options,
 --X-rtd and the rgx{} syntax of --setParameters and --freezeParameters are read
 here for both methods, with the values combine-jax implements; other values stop.
 """
@@ -59,12 +61,20 @@ def resolve_input(args):
 
 
 def add_strategy(parser):
-    parser.add_argument('--cminDefaultMinimizerStrategy', type=int, choices=(0, 1, 2), default=0,
-                        help='0 (default here; Combine defaults to 1): stop on the optimizer\'s estimated EDM, '
-                             'with no Hessian, as Minuit2 strategy 0. 1: as Minuit2 strategy 1, check a '
-                             'converged fit against the exact Hessian while Migrad\'s covariance estimate is '
-                             'uncertain (Dcovar > 0.05). 2: check every converged fit against the exact Hessian, '
-                             'as Minuit2 strategy 2 at the end of each fit')
+    parser.add_argument('--cminDefaultMinimizerStrategy', type=int, choices=(0, 1, 2), default=None,
+                        help='0: stop on the optimizer\'s estimated EDM, with no Hessian, as Minuit2 strategy 0. '
+                             '1 (MultiDimFit\'s default, as Combine): as Minuit2 strategy 1, check a converged fit '
+                             'against the exact Hessian while Migrad\'s covariance estimate is uncertain '
+                             '(Dcovar > 0.05). 2: check every converged fit against the exact Hessian, as Minuit2 '
+                             'strategy 2 at the end of each fit. MultiDimFit with --discrete-policy profile and '
+                             'AsymptoticLimits default to, and implement, 0')
+
+
+def resolve_strategy(args, default):
+    """--cminDefaultMinimizerStrategy, or the method's default when it is not given."""
+    if args.cminDefaultMinimizerStrategy is None:
+        args.cminDefaultMinimizerStrategy = default
+    return args.cminDefaultMinimizerStrategy
 
 
 def edm_validation(args):
@@ -81,9 +91,10 @@ MINIMIZER_ALGORITHMS = {'Minuit': ('Migrad', 'Simplex', 'Combined', 'Scan'),
 
 
 def add_minimizer(parser):
-    """CascadeMinimizer's options, with Combine's names and defaults except the strategy."""
+    """CascadeMinimizer's options, with Combine's names and defaults (the strategy's: resolve_strategy)."""
     parser.add_argument('--cminDefaultMinimizerType', choices=('Minuit2',), default='Minuit2',
-                        help="Minuit2 only, Combine's default: the fits run BFGS with Migrad's EDM stopping rule")
+                        help="Minuit2 only, Combine's default: MultiDimFit takes Migrad's steps (--jax-minimizer), "
+                             "AsymptoticLimits BFGS's, both with Migrad's EDM stopping rule")
     add_strategy(parser)
     parser.add_argument('--cminDefaultMinimizerTolerance', type=float, default=.1, metavar='T',
                         help="T (default 0.1, as Combine): a fit stops at EDM < 0.002*T*Up, Migrad's rule; "

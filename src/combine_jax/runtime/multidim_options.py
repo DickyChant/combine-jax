@@ -90,10 +90,10 @@ def add_multidim_command(commands):
                        help='Overrides the EDM check chosen by --cminDefaultMinimizerStrategy')
     extra.add_argument('--global-edm-validation', choices=('estimated', 'minuit', 'exact_hessian'),
                        help='Explicit separate global-fit policy for models with unidentified POI directions')
-    extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
-                       help="The fits' steps: bfgs (default; Armijo line search, BFGS update) or migrad "
-                            "(Minuit2 Migrad's parabolic line search and Davidon/BFGS update, with its EDM "
-                            "and Dcovar). Both stop at Migrad's EDM threshold")
+    extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='migrad',
+                       help="The fits' steps: migrad (default; Minuit2 Migrad's parabolic line search and "
+                            "Davidon/BFGS update, with its EDM and Dcovar) or bfgs (Armijo line search, BFGS "
+                            "update). Both stop at Migrad's EDM threshold; discrete fits use bfgs")
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
                        help='RooMultiPdf handling: reject, keep nominal choices, or profile')
@@ -146,8 +146,11 @@ def grid_counts(args, pois):
 
 def request(args):
     from ..methods.multidim import grid_points
-    from .combine_args import assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input
+    from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
+                               resolve_strategy)
     resolve_input(args)
+    # Combine's strategy 1; discrete profiling's fits cannot take its exact Hessian check.
+    resolve_strategy(args, 0 if args.discrete_policy == 'profile' else 1)
     minimizer = minimizer_request(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)

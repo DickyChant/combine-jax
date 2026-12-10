@@ -166,8 +166,11 @@ class MultiDimProfiler(ProfileCompiler):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
-        ``minimizer`` 'migrad' takes Migrad's steps (``make_bfgs(migrad=True)``) in
-        continuous fits; discrete fits keep BFGS."""
+        ``minimizer`` 'migrad' (the CLI's default) takes Migrad's steps
+        (``make_bfgs(migrad=True)``) in continuous fits, 'bfgs' BFGS's; discrete fits
+        keep BFGS. With Migrad, as with Minuit2, the estimated EDM can pass far from the
+        minimum of a near-degenerate valley; strategy 1's check
+        (``edm_validation='minuit'``) catches it."""
         import jax
         import numpy as np
         from .model import make_model_function

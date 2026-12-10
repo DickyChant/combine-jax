@@ -220,6 +220,37 @@ def test_impacts_in_a_near_degenerate_valley(monkeypatch, valley):
         assert abs(found['estimated', shift]-found['exact_hessian', shift]) < .01*sigma[0]
 
 
+# Minuit2 (iminuit 2.33, strategy 0, tolerance 0.1, errordef 0.5, errors 1, r in [-200, 200])
+# from the global minimum of the -0.999 valley stops at r = 1.0076 (theta_1 = -sigma) and
+# 0.9924 (+sigma), EDM 2.4e-5, 0.111 sigma_r short of the conditional minima; strategy 1
+# reaches them.
+MINUIT_STRATEGY0_STOP = {-1.: 1.0076, 1.: .9924}
+
+
+def test_migrad_mode_stops_where_minuit_stops_and_strategy_1_finds_the_impact(monkeypatch):
+    from combine_jax.tensor import model as model_module
+    c, e_r, e_0 = VALLEYS['-0.999']
+    hessian = np.array([[1., c, e_r], [c, 1., e_0], [e_r, e_0, 1.]])
+    covariance = np.linalg.inv(hessian)
+    sigma = np.sqrt(np.diag(covariance))
+    monkeypatch.setattr(model_module, 'make_model_function', lambda *a, **k: quadratic)
+    model = gaussian_model(covariance, [1., 0., 0.], [0., 1., 1.], [-200., -np.inf, -np.inf], [200., np.inf, np.inf])
+    for validation in ('estimated', 'minuit'):
+        driver = MultiDimProfiler(model, conditional_parameters=[('theta_1',)], edm_validation=validation,
+                                  minimizer='migrad')
+        driver.global_minimum()
+        for shift in (-1., 1.):
+            point, record = driver.profile({'theta_1': shift*sigma[2]})
+            assert record['status'] == 0
+            exact = 1.+covariance[0, 2]/covariance[2, 2]*shift*sigma[2]
+            r = float(point[0])
+            if validation == 'estimated':
+                assert r == pytest.approx(MINUIT_STRATEGY0_STOP[shift], abs=2e-4)
+                assert abs(r-exact) > .1*sigma[0]
+            else:
+                assert abs(r-exact) < .01*sigma[0]
+
+
 def test_discrete_fits_keep_the_identity_metric(multipdf_path):
     # Their driver also runs short fits in its own coordinates; no seed is compiled or taken.
     from test_impact_methods_discrete import multipdf_model

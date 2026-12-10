@@ -34,8 +34,8 @@ as `--verbose v-1`, then the `--text2workspace` options), `--redefineSignalPOIs`
 `--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
-`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning with a
-different default, and `--cminFallbackAlgo` is checked and recorded but never run (see
+`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and, on
+MultiDimFit, Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
 
@@ -193,7 +193,7 @@ back to `profile` and the JSON report records why.
 - `batched`: every (parameter, side) search is one lane of a single device
   program, vmapped `--impact-batch` lanes at a time (default 1 on cpu, 16 on gpu). The exact
   covariance at the global minimum predicts each crossing and gives every
-  conditional fit its starting point and initial BFGS metric. Newton steps on
+  conditional fit its starting point and initial metric. Newton steps on
   sqrt(2 DeltaNLL), using the NLL derivative in the fixed parameter as the
   profile slope, then reach the crossing, usually in 2 or 3 fits. A lane that
   does not converge is redone with `profile`, and its JSON record says so.
@@ -226,8 +226,8 @@ built column by column; `--jax-hessian-batch` sets how many columns are computed
 together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes
 the speed, not the covariance. On cards of
 31 and 101 nuisances, `batched` impacts matched native Combine v10.3.3 to 0.008 and
-0.005 of the POI uncertainty, against 0.026 and 0.016 for `profile` with the default
-strategy 0, and its fit stage took 5.7 s instead of 131 s for 101 nuisances on one CPU.
+0.005 of the POI uncertainty, against 0.026 and 0.016 for `profile` with strategy 0
+(then the default), and its fit stage took 5.7 s instead of 131 s for 101 nuisances on one CPU.
 
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
@@ -236,9 +236,10 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
   --output impacts.root
 ```
 
-`--cminDefaultMinimizerStrategy` picks the convergence check. combine-jax defaults to 0,
-where Combine defaults to 1. With 0 a fit stops on the optimizer's estimated EDM and no
-Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
+`--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit defaults to 1, as
+Combine. With `--discrete-policy profile`, whose discrete fits have no exact full-space
+Hessian, it defaults to and implements 0, as AsymptoticLimits does. With 0 a fit stops on
+the optimizer's estimated EDM and no Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
 strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite differences:
 only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
 few iterations), with MnPosDef applied before the EDM is recomputed; a fit above the EDM
@@ -247,19 +248,23 @@ every converged fit is checked against the exact Hessian, which costs at least o
 per fit. `--edm-validation` overrides the choice (`estimated`, `minuit`, `exact_hessian`);
 the reported covariance is always the raw inverse Hessian. With strategy 1 or 2, flat global POI
 directions require an explicit `--global-edm-validation estimated` choice and
-independent validation; that choice does not certify global covariance. AsymptoticLimits
-implements strategy 0 only.
+independent validation; that choice does not certify global covariance.
 
-MultiDimFit's `--jax-minimizer migrad` takes Migrad's steps instead of BFGS's: Minuit2's
+MultiDimFit's fits take Migrad's steps (`--jax-minimizer migrad`, the default): Minuit2's
 parabolic line search (MnLineSearch), the Davidon update with Fletcher's switch to BFGS, the
 EDM from the metric before each update, Dcovar from the update's packed L1 norm in Minuit's
 internal (sin-transformed) coordinates, and Migrad's acceptance of a fit whose line search can
 no longer lower the NLL. On the public CMS HIG-21-012 model (1109 parameters) a 100-point
-observed scan then takes 1796 iterations against 1813 for Combine's codegen backend (2233
-with BFGS), and strategy 1 computes the exact Hessian at the scan points where Combine computes
-its numerical one: r = 8.5, 9.5 and 10.5 of the observed scan; the global fit and the first
-four of Combine's six on the Asimov scan (BFGS's larger Dcovar checks every point). Box bounds
-stay box bounds (Minuit transforms bounded parameters), and discrete fits keep BFGS.
+observed scan takes 1796 iterations against 1813 for Combine's codegen backend, and strategy 1
+computes the exact Hessian at the scan points where Combine computes its numerical one:
+r = 8.5, 9.5 and 10.5 of the observed scan; the global fit and the first four of Combine's
+six on the Asimov scan. Box bounds stay box bounds (Minuit transforms bounded parameters).
+Like Minuit2's, Migrad's estimated EDM can pass far from a minimum: in a toy valley with
+correlation -0.999 between r and a nuisance, a strategy-0 fit stops 0.11 sigma_r short of the
+conditional minimum, where Minuit2 (iminuit) stops too, and strategy 1's check carries it to
+the minimum. `--jax-minimizer bfgs` takes BFGS steps with an Armijo line search instead (2233
+iterations on that scan, and with strategy 1 its larger Dcovar checks every point). Discrete
+fits, AsymptoticLimits and the other methods take BFGS steps.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
 `batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so
@@ -267,14 +272,16 @@ there they change nothing. The impacts float the POI in every fit, which is
 `--floatOtherPOIs 1`; `--floatOtherPOIs 0` (the POI fixed, also in the global fit)
 stops. `--saveInactivePOI 0` leaves the POI's branch out of a nuisance's impact tree.
 
-MultiDimFit fits start BFGS from Migrad's seed metric diag(1/g2), where g2 is the central
+MultiDimFit fits start from Migrad's seed metric diag(1/g2), where g2 is the central
 second difference of the NLL along each free parameter. This costs 2n NLL evaluations for
 n free parameters (`seed_seconds` in the timings). The global fit takes g2 at its start,
 also when it restarts from a lower conditional fit. Grid points, profile intervals and
 `profile` impacts take g2 once per global fit, at the global minimum. Migrad's iteration
 loop is a do-while: a line search and an update come before each EDM test. So from the
-seed, a fit takes one accepted step before its estimated EDM can stop it, even when that
-step is too short for a secant update (e.g. a global fit that starts at its minimum).
+seed, a fit takes one line search before its estimated EDM can stop it. A Migrad fit that
+starts at its minimum (e.g. a global fit restarted there) ends, as Migrad does, when that
+line search cannot lower the NLL; a BFGS fit takes one accepted step, even when that step is
+too short for a secant update.
 Only an exactly zero gradient stops a fit at its start. In a near-degenerate valley
 (correlation -0.999 between r and a nuisance), stopping at the start on the diagonal
 seed's EDM hid impacts of 0.1-0.2 sigma_r. Fits that start from the identity metric still
@@ -329,13 +336,13 @@ by this implementation.
 
 ## Combine's minimizer options and patterns
 
-The fits run BFGS on the JAX NLL with Migrad's EDM stopping rule, so the
-CascadeMinimizer options map as follows. Other values stop with the option's name.
+The fits run Migrad's steps (MultiDimFit) or BFGS on the JAX NLL with Migrad's EDM
+stopping rule, so the CascadeMinimizer options map as follows. Other values stop with the option's name.
 
 | Option | combine-jax |
 |---|---|
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
-| `--cminDefaultMinimizerStrategy` | 0 (default here), 1 (Minuit2's rule, exact Hessian) or 2 (exact Hessian on every fit): the EDM check, see above; AsymptoticLimits 0 only |
+| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; MultiDimFit's default, as Combine) or 2 (exact Hessian on every fit): the EDM check, see above; AsymptoticLimits and `--discrete-policy profile` 0 only, their default |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
 | `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
