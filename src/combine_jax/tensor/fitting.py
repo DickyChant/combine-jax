@@ -84,7 +84,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       stopping_criterion='projected_gradient', edm_tolerance=1e-4, max_edm_refinements=3,
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
-                      progress_every=0, progress_path=False, seed_metric=False, migrad=False):
+                      progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -151,9 +151,17 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     ``max_edm_refinements`` fails, as Minuit2's final MnAboveMaxEdm check.
     The reported covariance stays the raw inverse, never the MnPosDef matrix.
     ``'exact_hessian'`` checks every converged fit, as Minuit2's strategy 2.
+    ``free_mask(data)``, if given, returns the free coordinates the objective
+    depends on (``data`` holds ``coordinates`` and the ``model`` arrays). The
+    others, such as the parameters of RooMultiPdf alternatives a discrete fit
+    has not chosen, have zero gradient and zero Hessian rows; the exact-Hessian
+    checks give them identity rows, as bound-blocked coordinates, so that
+    MnPosDef and the inverse see only the coordinates that move the NLL.
     """
     import jax
     import jax.numpy as jnp
+    if free_mask is not None and not callable(free_mask):
+        raise ValueError('free_mask must be callable or None')
     if type(covariance) is not bool:raise ValueError('covariance must be boolean')
     if type(return_matrices) is not bool:raise ValueError('return_matrices must be boolean')
     if edm_curvature_function is not None and not callable(edm_curvature_function):
@@ -195,6 +203,9 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         if n and (covariance or hessian_check):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)
+                if free_mask is not None:
+                    depends=free_mask(data)
+                    h=jnp.where(depends[:,None]&depends[None,:],h,jnp.eye(n,dtype=h.dtype))
                 finite=jnp.all(jnp.isfinite(h))
                 asymmetry=jnp.max(jnp.abs(h-h.T))/jnp.maximum(1.,jnp.max(jnp.abs(h)))
                 symmetric=asymmetry<=1e-8

@@ -52,9 +52,41 @@ for `-D` (see below).
 computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
 
+## Install with pip
+
+A Python 3.11+ virtual environment on Linux x86-64 (glibc 2.28 or newer) needs nothing else:
+no CMSSW, CVMFS or LCG view.
+
+```bash
+python3 -m venv cj && source cj/bin/activate
+pip install "combine-jax @ git+https://github.com/DickyChant/combine-jax.git"           # CPU
+pip install "combine-jax[cuda] @ git+https://github.com/DickyChant/combine-jax.git"     # or with CUDA 12 JAX
+combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParameters r=1 \
+  --algo grid --points 30 --setParameterRanges r=0,3 --backend cpu
+```
+
+This is pip mode, used whenever no `--runtime` (or `DHI_COMBINE_JAX`) is given. Every stage
+runs in the venv's interpreter, each in its own process as before:
+- **Native Combine:** the [higgs-combine-tool](https://github.com/DickyChant/combine_pypi) wheel
+  11.0.0.post2 (post1 is also accepted), on pip ROOT 6.40 (`root==0.1a12`). That wheel is Combine v11.0.0 with the
+  createHistogram fix of
+  [cms-analysis/HiggsAnalysis-CombinedLimit#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345)
+  backported. Without the fix, ROOT 6.36 and later scale the pre-fit Asimov of variable-width
+  RooHistPdf shapes, and vertical-morphing template caches, by the bin width; with it they follow
+  v10.3.3. Released v11 does not have the fix yet, so pip mode refuses any other Combine version.
+  Post2 adds fixes for ROOT 6.40's PyROOT in `text2workspace.py` (formula `rateParam`s naming a
+  later parameter) and in `combineTool.py -M Impacts`.
+  The wheel is a GitHub release asset, not on PyPI.
+- **JAX:** JAX 0.12.0 from pip.
+
+The importer follows ROOT 6.40's conventions here: its RooCBShape formula, and rejecting an
+analytic Barlow-Beeston solution outside its bounds, where ROOT 6.30 clips it. The ROOT
+distribution on PyPI is still labelled alpha by the ROOT project.
+
 ## Install an isolated runtime
 
-On an EL9 CERN node with CVMFS, start from this public checkout and an installed
+The CMSSW runtime below keeps native Combine v10.3.3 on ROOT 6.30 as the native reference, as
+used for the validation in this README. On an EL9 CERN node with CVMFS, start from this public checkout and an installed
 **Combine v10.3.3 / CMSSW_14_1_0_pre4 / ROOT 6.30** release. No private wheel,
 model artifact or validation report is required. The native release is read-only.
 Choose a node-local or other sufficiently large runtime prefix (about 2 GB).
@@ -237,8 +269,12 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
 ```
 
 `--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit defaults to 1, as
-Combine. With `--discrete-policy profile`, whose discrete fits have no exact full-space
-Hessian, it defaults to and implements 0, as AsymptoticLimits does. With 0 a fit stops on
+Combine; with `--discrete-policy profile` it defaults to 0, as AsymptoticLimits does. Both
+methods implement 0, 1 and 2. In a discrete fit the checks cover the full continuous fit at the
+chosen RooMultiPdf indices, over its active parameters: the parameters of alternatives not
+chosen take identity rows in the checked Hessian, so MnPosDef sees only the coordinates that
+move the NLL. The short candidate fits that only rank the choices stay at 0. Discrete fits take
+BFGS steps, whose Dcovar calls for a Hessian after almost every fit, hence their default 0. With 0 a fit stops on
 the optimizer's estimated EDM and no Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
 strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite differences:
 only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
@@ -263,8 +299,10 @@ Like Minuit2's, Migrad's estimated EDM can pass far from a minimum: in a toy val
 correlation -0.999 between r and a nuisance, a strategy-0 fit stops 0.11 sigma_r short of the
 conditional minimum, where Minuit2 (iminuit) stops too, and strategy 1's check carries it to
 the minimum. `--jax-minimizer bfgs` takes BFGS steps with an Armijo line search instead (2233
-iterations on that scan, and with strategy 1 its larger Dcovar checks every point). Discrete
-fits, AsymptoticLimits and the other methods take BFGS steps.
+iterations on that scan, and with strategy 1 its larger Dcovar checks every point).
+AsymptoticLimits takes BFGS steps by default; `--jax-minimizer migrad` gives its continuous fits
+Migrad's steps from Migrad's seed (at the start of the global fit, at the global minimum for the
+conditional fits). Discrete fits take BFGS steps.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
 `batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so

@@ -88,9 +88,13 @@ def save_workspace(R, generation, fit, output):
 def main(generation_path, fit_path, output, report_path):
     import ROOT as R
     R.gROOT.SetBatch(True)
-    base = Path(os.environ['CMSSW_BASE'])
-    library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
     generation = json.loads(Path(generation_path).read_text())
+    if generation.get('native_mode') == 'pip':
+        import cms_combine
+        library = Path(cms_combine.__file__).resolve().parent/'lib'/'libHiggsAnalysisCombinedLimit.so'
+    else:
+        base = Path(os.environ['CMSSW_BASE'])
+        library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
     if digest(library) != generation['library_sha256']:
         raise RuntimeError('Native library differs from the one that generated the Asimov')
     if R.gSystem.Load(str(library)) < 0:

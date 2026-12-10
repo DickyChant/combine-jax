@@ -149,7 +149,9 @@ def request(args):
     from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
                                resolve_strategy)
     resolve_input(args)
-    # Combine's strategy 1; discrete profiling's fits cannot take its exact Hessian check.
+    # Combine's strategy 1. Discrete profiling defaults to 0: its fits take BFGS steps, whose Dcovar
+    # would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1 or 2
+    # checks the full continuous fits over their active parameters.
     resolve_strategy(args, 0 if args.discrete_policy == 'profile' else 1)
     minimizer = minimizer_request(args)
     pois = args.poi.split(',')

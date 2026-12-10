@@ -1,4 +1,7 @@
-"""Standalone native Combine-v10 data preparation (CMSSW Python 3.9 compatible).
+"""Standalone native Combine data preparation (CMSSW Python 3.9 compatible).
+
+Native Combine is a CMSSW release (v10.3.3 on ROOT 6.30), or in pip mode the
+higgs-combine-tool wheel installed beside combine-jax (``PIP_NATIVE``).
 
 Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 (-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
@@ -15,6 +18,16 @@ import resource
 import subprocess
 import sys
 import time
+
+
+# Pip mode's native Combine: the higgs-combine-tool wheel version and its ROOT. 11.0.0.post1
+# is Combine v11.0.0 with the createHistogram fix (cms-analysis/HiggsAnalysis-CombinedLimit#1345):
+# without it ROOT 6.36+ scales the pre-fit Asimov of variable-width RooHistPdf shapes, and the
+# vertical-morphing template caches, by the bin width. With it they follow v10.3.3. 11.0.0.post2
+# adds Python-only fixes for ROOT 6.40's null-pointer comparisons: text2workspace.py no longer stops
+# on formula rateParams that name a later parameter, nor combineTool.py -M Impacts on parameters
+# without a constraint pdf. Its native library is post1's.
+PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40'}
 
 
 def digest(path):
@@ -133,18 +146,32 @@ def generate(request_path, directory):
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
     os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
     import ROOT as R
-    base = Path(os.environ['CMSSW_BASE'])
-    library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
-    # Combine v10 has no --version CLI switch. Bind the installer's explicit
-    # release declaration to the actual shared library, including worker copies.
     version = config['native_version']
-    if version != '10.3.3' or not R.gROOT.GetVersion().startswith('6.30'):
-        raise RuntimeError('Native v10.3.3 / ROOT 6.30 required; got '+version+' / '+R.gROOT.GetVersion())
+    if config.get('native_mode') == 'pip':
+        # The higgs-combine-tool wheel in this interpreter (pip mode). Its version
+        # is the wheel's own, bound to its shared library below.
+        import cms_combine
+        package = Path(cms_combine.__file__).resolve().parent
+        library = package/'lib'/'libHiggsAnalysisCombinedLimit.so'
+        include = package/'cmssw'/'src'
+        expected = PIP_NATIVE.get(version)
+        if (cms_combine.__version__ != version or expected is None
+                or not R.gROOT.GetVersion().startswith(expected)):
+            raise RuntimeError('Native pip Combine '+'/'.join(PIP_NATIVE)+' required; got '
+                               +cms_combine.__version__+' / ROOT '+R.gROOT.GetVersion())
+    else:
+        base = Path(os.environ['CMSSW_BASE'])
+        library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
+        include = base/'src'
+        # Combine v10 has no --version CLI switch. Bind the installer's explicit
+        # release declaration to the actual shared library, including worker copies.
+        if version != '10.3.3' or not R.gROOT.GetVersion().startswith('6.30'):
+            raise RuntimeError('Native v10.3.3 / ROOT 6.30 required; got '+version+' / '+R.gROOT.GetVersion())
     if digest(library) != config['native_library_sha256']:
         raise RuntimeError('Native library differs from the configured runtime reference')
     if R.gSystem.Load(str(library)) < 0:
         raise RuntimeError('Cannot load the configured native Combine library')
-    R.gInterpreter.AddIncludePath(str(base/'src'))
+    R.gInterpreter.AddIncludePath(str(include))
     if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"\n'
                                  '#include "HiggsAnalysis/CombinedLimit/interface/ProfilingTools.h"'):
         raise RuntimeError('Cannot load native Asimov declarations')
@@ -286,13 +313,19 @@ def generate(request_path, directory):
             if variable.InheritsFrom('RooRealVar') and variable.getAttribute('optimizeBounds'):
                 removed_bounds[variable.GetName()] = (variable.getMin(), variable.getMax())
                 variable.removeMin(); variable.removeMax()
-        R.gInterpreter.Declare('''
-            #include "HiggsAnalysis/CombinedLimit/interface/Combine.h"
+        # combineCreateNLL is declared in CombineUtils.h (v10.3.3 and v11). Combine.h would also do, but it
+        # includes boost/program_options.hpp, whose headers a pip installation does not have.
+        if not R.gInterpreter.Declare('''
+            #include "RooAbsData.h"
+            #include "RooAbsPdf.h"
+            #include "RooStats/ModelConfig.h"
+            #include "HiggsAnalysis/CombinedLimit/interface/CombineUtils.h"
             double combine_jax_initial_nll(RooStats::ModelConfig &mc, RooAbsData &data) {
                 auto nll = combineCreateNLL(*mc.GetPdf(), data, mc.GetNuisanceParameters(), true);
                 return nll->getVal();
             }
-        ''')
+        '''):
+            raise RuntimeError('Cannot declare the native initial-NLL helper')
         nll0 = float(R.combine_jax_initial_nll(mc, data))
         if not math.isfinite(nll0):
             raise RuntimeError('Nonfinite native initial offset NLL')
@@ -301,7 +334,8 @@ def generate(request_path, directory):
             if math.isfinite(bounds[0]): variable.setMin(bounds[0])
             if math.isfinite(bounds[1]): variable.setMax(bounds[1])
     target = directory/'workspace.root'
-    if ws.writeToFile(str(target)):
+    # RooWorkspace::writeToFile returns false on success in ROOT 6.30 and true in 6.40; the reopen below checks the content.
+    if bool(ws.writeToFile(str(target))) == R.gROOT.GetVersion().startswith('6.30'):
         raise RuntimeError('Asimov workspace write failed')
     check = R.TFile.Open(str(target), 'READ')
     saved = check.Get('w').data(name)
@@ -320,8 +354,9 @@ def generate(request_path, directory):
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
         root_version=R.gROOT.GetVersion(), combine_version=version,
-        version_source='installer declaration, bound to native library SHA256', library_sha256=digest(library),
-        cmssw=str(base), runtime_flags=flags,discrete=discrete,
+        version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'installer declaration')
+                       +', bound to native library SHA256', library_sha256=digest(library),
+        native_mode=config.get('native_mode', 'cmssw'), cmssw=str(include.parent), runtime_flags=flags,discrete=discrete,
         globals={v.GetName(): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
         generation_seconds=time.perf_counter()-start, reopen_verified=True,
         peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)

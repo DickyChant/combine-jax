@@ -201,8 +201,6 @@ class MultiDimProfiler(ProfileCompiler):
         global_edm_validation = global_edm_validation or edm_validation
         if global_edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown global EDM validation policy')
-        if self.discrete and set(HESSIAN_EDM_VALIDATIONS) & {edm_validation, global_edm_validation}:
-            raise NotImplementedError('Inactive discrete-shape curvature cannot certify an exact full-space EDM')
         self.union = (model.arrays['discrete_profile__parameter_union'].copy()
                       if self.discrete else np.zeros(len(self.names), dtype=bool))
         self.release_compile_cache = release_compile_cache
@@ -277,8 +275,13 @@ class MultiDimProfiler(ProfileCompiler):
             short = fit_coordinates(self.info, fixed={n: float(v) for n, v, used in
                 zip(self.names, self.info.arrays['initial'], self.union, strict=True) if not used})
             self.arrays.update(jax.device_put({'discrete_fit__'+n: short[n] for n in COORDINATE_FIELDS}))
-            # The returned closures hold no reference to the host model.
-            self._discrete_conditional_fit = discrete_fit(self._fit_options)
+            # Built now, for both Hessian linearizations (``_economize``), so that
+            # the returned closures hold no reference to the host model. The
+            # strategy 1 and 2 checks see only the active parameters (``active_free``).
+            self._discrete_fits = {(validation, linearization): discrete_fit(dict(
+                self._fit_options, edm_validation=validation, curvature_linearization=linearization))
+                for validation in {edm_validation, global_edm_validation} for linearization in ('reuse', 'recompute')}
+            self._discrete_conditional_fit = self._discrete_fits[edm_validation, 'reuse']
         for count, group in representatives.items():
             coordinates = self._coordinate_template({n: float(self.info.arrays['initial'][self.names.index(n)])
                                                       for n in group})
@@ -286,11 +289,8 @@ class MultiDimProfiler(ProfileCompiler):
             key = 'global' if count == 0 else 'conditional_'+str(count)
             self._coordinates[key] = jax.device_put(coordinates)
             if self.discrete:
-                # Discrete fits never compute a Hessian (refused above), so they are
-                # built now and hold no reference to the host model.
-                scan = jax.jit(discrete_scan(self._discrete_conditional_fit if count else
-                                             discrete_fit(dict(self._fit_options, edm_validation=validation))))
-                self._pending_compile[key] = (lambda scan=scan: scan, self._coordinates[key], None)
+                self._pending_compile[key] = (self._discrete_builder(validation), self._coordinates[key],
+                                              _executable_kind(validation))
             else:
                 self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
                                               _executable_kind(validation))
@@ -362,6 +362,18 @@ class MultiDimProfiler(ProfileCompiler):
                     self._fit_options, edm_validation=edm_validation, curvature_linearization=policy[1])))
             return built[policy]
         current()
+        return current
+
+    def _discrete_builder(self, edm_validation):
+        """The discrete profile scan for the current Hessian linearization, as ``_scan_builder``."""
+        import jax
+        built = {}
+
+        def current():
+            key = edm_validation, self.curvature_linearization
+            if key not in built:
+                built[key] = jax.jit(discrete_scan(self._discrete_fits[key]))
+            return built[key]
         return current
 
     def _economize(self, kind):
@@ -501,13 +513,9 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Fewer floating parameters than the fixed-parameter count')
         self._coordinates[key] = jax.device_put(self._coordinate_template(
             {n: float(a['initial'][self.names.index(n)]) for n in group}))
-        if self.discrete:
-            scan = jax.jit(discrete_scan(self._discrete_conditional_fit))
-            self._pending_compile[key] = (lambda: scan, self._coordinates[key], None)
-        else:
-            validation = self._fit_options['edm_validation']
-            self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
-                                          _executable_kind(validation))
+        validation = self._fit_options['edm_validation']
+        builder = self._discrete_builder if self.discrete else self._scan_builder
+        self._pending_compile[key] = (builder(validation), self._coordinates[key], _executable_kind(validation))
         self.compile()
 
     def _require_global(self):
@@ -675,8 +683,9 @@ class MultiDimProfiler(ProfileCompiler):
             if key in self.executables:
                 break
             run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
-                                    max_rounds=max_rounds, discrete_fit=(self._discrete_conditional_fit
-                                                                         if self.discrete else None),
+                                    max_rounds=max_rounds, discrete_fit=(self._discrete_fits[
+                                        self._fit_options['edm_validation'], self.curvature_linearization]
+                                        if self.discrete else None),
                                     **self._fit_options)
             try:
                 self.executables[key] = self._compile(jax.jit(run), (lanes, shared, self.arrays), key,

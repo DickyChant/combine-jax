@@ -83,6 +83,10 @@ def add_limits_command(commands):
     extra.add_argument('--backend', choices=('cpu','gpu'), default='gpu', help='Execution device')
     extra.add_argument('--discrete-policy', choices=('reject','fixed','profile'), default='reject',
                        help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
+                       help="bfgs (default) or migrad: Migrad's steps from Migrad's seed in the continuous fits, as "
+                            "MultiDimFit's default; discrete fits take BFGS steps. With --cminDefaultMinimizerStrategy "
+                            '1, migrad follows Combine')
     extra.add_argument('--output', type=Path, help='Output path (default: Combine file name)')
     extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
     extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
@@ -90,11 +94,10 @@ def add_limits_command(commands):
 
 
 def request(args):
-    from .combine_args import (freeze_patterns, minimizer_request, resolve_input, resolve_strategy,
-                               split_runtime_definitions)
+    from .combine_args import (edm_validation, freeze_patterns, minimizer_request, resolve_input,
+                               resolve_strategy, split_runtime_definitions)
     resolve_input(args)
-    if resolve_strategy(args, 0) != 0:
-        raise ValueError('AsymptoticLimits implements --cminDefaultMinimizerStrategy 0 only')
+    resolve_strategy(args, 0)
     minimizer = minimizer_request(args)
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
     runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(
@@ -118,6 +121,7 @@ def request(args):
         r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
+        edm_validation=edm_validation(args), minimizer=args.minimizer,
         cpu_threads=getattr(args, 'threads', None),
         template_convention='v10_density', float64=True, static_guard_gib=8.,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),

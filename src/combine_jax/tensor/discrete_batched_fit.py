@@ -14,7 +14,7 @@ def make_batched_discrete_fit_function(model, *, _full_function=None, _channel_f
     import jax.numpy as jnp
     from .discrete import active_parameters
     from .discrete_batch import candidate_plan, make_batched_candidates, replay_native_candidates
-    from .discrete_fit import COUNTERS, condition_shape_scales, recenter
+    from .discrete_fit import COUNTERS, active_free, candidate_options, condition_shape_scales, recenter
     from .fitting import make_fit_function
     from .profiling import PROFILE_FIELDS
     if 'discrete_profile' not in model.metadata:
@@ -37,8 +37,8 @@ def make_batched_discrete_fit_function(model, *, _full_function=None, _channel_f
         point=jnp.where(payload['active'],theta,payload['reference'])
         return jnp.sum(jnp.where(payload['channels'],channels(point,payload['arrays']),0.))
 
-    full_fit=make_fit_function(full_objective,covariance=False,**fit_options)
-    short_fit=make_fit_function(short_objective,covariance=False,**fit_options)
+    full_fit=make_fit_function(full_objective,covariance=False,free_mask=active_free,**fit_options)
+    short_fit=make_fit_function(short_objective,covariance=False,**candidate_options(fit_options))
 
     def continuous(coordinates,arrays,indices):
         active=active_parameters(indices,arrays)

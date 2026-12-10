@@ -11,7 +11,8 @@ class LimitProfiler(ProfileCompiler):
 
     The outer crossing controller is framework-neutral Python. Each minimizer
     loop remains inside JIT, and the nuisance warm-start vector stays on device.
-    No host likelihood accumulation or final dense Hessian is used.
+    No host likelihood accumulation is used, and a dense Hessian only inside
+    the strategy-1 and 2 EDM checks (``edm_validation``).
     ``compile_kinds`` omits executables a stage will never use. Opting into
     ``release_compile_cache`` clears process-wide JAX tracing caches; explicit
     executables and the persistent disk compilation cache remain usable.
@@ -23,10 +24,21 @@ class LimitProfiler(ProfileCompiler):
                  compile_kinds=('global', 'conditional', 'unprofiled'),
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
                  defer_compile=False, progress_every=0, progress_path=False,
-                 minimizer_tolerance=.1, discrete_tolerance=.001):
+                 minimizer_tolerance=.1, discrete_tolerance=.001, edm_validation='estimated',
+                 minimizer='bfgs', seed_batch_size=1):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
-        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL."""
+        --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
+        ``edm_validation`` is the strategy's EDM check, as in MultiDimFit:
+        'estimated' (strategy 0), 'minuit' (1: the exact AD Hessian while
+        Migrad's covariance estimate is uncertain) or 'exact_hessian' (2). The
+        Hessian columns reuse the gradient's linearization, recomputed instead
+        if that executable trips the static guard. ``minimizer='migrad'`` takes
+        Migrad's steps from Migrad's seed, at the start of the global fit and at
+        the global minimum for the conditional fits (``make_seed_scale``,
+        ``seed_batch_size`` NLL pairs at a time); discrete fits keep BFGS steps,
+        and their strategy-1 and 2 checks cover the full continuous fits over
+        the active parameters."""
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -38,6 +50,12 @@ class LimitProfiler(ProfileCompiler):
             raise ValueError('Expected limits require JAX float64')
         if not (math.isfinite(minimizer_tolerance) and minimizer_tolerance > 0):
             raise ValueError('Minimizer tolerance must be positive and finite')
+        if edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
+            raise ValueError('Unknown EDM validation policy')
+        if minimizer not in ('bfgs', 'migrad'):
+            raise ValueError('minimizer must be bfgs or migrad')
+        if type(seed_batch_size) is not int or seed_batch_size < 1:
+            raise ValueError('Seed batch size must be a positive integer')
         if not 0 < compiler_memory_limit_gib <= 8:
             raise ValueError('The expected-limit static guard must not exceed 8 GiB')
         if (not compile_kinds or len(set(compile_kinds)) != len(compile_kinds)
@@ -113,24 +131,46 @@ class LimitProfiler(ProfileCompiler):
         if not np.isfinite(up_global) or up_global <= 0:
             raise ValueError('Global error definition must be positive and finite')
         self.fit_error_definitions = dict(global_fit=up_global, conditional=.5)
+        self.edm_validation, self.minimizer = edm_validation, minimizer
+        self.migrad = minimizer == 'migrad' and not self.discrete
+        # Exact-Hessian checks reuse the gradient's linearization for every column;
+        # an executable that trips the static guard is rebuilt with the
+        # intermediates recomputed per column (``compile``). Both variants are
+        # built now, so no closure keeps the host model.
+        self.curvature_linearization = 'reuse'
+        linearizations = ('reuse', 'recompute') if edm_validation != 'estimated' else ('reuse',)
         for name, up in [('global', up_global), ('conditional', .5)]:
             if name not in compile_kinds:
                 continue
-            options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                edm_tolerance=.002*minimizer_tolerance*up,edm_validation='estimated',progress_every=progress_every,
-                progress_path=progress_path)
-            if self.discrete:
-                from .discrete_fit import make_discrete_fit_function
-                discrete_fit=make_discrete_fit_function(model,_full_function=function,
-                    _channel_function=short_function,discrete_tolerance=discrete_tolerance,**options)
-                def scan(coordinates,arrays,discrete_fit=discrete_fit):
-                    result=discrete_fit({n:v[0] for n,v in coordinates.items()},
-                        {n:arrays['discrete_fit__'+n] for n in COORDINATE_FIELDS},arrays)
-                    return {n:v[None,...] for n,v in result.items()}
-            else:scan = make_profile_scan_function(function,**options)
-            self._pending_compile[name] = (jax.jit(scan), self.coordinates[name])
+            variants = {}
+            for linearization in linearizations:
+                options=dict(max_iterations=max_iterations,stopping_criterion='edm',
+                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=edm_validation,column_batch_size=1,
+                    curvature_linearization=linearization,progress_every=progress_every,progress_path=progress_path)
+                if self.discrete:
+                    from .discrete_fit import make_discrete_fit_function
+                    discrete_fit=make_discrete_fit_function(model,_full_function=function,
+                        _channel_function=short_function,discrete_tolerance=discrete_tolerance,**options)
+                    def scan(coordinates,arrays,discrete_fit=discrete_fit):
+                        result=discrete_fit({n:v[0] for n,v in coordinates.items()},
+                            {n:arrays['discrete_fit__'+n] for n in COORDINATE_FIELDS},arrays)
+                        return {n:v[None,...] for n,v in result.items()}
+                else:scan = make_profile_scan_function(function,seed_metric=self.migrad,migrad=self.migrad,**options)
+                variants[linearization] = jax.jit(scan)
+            self._pending_compile[name] = (variants, self.coordinates[name])
         if 'unprofiled' in compile_kinds:
-            self._pending_compile['unprofiled'] = (jax.jit(function), self.warm)
+            self._pending_compile['unprofiled'] = ({'reuse': jax.jit(function)}, self.warm)
+        # Migrad's seed (MnSeedGenerator): the global fit's at its start, the
+        # conditional fits' at the global minimum, over the global fit's box.
+        self.global_seed_scale = self.seed_scale = self._seed_point = None
+        if self.migrad:
+            self._function, self.seed_batch_size = function, seed_batch_size
+            self._seed_free = global_c['free_indices']
+            seed_scale = np.ones(len(names))
+            seed_scale[global_c['free_indices']] = global_c['scale']
+            lower, upper = info.arrays['lower'].copy(), info.arrays['upper'].copy()
+            lower[i], upper[i] = 0., self.r_max
+            self._seed_inputs = jax.device_put(np.stack([info.arrays['initial'], lower, upper, seed_scale]))
         self.initial = jax.device_put(info.arrays['initial'])
         self._jax, self._jnp = jax, jnp
         jax.block_until_ready(self.arrays)
@@ -146,17 +186,57 @@ class LimitProfiler(ProfileCompiler):
         workers are created, while device buffers and objective metadata remain.
         """
         for name in tuple(self._pending_compile):
-            function, coordinates = self._pending_compile.pop(name)
-            self.executables[name] = self._compile(function,
-                (coordinates, self.arrays), name, self._compiler_memory_limit_gib)
+            variants, coordinates = self._pending_compile.pop(name)
+            while True:
+                function = variants.get(self.curvature_linearization, variants['reuse'])
+                try:
+                    self.executables[name] = self._compile(function,
+                        (coordinates, self.arrays), name, self._compiler_memory_limit_gib)
+                    break
+                except MemoryError:
+                    if self.curvature_linearization != 'reuse' or 'recompute' not in variants:
+                        raise
+                    self.curvature_linearization = 'recompute'
+
+    def _seed(self, point):
+        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use."""
+        jax = self._jax
+        from .multidim_profile import make_seed_scale
+        while 'seed_scale' not in self.executables:
+            evaluate = make_seed_scale(self._function, self._seed_free, batch_size=self.seed_batch_size)
+            function = jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays))
+            try:
+                self.executables['seed_scale'] = self._compile(function, ((self.initial, self._seed_inputs),
+                    self.arrays), 'seed_scale', self._compiler_memory_limit_gib)
+            except MemoryError:
+                # 2n NLL evaluations, ``seed_batch_size`` at a time: halve it.
+                if self.seed_batch_size == 1:
+                    raise
+                self.seed_batch_size //= 2
+        start = time.perf_counter()
+        scale = jax.block_until_ready(self.executables['seed_scale']((point, self._seed_inputs), self.arrays))
+        self.timings['seed_seconds'] = self.timings.get('seed_seconds', 0.)+time.perf_counter()-start
+        return scale
+
+    def _conditional_seed(self, reference):
+        """Migrad's seed at the global minimum (at the start before a global fit), once per point."""
+        anchor = self._global_point if self._global_point is not None else reference[0]
+        if self._seed_point is not anchor:
+            self.seed_scale, self._seed_point = self._seed(anchor), anchor
+        return self.seed_scale
 
     def _accept(self, result, kind, mu):
         jax = self._jax
         fields = ('status', 'value', 'iteration', 'function_evaluations',
-                  'gradient_evaluations', 'corrected_estimated_edm')
+                  'gradient_evaluations', 'corrected_estimated_edm', 'hessian_evaluations',
+                  'inverse_uncertainty', 'hessian_edm', 'edm_curvature_validated', 'hessian_made_posdef')
         if self.discrete:
             fields+=('discrete_iteration','discrete_delta','candidate_failures','continuous_fits','short_fits')
         summary = {k: v.item() for k, v in jax.device_get({k: result[k][0] for k in fields}).items()}
+        # A fit that took no exact Hessian has no Hessian EDM: None, as the JSON receipts allow no NaN.
+        for k in ('hessian_edm', 'inverse_uncertainty'):
+            if not math.isfinite(summary[k]):
+                summary[k] = None
         if self.discrete:
             summary.update({k:jax.device_get(result[k][0]).tolist() for k in
                 ('discrete_indices','candidate_status','candidate_iterations','candidate_edm','candidate_indices')})
@@ -183,10 +263,17 @@ class LimitProfiler(ProfileCompiler):
 
     def global_minimum(self, initial=None):
         c = self.coordinates['global']
+        reference = c['reference']
         if initial is not None:
             reference = self._jnp.asarray(initial)[None, :]
             if reference.shape != c['reference'].shape:
                 raise ValueError('Global initial point has the wrong shape')
+        if self.migrad:
+            # A fresh Migrad seeds at its start (MnSeedGenerator).
+            from .multidim_profile import seeded
+            self.global_seed_scale = self._seed(reference[0])
+            c = seeded(c, reference, self.global_seed_scale)
+        elif initial is not None:
             free = c['free_indices'][0]
             c = {**c, 'reference': reference,
                 'lower': (c['physical_lower']-reference[:, free])/c['scale'],
@@ -229,9 +316,13 @@ class LimitProfiler(ProfileCompiler):
         c = self.coordinates['conditional']
         reference = self.warm.at[self.index].set(mu)[None, :]
         free = c['free_indices'][0]
-        dynamic = {**c, 'reference': reference,
-            'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-            'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+        if self.migrad:
+            from .multidim_profile import seeded
+            dynamic = seeded(c, reference, self._conditional_seed(reference))
+        else:
+            dynamic = {**c, 'reference': reference,
+                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
+                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
         from .progress import task
         name = f'{self.poi}={float(mu):g}'+(' (restart from global)' if kind != 'conditional' else '')
         with task(name):

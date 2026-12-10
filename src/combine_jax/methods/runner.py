@@ -8,7 +8,10 @@ from .contracts import validate_expected_model
 def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=10000,
                        compiler_memory_limit_gib=8., discrete_policy='profile',
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
-                       progress_every=0, progress_path=False, discrete_tolerance=.001):
+                       progress_every=0, progress_path=False, discrete_tolerance=.001,
+                       edm_validation='estimated', minimizer='bfgs'):
+    """``edm_validation`` and ``minimizer`` are the LimitProfiler's: the strategy's
+    EDM check and the continuous fits' steps (see ``LimitProfiler``)."""
     provenance = validate_expected_model(model, poi, discrete_policy=discrete_policy)
     choices = model.metadata.get('provenance', {}).get('discrete_choices')
     from ..tensor.limit_profile import LimitProfiler
@@ -18,7 +21,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         release_compile_cache=release_compile_cache, compile_progress=compile_progress,
         fit_progress=fit_progress, defer_compile=True, progress_every=progress_every,
         progress_path=progress_path, minimizer_tolerance=options.minimizer_tolerance,
-        discrete_tolerance=discrete_tolerance)
+        discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer)
     # The runtime passes a temporary model, so these large host arrays can be
     # reclaimed before GPU compilation. Metadata and device inputs stay owned
     # by the profiler; callers that retain their model keep their own ownership.
@@ -45,8 +48,12 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         global_seed_checks=getattr(profiler, 'global_seed_checks', []),
         global_seed_function_evaluations=len(getattr(profiler, 'global_seed_checks', [])),
         fit_error_definitions=getattr(profiler, 'fit_error_definitions', None),
-        evaluation_counts={key: sum(row[key] for row in profiler.records) for key in
-            ('function_evaluations', 'gradient_evaluations', 'iteration')},
+        evaluation_counts={key: sum(row.get(key, 0) for row in profiler.records) for key in
+            ('function_evaluations', 'gradient_evaluations', 'iteration', 'hessian_evaluations')},
+        edm_validation=getattr(profiler, 'edm_validation', edm_validation),
+        minimizer=getattr(profiler, 'minimizer', minimizer),
+        steps='migrad' if getattr(profiler, 'migrad', False) else 'bfgs',
+        curvature_linearization=getattr(profiler, 'curvature_linearization', None),
         gradient_policy='structural_sequential', float64=True,
         discrete_policy=discrete_policy,
         fixed_discrete_choices=provenance.get('fixed_discrete_choices', {}),

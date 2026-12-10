@@ -104,7 +104,6 @@ def test_minimizer_tolerance_reaches_the_request(name):
 
 @pytest.mark.parametrize('name, change, message', [
     ('limits', '--toys 10', '--toys'), ('impact', '--toys 3', '--toys'),
-    ('limits', '--cminDefaultMinimizerStrategy 1', '--cminDefaultMinimizerStrategy'),
     ('impact', '--cminDefaultMinimizerType GSLMultiMin', '--cminDefaultMinimizerType'),
     ('limits', '--cminDefaultMinimizerType Minuit', '--cminDefaultMinimizerType'),
     ('limits', '--cminDefaultMinimizerTolerance 0', '--cminDefaultMinimizerTolerance'),

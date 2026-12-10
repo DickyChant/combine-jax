@@ -201,10 +201,12 @@ def test_minimizer_strategy_picks_the_edm_check():
     with pytest.raises(SystemExit):
         parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '3'])
     limits = ['limits', 'a.root', '--redefineSignalPOIs', 'r', '--run', 'blind']
-    assert options.request(parser.parse_args(limits))['minimizer_strategy'] == 0
-    options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', '0']))
-    with pytest.raises(ValueError, match='Strategy 0 only'):
-        options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', '1']))
+    config = options.request(parser.parse_args(limits))
+    assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (0, 'estimated', 'bfgs')
+    for strategy, validation in (('0', 'estimated'), ('1', 'minuit'), ('2', 'exact_hessian')):
+        config = options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', strategy,
+                                                           '--jax-minimizer', 'migrad']))
+        assert (config['edm_validation'], config['minimizer']) == (validation, 'migrad')
 
 
 def test_method_dispatch_uses_combine_method_names(monkeypatch, capsys):

@@ -13,13 +13,15 @@ def build_binned_fixture(directory):
     x.setBinning(root.RooBinning(3,array('d',xedges)));y.setBinning(root.RooBinning(2,array('d',yedges)))
     morph=root.RooRealVar('morph','',0.,-3.,3.)
     def histogram(name,values):
-        hist=root.TH2D(name,'',3,array('d',xedges),2,array('d',yedges));hist.SetDirectory(0)
+        # Owned by the TList below, not by Python: freeing the histograms first left ~TList
+        # reading freed objects, whichever order the locals were cleared in.
+        hist=root.TH2D(name,'',3,array('d',xedges),2,array('d',yedges));hist.SetDirectory(0);root.SetOwnership(hist,False)
         for i,value in enumerate(values):hist.SetBinContent(i%3+1,i//3+1,value)
         return hist
     nominal=[2.,5.,3.,7.,4.,6.];histograms=[histogram('signal_nominal',nominal),
         histogram('signal_up',[v*f for v,f in zip(nominal,[1.1,.85,1.2,.9,1.1,1.05],strict=True)]),
         histogram('signal_down',[v*f for v,f in zip(nominal,[.9,1.15,.8,1.1,.9,.95],strict=True)])]
-    templates=root.TList()
+    templates=root.TList();templates.SetOwner(True)
     for h in histograms:templates.Add(h)
     signal=root.FastVerticalInterpHistPdf2D2('signal','',x,y,False,templates,root.RooArgList(morph),1.,1)
     means=[9.,7.,8.,6.,5.,8.]

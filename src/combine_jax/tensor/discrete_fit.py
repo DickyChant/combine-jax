@@ -27,6 +27,26 @@ def condition_shape_scales(coordinates,arrays):
     return recenter({**coordinates,'scale':scale},point)
 
 
+def active_free(data):
+    """The free coordinates a discrete fit's objective depends on: its active parameters'.
+
+    The parameters of RooMultiPdf alternatives that are not chosen stay at their
+    reference, so their gradient and Hessian rows are zero (``make_fit_function``'s
+    ``free_mask``).
+    """
+    return data['model']['active'][data['coordinates']['free_indices']]
+
+
+def candidate_options(fit_options):
+    """Fit options of the short candidate fits, which only rank RooMultiPdf choices.
+
+    They keep the estimated EDM (strategy 0); the exact-Hessian checks of
+    strategies 1 and 2 apply to the full continuous fit at the chosen indices,
+    which ends every discrete pass.
+    """
+    return {**fit_options, 'edm_validation': 'estimated'}
+
+
 def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_iterations=15,
                                _full_function=None,_channel_function=None,**fit_options):
     """Return fit(full_coordinates, short_coordinates, arrays), for one outer JIT.
@@ -61,8 +81,8 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
     def short_objective(theta,payload):
         point=jnp.where(payload['active'],theta,payload['reference'])
         return jnp.sum(jnp.where(payload['channels'],small(point,payload['arrays']),0.))
-    full_fit=make_fit_function(objective,covariance=False,**fit_options)
-    short_fit=make_fit_function(short_objective,covariance=False,**fit_options)
+    full_fit=make_fit_function(objective,covariance=False,free_mask=active_free,**fit_options)
+    short_fit=make_fit_function(short_objective,covariance=False,**candidate_options(fit_options))
     def continuous(coordinates,arrays,indices):
         active=active_parameters(indices,arrays)
         data={**arrays,'binned__discrete_indices':indices}

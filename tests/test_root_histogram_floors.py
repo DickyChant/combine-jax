@@ -17,10 +17,13 @@ def test_raw_floor_transition_and_normalized_root_values(root, conditional):
     x=root.RooRealVar("floor_x_"+tag,"",.5,0.,2.)
     y=root.RooRealVar("floor_y_"+tag,"",.5,0.,2.)
     a=root.RooRealVar("floor_a_"+tag,"",0.,-1.,1.)
-    histograms=[]; templates=root.TList()
+    # The TList owns the histograms and Python owns none. Python clears a frame's locals in
+    # order, so Python-owned histograms were freed before ~TList read their bits: a
+    # use-after-free that segfaulted once earlier tests had reused that memory.
+    histograms=[]; templates=root.TList(); templates.SetOwner(True)
     for i,values in enumerate(((0.,1.,2.,3.),(1.,1.,2.,3.),(0.,1.,2.,3.))):
         hist=root.TH2D(f"floor_{tag}_h{i}","",2,0.,2.,2,0.,2.)
-        hist.SetDirectory(0)
+        hist.SetDirectory(0); root.SetOwnership(hist,False)
         for cell,value in zip(np.ndindex(2,2),values,strict=True):
             hist.SetBinContent(cell[0]+1,cell[1]+1,value)
         templates.Add(hist);histograms.append(hist)

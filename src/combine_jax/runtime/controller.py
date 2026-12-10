@@ -68,6 +68,126 @@ def stage(command, environment, log, *, rss_limit_mib=11264, on_poll=None):
     return report
 
 
+class CmsswRuntime:
+    """A runtime made by scripts/setup_runtime.py: native Combine v10.3.3 from a CMSSW release, the
+    importer in its own venv, and JAX from an LCG view, each stage a separate process."""
+    mode = 'cmssw'
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self.record = json.loads((prefix/'runtime.json').read_text())
+        for name, checksum in self.record['files'].items():
+            if sha(prefix/name) != checksum:
+                raise ValueError('Runtime source checksum mismatch: '+name)
+        self.cmssw = os.environ.get('COMBINE_JAX_NATIVE_CMSSW', self.record['native_cmssw'])
+        self.module = prefix/'code/src/combine_jax/runtime'
+
+    def text2workspace(self):
+        scripts = sorted(Path(self.cmssw).glob('bin/*/text2workspace.py'))
+        if len(scripts) != 1:
+            raise RuntimeError(f'Expected one text2workspace.py in the native CMSSW {self.cmssw}, found {len(scripts)}')
+        return scripts[0]
+
+    def native(self, command, environment):
+        """A command of the native stack and its environment."""
+        return ['bash', str(self.module/'run_native.sh'), self.cmssw, *command], environment
+
+    def native_script(self, name, *arguments):
+        """A runtime/ Python script run by the native stack's Python."""
+        return [str(self.module/name), *arguments]
+
+    def importer(self, arguments, environment):
+        env = {k: v for k, v in environment.items() if k in ('HOME', 'USER', 'TMPDIR', 'LANG', 'CUDA_VISIBLE_DEVICES')}
+        env.update(PATH=str(self.prefix/'venv-import/bin')+':/usr/bin:/bin',
+            PYTHONPATH=str(self.prefix/'code/src'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1',
+            JAX_PLATFORMS='cpu', JAX_ENABLE_X64='true', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+            MKL_NUM_THREADS='1', XLA_FLAGS='--xla_cpu_multi_thread_eigen=false')
+        return [str(self.prefix/'venv-import/bin/python'), '-m', 'combine_jax.runtime.import_model', *arguments], env
+
+    def jax(self, arguments, environment):
+        """A ROOT-free JAX stage (device check, fit)."""
+        return ['bash', str(self.module/'run_lcg.sh'), str(self.prefix), self.record['lcg_view'], *arguments], environment
+
+
+class PipRuntime:
+    """``pip install combine-jax``: every stage runs in this interpreter's installation, native Combine
+    from the higgs-combine-tool wheel (``native_asimov.PIP_NATIVE``) with pip ROOT, still each stage in
+    its own process, the JAX stages without ROOT."""
+    mode = 'pip'
+    # As run_lcg.sh: one BLAS thread and XLA's single-threaded Eigen unless the caller sets them. pip
+    # JAX 0.12's XLA no longer has run_lcg.sh's --xla_gpu_enable_llvm_module_compilation_parallelism.
+    JAX_DEFAULTS = dict(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
+        XLA_FLAGS='--xla_cpu_multi_thread_eigen=false --xla_gpu_force_compilation_parallelism=1')
+
+    def __init__(self):
+        import sys
+        from importlib.metadata import PackageNotFoundError, version
+        from .native_asimov import PIP_NATIVE
+        try:
+            import cms_combine
+        except ImportError:
+            raise RuntimeError('No runtime: pass --runtime (or set DHI_COMBINE_JAX) to a CMSSW runtime from '
+                               'scripts/setup_runtime.py, or install the pip dependencies with '
+                               '`pip install combine-jax` (higgs-combine-tool, root, jax)') from None
+        if cms_combine.__version__ not in PIP_NATIVE:
+            raise RuntimeError(f'pip Combine {cms_combine.__version__} is not supported; combine-jax needs '
+                               +' or '.join(PIP_NATIVE)+' (it carries the createHistogram fix of '
+                               'cms-analysis/HiggsAnalysis-CombinedLimit#1345)')
+        package = Path(cms_combine.__file__).resolve().parent
+        self.python = sys.executable
+        self.module = Path(__file__).resolve().parent
+        def installed(name):
+            try:
+                return version(name)
+            except PackageNotFoundError:
+                return None
+        self.record = dict(mode='pip', python=self.python, combine_jax=installed('combine-jax'),
+            native_version=cms_combine.__version__,
+            native_library_sha256=sha(package/'lib'/'libHiggsAnalysisCombinedLimit.so'),
+            root=installed('root'), jax=installed('jax'), jaxlib=installed('jaxlib'), code=str(self.module.parent))
+
+    def text2workspace(self):
+        script = Path(self.python).parent/'text2workspace.py'
+        if not script.is_file():
+            found = shutil.which('text2workspace.py')
+            if not found:
+                raise RuntimeError('text2workspace.py of the higgs-combine-tool wheel not found')
+            script = Path(found)
+        return script
+
+    def native(self, command, environment):
+        # The wheel's own launcher environment: ROOTSYS, its library and include paths, CMSSW_BASE.
+        from cms_combine.cli import runtime_environment
+        wheel = runtime_environment()
+        env = dict(environment, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
+                   PYTHONDONTWRITEBYTECODE='1')
+        for key in ('ROOTSYS', 'COMBINE_SRC', 'CMSSW_BASE', 'PATH', 'LD_LIBRARY_PATH', 'ROOT_INCLUDE_PATH'):
+            if key in wheel:
+                env[key] = wheel[key]
+        return list(command), env
+
+    def native_script(self, name, *arguments):
+        return [self.python, str(self.module/name), *arguments]
+
+    def importer(self, arguments, environment):
+        env = dict(environment, JAX_PLATFORMS='cpu', JAX_ENABLE_X64='true', OMP_NUM_THREADS='1',
+                   OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', XLA_FLAGS='--xla_cpu_multi_thread_eigen=false',
+                   PYTHONDONTWRITEBYTECODE='1')
+        return [self.python, '-m', 'combine_jax.runtime.import_model', *arguments], env
+
+    def jax(self, arguments, environment):
+        env = dict(environment)
+        for key, value in self.JAX_DEFAULTS.items():
+            env.setdefault(key, value)
+        return [self.python, *arguments], env
+
+
+def select_runtime(args):
+    """--runtime or DHI_COMBINE_JAX names a CMSSW runtime; without either, pip mode."""
+    prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
+    return CmsswRuntime(Path(prefix).resolve()) if prefix else PipRuntime()
+
+
 def run_limits(args, *, method='AsymptoticLimits'):
     started = time.perf_counter()
     if socket.gethostname().split('.')[0] == 'lxplus905':
@@ -88,18 +208,10 @@ def run_limits(args, *, method='AsymptoticLimits'):
     if not source.exists():
         raise FileNotFoundError(f'File {source} does not exist')
     text_datacard = source.suffix != '.root'
-    prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
-    if not prefix:
-        raise ValueError('Set DHI_COMBINE_JAX or use --runtime with scripts/setup_runtime.sh output')
-    prefix = Path(prefix).resolve()
-    runtime = json.loads((prefix/'runtime.json').read_text())
+    launcher = select_runtime(args)
+    runtime = launcher.record
     config.update(native_version=runtime['native_version'],
-                  native_library_sha256=runtime['native_library_sha256'])
-    for name, checksum in runtime['files'].items():
-        if sha(prefix/name) != checksum:
-            raise ValueError('Runtime source checksum mismatch: '+name)
-    native = os.environ.get('COMBINE_JAX_NATIVE_CMSSW',runtime['native_cmssw'])
-    module = prefix/'code/src/combine_jax/runtime'
+                  native_library_sha256=runtime['native_library_sha256'], native_mode=launcher.mode)
     # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
     seed_name = f'{args.seed}.' if args.seed != 123456 else ''
     output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
@@ -122,7 +234,6 @@ def run_limits(args, *, method='AsymptoticLimits'):
                        XLA_PYTHON_CLIENT_PREALLOCATE='false')
     if args.backend == 'cpu' and config.get('cpu_threads') is not None:
         environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
-    lcg = ['bash',str(module/'run_lcg.sh'),str(prefix),runtime['lcg_view']]
     def run(name,command,env,on_poll=None):
         print('Starting',name,flush=True)
         try:
@@ -137,19 +248,16 @@ def run_limits(args, *, method='AsymptoticLimits'):
             save_json(sidecar,report)
     try:
         # Fail a bad CUDA allocation before spending time generating/importing.
-        run('device_check',lcg+['-m','combine_jax.runtime.fit','--verify',args.backend],environment)
+        run('device_check',*launcher.jax(['-m','combine_jax.runtime.fit','--verify',args.backend],environment))
         if text_datacard:
             # As Combine.cc: convert with the native stack's text2workspace.py, then fit the binary.
             from .combine_args import text2workspace_command
-            scripts = sorted(Path(native).glob('bin/*/text2workspace.py'))
-            if len(scripts) != 1:
-                raise RuntimeError(f'Expected one text2workspace.py in the native CMSSW {native}, found {len(scripts)}')
             converted = workdir/'text2workspace.root'
-            command = text2workspace_command(scripts[0], source, converted, mass=config['mass'],
+            command = text2workspace_command(launcher.text2workspace(), source, converted, mass=config['mass'],
                 verbose=getattr(args, 'verbose', 0), multidim=multidim, extra=getattr(args, 'text2workspace', ''))
             report['text_datacard'] = dict(path=str(source), sha256=sha(source), command=command)
             try:
-                run('text2workspace',['bash',str(module/'run_native.sh'),native,*command],environment)
+                run('text2workspace',*launcher.native(command,environment))
                 converted.stat()
             except (RuntimeError, OSError) as error:
                 raise RuntimeError('Failed to convert the input datacard from LandS to RooStats format. '
@@ -157,16 +265,10 @@ def run_limits(args, *, method='AsymptoticLimits'):
             config['workspace'] = str(converted)
             save_json(config_path,config)
         native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
-        run(native_stage,['bash',str(module/'run_native.sh'),native,
-            str(module/'native_asimov.py'),str(config_path),str(workdir/'native')],environment)
-        importer_env = {k:v for k,v in environment.items() if k in
-            ('HOME','USER','TMPDIR','LANG','CUDA_VISIBLE_DEVICES')}
-        importer_env.update(PATH=str(prefix/'venv-import/bin')+':/usr/bin:/bin',
-            PYTHONPATH=str(prefix/'code/src'),PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',
-            JAX_PLATFORMS='cpu',JAX_ENABLE_X64='true',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',
-            MKL_NUM_THREADS='1',XLA_FLAGS='--xla_cpu_multi_thread_eigen=false')
-        run('import',[str(prefix/'venv-import/bin/python'),'-m','combine_jax.runtime.import_model',
-            str(config_path),str(workdir/'native/generation.json'),str(workdir/'import')],importer_env)
+        run(native_stage,*launcher.native(launcher.native_script('native_asimov.py',
+            str(config_path),str(workdir/'native')),environment))
+        run('import',*launcher.importer([str(config_path),str(workdir/'native/generation.json'),
+            str(workdir/'import')],environment))
         fit_environment, follow = environment, None
         if config.get('progress_every'):
             from .progress_follow import ProgressFollower
@@ -179,8 +281,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 lanes=args.show_progress == 'lanes',
                 total=1+len(config['points']) if config.get('algo') in ('none', 'grid') else None)
         try:
-            run('fit',lcg+['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',str(config_path),
-                str(workdir/'import/preparation.json'),str(workdir/'fit.json')],fit_environment,
+            run('fit',*launcher.jax(['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',
+                str(config_path),str(workdir/'import/preparation.json'),str(workdir/'fit.json')],fit_environment),
                 on_poll=follow.poll if follow else None)
         finally:
             if follow:
@@ -225,9 +327,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 # it in the workdir, so a failed save never leaves a partial output.
                 staged = workdir/output.name
                 writer(staged,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
-                run('save_workspace',['bash',str(module/'run_native.sh'),native,
-                    str(module/'native_save_workspace.py'),str(workdir/'native/generation.json'),
-                    str(workdir/'fit.json'),str(staged),str(workdir/'save_workspace.json')],environment)
+                run('save_workspace',*launcher.native(launcher.native_script('native_save_workspace.py',
+                    str(workdir/'native/generation.json'),str(workdir/'fit.json'),str(staged),
+                    str(workdir/'save_workspace.json')),environment))
                 report['saved_workspace'] = json.loads((workdir/'save_workspace.json').read_text())
                 shutil.move(staged,output)
             else:

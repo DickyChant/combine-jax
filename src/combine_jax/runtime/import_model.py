@@ -7,6 +7,8 @@ import resource
 import sys
 import time
 
+from .native_asimov import PIP_NATIVE
+
 
 def verify_discrete_penalties(choices,native_discrete):
     if not native_discrete:
@@ -20,6 +22,19 @@ def verify_discrete_penalties(choices,native_discrete):
             else [native['alternatives'][native['initial_index']]['correction']])
         if list(penalties)!=expected:
             raise ValueError('Native/imported stored discrete penalties differ: '+pdf)
+
+
+def native_conventions(root_version):
+    """(RooCBShape convention, analytic-profile bounds policy) of the native reference's ROOT.
+
+    Its RooCBShape formula, and what RooRealVar::setVal does with an analytic
+    Barlow-Beeston solution outside its bounds: ROOT 6.30 clips it, 6.40 throws.
+    CMSSW runtime: v10.3.3 on ROOT 6.30; pip mode: the higgs-combine-tool wheel on ROOT 6.40.
+    """
+    conventions = {'6.30': ('root630', 'clip'), '6.40': ('root640', 'reject')}.get(root_version[:4])
+    if conventions is None:
+        raise RuntimeError('Native reference must be ROOT 6.30 or 6.40; got '+root_version)
+    return conventions
 
 
 def main(request_path, generation_path, directory):
@@ -48,8 +63,10 @@ def main(request_path, generation_path, directory):
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') != '11.0.0':
-        raise RuntimeError('Importer must use pip Combine 11.0.0 / ROOT 6.40.00')
+    # The CMSSW runtime's importer venv has 11.0.0; pip mode imports with its native wheel (PIP_NATIVE).
+    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in ('11.0.0', *PIP_NATIVE):
+        raise RuntimeError('Importer must use pip Combine 11.0.0, '+', '.join(PIP_NATIVE)+' / ROOT 6.40.00')
+    cbshape, bounds = native_conventions(generation['root_version'])
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
     with open_workspace(generation['workspace']) as workspace:
@@ -58,13 +75,9 @@ def main(request_path, generation_path, directory):
         data = workspace.data(name)
         assert data.numEntries() == generation['dataset']['entries']
         assert data.sumEntries() == generation['dataset']['sum_weights']
-        # The native reference is Combine v10.3.3 on ROOT 6.30: follow its RooCBShape
-        # formula and its clipping of analytic-profile values at their bounds.
-        if not generation['root_version'].startswith('6.30'):
-            raise RuntimeError('Native reference must be ROOT 6.30; got '+generation['root_version'])
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
-            cbshape_convention='root630', profile_bounds_policy='clip',
+            cbshape_convention=cbshape, profile_bounds_policy=bounds,
             optimize_bounds=config.get('optimize_bounds', True),
             discrete_policy='profile' if config['discrete_policy']=='profile' else 'fixed',
             discrete_profile_mode=config.get('discrete_profile_mode', 'independent'))
@@ -79,9 +92,10 @@ def main(request_path, generation_path, directory):
         selected_dataset=config.get('dataset'), snapshot=config.get('snapshot'),
         dataset=name, dataset_identity=identity, source_workspace_sha256=generation['source_workspace_sha256'],
         native_asimov_workspace_sha256=generation['workspace_sha256'],
-        globals=generation['globals'], root_version=generation['root_version'], combine_version='10.3.3',
+        globals=generation['globals'], root_version=generation['root_version'],
+        combine_version=generation['combine_version'],
         template_convention='v10_density', native_generation=not selected,
-        cbshape_convention='root630', profile_bounds_policy='clip',
+        cbshape_convention=cbshape, profile_bounds_policy=bounds,
         fit_bounds_policy=('optimize_bounds_multidimfit' if config.get('optimize_bounds', True)
                            else 'stored_ranges_multidimfit') if multidim else 'workspace_ranges_asymptotic',
         conditional_fit=None,

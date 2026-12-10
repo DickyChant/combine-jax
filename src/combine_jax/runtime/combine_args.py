@@ -7,8 +7,9 @@ such as the inference jax backend keep working.
 
 --cminDefaultMinimizerStrategy picks the convergence check. MultiDimFit
 defaults to 1, as Combine, and to 0 with --discrete-policy profile, whose
-discrete fits have no exact full-space Hessian; AsymptoticLimits implements 0
-only. The other CascadeMinimizer options,
+BFGS steps would call for a Hessian after almost every fit; AsymptoticLimits
+defaults to 0. Both implement 0, 1 and 2, discrete fits included (their checks
+cover the active parameters of the full continuous fits). The other CascadeMinimizer options,
 --X-rtd and the rgx{} syntax of --setParameters and --freezeParameters are read
 here for both methods, with the values combine-jax implements; other values stop.
 """
@@ -67,7 +68,8 @@ def add_strategy(parser):
                              'against the exact Hessian while Migrad\'s covariance estimate is uncertain '
                              '(Dcovar > 0.05). 2: check every converged fit against the exact Hessian, as Minuit2 '
                              'strategy 2 at the end of each fit. MultiDimFit with --discrete-policy profile and '
-                             'AsymptoticLimits default to, and implement, 0')
+                             'AsymptoticLimits default to 0. Discrete fits check their full continuous fits over the '
+                             'active parameters; the short candidate fits that rank RooMultiPdf choices stay at 0')
 
 
 def resolve_strategy(args, default):
