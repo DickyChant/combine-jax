@@ -4,6 +4,9 @@ import time
 
 from .profile_compiler import ProfileCompiler
 
+# EDM validations whose fit executables contain an exact AD Hessian.
+HESSIAN_EDM_VALIDATIONS = ('minuit', 'exact_hessian')
+
 
 def discrete_scan(fit):
     """Wrap a discrete fit(coordinates, short, arrays) as a one-row profile scan."""
@@ -162,7 +165,6 @@ class MultiDimProfiler(ProfileCompiler):
         import numpy as np
         from .model import make_model_function
         from .parameter_info import model_parameter_info, fit_coordinates, COORDINATE_FIELDS
-        from .profiling import make_profile_scan_function
 
         if not jax.config.x64_enabled:
             raise ValueError('MultiDimFit requires float64')
@@ -187,7 +189,7 @@ class MultiDimProfiler(ProfileCompiler):
         global_edm_validation = global_edm_validation or edm_validation
         if global_edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown global EDM validation policy')
-        if self.discrete and {'minuit', 'exact_hessian'} & {edm_validation, global_edm_validation}:
+        if self.discrete and set(HESSIAN_EDM_VALIDATIONS) & {edm_validation, global_edm_validation}:
             raise NotImplementedError('Inactive discrete-shape curvature cannot certify an exact full-space EDM')
         self.union = (model.arrays['discrete_profile__parameter_union'].copy()
                       if self.discrete else np.zeros(len(self.names), dtype=bool))
@@ -207,13 +209,19 @@ class MultiDimProfiler(ProfileCompiler):
         # Native cached-NLL minimization recreates RooMinimizer and
         # resets the requested global delta68 error definition to 0.5.
         up = .5
+        # Exact AD Hessians (strategy 1 and 2 EDM checks, the global covariance)
+        # reuse the gradient's linearization for every column. The first
+        # Hessian executable to trip the static guard switches this driver to
+        # recomputing those intermediates in each column instead: less memory,
+        # about twice the time (``_recompute_curvature``).
+        self.curvature_linearization = 'reuse'
         self._fit_options = dict(max_iterations=max_iterations, stopping_criterion='edm',
                                  edm_tolerance=.002*minimizer_tolerance*up, edm_validation=edm_validation,
-                                 column_batch_size=1, curvature_linearization='recompute',
+                                 column_batch_size=1, curvature_linearization='reuse',
                                  progress_every=progress_every, progress_path=progress_path)
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.failed_lanes, self.impact_seed_covariance = [], None
-        self._pending_compile['objective'] = (jax.jit(function), self.initial)
+        self._pending_compile['objective'] = (lambda: jax.jit(function), self.initial, False)
         # Migrad's seed: the global fit's at its start, the conditional fits' at the global point.
         self.global_seed_scale = self.seed_scale = self._seed_point = None
         seed = fit_coordinates(self.info)
@@ -255,15 +263,18 @@ class MultiDimProfiler(ProfileCompiler):
         for count, group in representatives.items():
             coordinates = self._coordinate_template({n: float(self.info.arrays['initial'][self.names.index(n)])
                                                       for n in group})
-            options = dict(self._fit_options,
-                           edm_validation=global_edm_validation if not count else edm_validation)
-            if self.discrete:
-                scan = discrete_scan(self._discrete_conditional_fit if count else discrete_fit(options))
-            else:
-                scan = make_profile_scan_function(function, seed_metric=True, **options)
+            validation = global_edm_validation if not count else edm_validation
             key = 'global' if count == 0 else 'conditional_'+str(count)
             self._coordinates[key] = jax.device_put(coordinates)
-            self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
+            if self.discrete:
+                # Discrete fits never compute a Hessian (refused above), so they are
+                # built now and hold no reference to the host model.
+                scan = jax.jit(discrete_scan(self._discrete_conditional_fit if count else
+                                             discrete_fit(dict(self._fit_options, edm_validation=validation))))
+                self._pending_compile[key] = (lambda scan=scan: scan, self._coordinates[key], False)
+            else:
+                self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
+                                              validation in HESSIAN_EDM_VALIDATIONS)
         jax.block_until_ready(self.arrays)
         self.timings['prepare_seconds'] = time.perf_counter()-started
         if not defer_compile:
@@ -318,11 +329,42 @@ class MultiDimProfiler(ProfileCompiler):
             self._seed_point = self.global_point
         return self.seed_scale
 
+    def _scan_builder(self, edm_validation):
+        """The profile scan for the driver's current Hessian linearization: built now,
+        and again only if a guard trip switches the policy before it compiles."""
+        import jax
+        from .profiling import make_profile_scan_function
+        function, built = self._function, {}
+
+        def current():
+            policy = self.curvature_linearization
+            if policy not in built:
+                built[policy] = jax.jit(make_profile_scan_function(function, seed_metric=True, **dict(
+                    self._fit_options, edm_validation=edm_validation, curvature_linearization=policy)))
+            return built[policy]
+        current()
+        return current
+
+    def _recompute_curvature(self):
+        """After a Hessian executable trips the static guard: build this and every
+        later one recomputing the gradient's intermediates in each Hessian column.
+        Returns False if this driver already does."""
+        if self.curvature_linearization == 'recompute':
+            return False
+        self.curvature_linearization = self._fit_options['curvature_linearization'] = 'recompute'
+        return True
+
     def compile(self):
         for name in tuple(self._pending_compile):
-            function, argument = self._pending_compile.pop(name)
-            self.executables[name] = self._compile(function, (argument, self.arrays),
-                                                  name, self._compiler_memory_limit_gib)
+            build, argument, curvature = self._pending_compile.pop(name)
+            while True:
+                try:
+                    self.executables[name] = self._compile(build(), (argument, self.arrays),
+                                                          name, self._compiler_memory_limit_gib)
+                    break
+                except MemoryError:
+                    if not (curvature and self._recompute_curvature()):
+                        raise
 
     def _fit(self, key, coordinates, fixed, arrays):
         import jax
@@ -423,7 +465,6 @@ class MultiDimProfiler(ProfileCompiler):
     def ensure_conditional(self, count):
         """Compile the executable for ``count`` fixed parameters if it is missing."""
         import jax
-        from .profiling import make_profile_scan_function
         key = 'conditional_'+str(count)
         if key in self.executables:
             return
@@ -433,9 +474,13 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Fewer floating parameters than the fixed-parameter count')
         self._coordinates[key] = jax.device_put(self._coordinate_template(
             {n: float(a['initial'][self.names.index(n)]) for n in group}))
-        scan = (discrete_scan(self._discrete_conditional_fit) if self.discrete
-                else make_profile_scan_function(self._function, seed_metric=True, **self._fit_options))
-        self._pending_compile[key] = (jax.jit(scan), self._coordinates[key])
+        if self.discrete:
+            scan = jax.jit(discrete_scan(self._discrete_conditional_fit))
+            self._pending_compile[key] = (lambda: scan, self._coordinates[key], False)
+        else:
+            validation = self._fit_options['edm_validation']
+            self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
+                                          validation in HESSIAN_EDM_VALIDATIONS)
         self.compile()
 
     def _require_global(self):
@@ -497,10 +542,14 @@ class MultiDimProfiler(ProfileCompiler):
                 break
             try:
                 self.executables[key] = self._compile(
-                    jax.jit(make_global_curvature(self._function, column_batch_size=width)),
+                    jax.jit(make_global_curvature(self._function, column_batch_size=width,
+                                                  linearization=self.curvature_linearization)),
                     arguments, key, self._compiler_memory_limit_gib)
                 break
             except MemoryError:
+                # Recompute the gradient's intermediates before narrowing the columns.
+                if self._recompute_curvature():
+                    continue
                 if width == 1:
                     raise
                 width //= 2
@@ -513,7 +562,7 @@ class MultiDimProfiler(ProfileCompiler):
         status = int(summary['status'])
         self.curvature_record = dict(summary, kind='curvature', covariance_status=COVARIANCE_STATUS[status],
                                      free_parameters=int(len(free)), execution_seconds=elapsed,
-                                     column_batch_size=width)
+                                     column_batch_size=width, linearization=self.curvature_linearization)
         if self.discrete:
             self.curvature_record.update(active_parameters=int(len(active_free)),
                                          discrete_indices=np.asarray(jax.device_get(self.global_indices)).tolist())
@@ -606,6 +655,9 @@ class MultiDimProfiler(ProfileCompiler):
                                                       self._compiler_memory_limit_gib)
                 break
             except MemoryError:
+                if (self._fit_options['edm_validation'] in HESSIAN_EDM_VALIDATIONS
+                        and self._recompute_curvature()):
+                    continue
                 if width == 1:
                     raise
                 width //= 2

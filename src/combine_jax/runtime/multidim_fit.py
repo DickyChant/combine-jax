@@ -105,7 +105,7 @@ def main(request_path, preparation_path, output):
         devices=[dict(platform=d.platform, kind=d.device_kind) for d in devices],
         versions={n: version(n) for n in ('jax', 'jaxlib', 'numpy', 'scipy')},
         profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'],
-        curvature_linearization='recompute', curvature_column_batch_size=config.get('hessian_batch', 1))
+        curvature_linearization='reuse', curvature_column_batch_size=config.get('hessian_batch', 1))
     if config['backend'] == 'gpu':
         report['versions']['jax-cuda12-plugin'] = version('jax-cuda12-plugin')
     def save():
@@ -197,7 +197,8 @@ def main(request_path, preparation_path, output):
     finally:
         if driver is not None:
             report.update(timings=driver.timings, compiler_memory=driver.compiler_memory,
-                          seed_batch_size_used=driver.seed_batch_size)
+                          seed_batch_size_used=driver.seed_batch_size,
+                          curvature_linearization=driver.curvature_linearization)
             if driver.curvature_record:  # also when the covariance failed: it holds the diagnosis
                 report['global_curvature'] = driver.curvature_record
         monitor.close()
