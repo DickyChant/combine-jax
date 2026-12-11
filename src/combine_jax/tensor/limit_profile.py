@@ -25,7 +25,7 @@ class LimitProfiler(ProfileCompiler):
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
                  defer_compile=False, progress_every=0, progress_path=False,
                  minimizer_tolerance=.1, discrete_tolerance=.001, edm_validation='estimated',
-                 minimizer='bfgs', seed_batch_size=1):
+                 minimizer='bfgs', seed_batch_size=1, seed_method='direct'):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -54,6 +54,8 @@ class LimitProfiler(ProfileCompiler):
             raise ValueError('Unknown EDM validation policy')
         if minimizer not in ('bfgs', 'migrad'):
             raise ValueError('minimizer must be bfgs or migrad')
+        if seed_method not in ('compressed', 'direct'):
+            raise ValueError('seed_method must be compressed or direct')
         if type(seed_batch_size) is not int or seed_batch_size < 1:
             raise ValueError('Seed batch size must be a positive integer')
         if not 0 < compiler_memory_limit_gib <= 8:
@@ -145,7 +147,7 @@ class LimitProfiler(ProfileCompiler):
             variants = {}
             for linearization in linearizations:
                 options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=edm_validation,column_batch_size=1,
+                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=edm_validation,hessian_seed=None,column_batch_size=1,
                     curvature_linearization=linearization,progress_every=progress_every,progress_path=progress_path)
                 if self.discrete:
                     from .discrete_fit import make_discrete_fit_function
@@ -163,7 +165,15 @@ class LimitProfiler(ProfileCompiler):
         # Migrad's seed (MnSeedGenerator): the global fit's at its start, the
         # conditional fits' at the global minimum, over the global fit's box.
         self.global_seed_scale = self.seed_scale = self._seed_point = None
+        self.seed_method, self.seed_report = seed_method, {}
+        self._seed_terms = self._seed_plan = None
         if self.migrad:
+            if seed_method == 'compressed':
+                from .model import make_model_terms, LIKELIHOOD_KINDS
+                if model.metadata.get('kind') in LIKELIHOOD_KINDS:
+                    self._seed_terms = make_model_terms(model, binned_gradient='structural_sequential')
+                else:
+                    self.seed_report['reason'] = 'model has no term decomposition'
             self._function, self.seed_batch_size = function, seed_batch_size
             self._seed_free = global_c['free_indices']
             seed_scale = np.ones(len(names))
@@ -199,24 +209,9 @@ class LimitProfiler(ProfileCompiler):
                     self.curvature_linearization = 'recompute'
 
     def _seed(self, point):
-        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use."""
-        jax = self._jax
-        from .multidim_profile import make_seed_scale
-        while 'seed_scale' not in self.executables:
-            evaluate = make_seed_scale(self._function, self._seed_free, batch_size=self.seed_batch_size)
-            function = jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays))
-            try:
-                self.executables['seed_scale'] = self._compile(function, ((self.initial, self._seed_inputs),
-                    self.arrays), 'seed_scale', self._compiler_memory_limit_gib)
-            except MemoryError:
-                # 2n NLL evaluations, ``seed_batch_size`` at a time: halve it.
-                if self.seed_batch_size == 1:
-                    raise
-                self.seed_batch_size //= 2
-        start = time.perf_counter()
-        scale = jax.block_until_ready(self.executables['seed_scale']((point, self._seed_inputs), self.arrays))
-        self.timings['seed_seconds'] = self.timings.get('seed_seconds', 0.)+time.perf_counter()-start
-        return scale
+        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use (``seed.py``)."""
+        from .seed import seed_scale
+        return seed_scale(self, point, self.arrays)
 
     def _conditional_seed(self, reference):
         """Migrad's seed at the global minimum (at the start before a global fit), once per point."""

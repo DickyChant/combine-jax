@@ -1,0 +1,22 @@
+imax 3
+jmax 1
+kmax *
+------------
+shapes * * FAKE
+------------
+bin          a     b     c
+observation  25    33    17
+------------
+bin          a     a     b     b     c     c
+process      sig   bkg   sig   bkg   sig   bkg
+process      0     1     0     1     0     1
+rate         5     20    3     30    2     15
+------------
+lumi   lnN   1.025 -     1.025 -     1.025 -
+norm_a lnN   -     1.30  -     -     -     -
+norm_b lnN   -     -     -     1.20  -     -
+low_a  lnN   -     0.5/1.02 -  -     -     -
+low_c  lnN   -     -     -     -     -     0.6/1.01
+eff_b  lnN   -     -     1.05  -     -     -
+eff_c  lnN   -     -     -     -     1.08  -
+tiny   lnN   1.002 -     -     -     -     -

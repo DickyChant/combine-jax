@@ -306,14 +306,23 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 return drop_inactive_poi(rows,config['poi'],parameter)
             return rows
         if multidim and config['algo'] == 'batch-impacts':
-            from ..methods.multidim_output import write_multidim_tree
+            from ..methods.multidim_output import write_multidim_tree, impact_file_name
             output.mkdir()
             output_files = {}
             for i, (parameter, result) in enumerate(fit['impact_results'].items()):
-                target = output/('fit_'+str(i)+'.root')
+                # combineTool's names: its collect step (-M Impacts ... -o impacts.json) reads them.
+                target = output/impact_file_name(parameter, poi=config['poi'], name=config.get('impact_name', args.name),
+                                                 mass=args.mass, seed=args.seed)
                 write_multidim_tree(target,rows_for(result['rows'],parameter),mass=args.mass,seed=args.seed,
                                     wall_seconds=elapsed,toy=toy)
-                output_files[parameter] = dict(path=str(target),sha256=sha(target))
+                # The earlier fit_<i>.root names, in the same order, as links to the same file:
+                # the inference repo's JAX impact task moves fit_<i>.root by index.
+                legacy = output/('fit_'+str(i)+'.root')
+                try:
+                    os.link(target, legacy)
+                except OSError:
+                    shutil.copyfile(target, legacy)
+                output_files[parameter] = dict(path=str(target),sha256=sha(target),legacy_path=str(legacy))
             report['output_files'] = output_files
             checksum = None
         else:

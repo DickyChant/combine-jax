@@ -80,7 +80,10 @@ def add_multidim_command(commands):
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
     add_minimizer(parser)
     parser.add_argument('--seed', '-s', type=int, default=123456)
-    parser.add_argument('--name', '-n', default='Test')
+    parser.add_argument('--name', '-n', default='Test',
+                        help="Output name, as Combine (default Test). For batch-impacts it is combineTool's "
+                             "-n (default Test there too): the files are higgsCombine_initialFit_NAME and "
+                             "higgsCombine_paramFit_NAME_PARAM")
     extra = non_native(parser)
     add_host_memory_option(extra)
     add_threads_option(extra)
@@ -113,10 +116,30 @@ def add_multidim_command(commands):
                        help='Hessian columns computed together for the global covariance that Hesse '
                             'and batched impacts use: default 1 on cpu and 16 on gpu; halved if the '
                             'memory guard trips. It changes the speed, not the covariance')
+    extra.add_argument('--jax-seed-method', dest='seed_method', choices=('compressed', 'direct'),
+                       default='direct',
+                       help='Migrad\'s seed g2 (the starting metric): direct (default) from 2n NLL evaluations; '
+                            'compressed (experimental) takes them from per-term second '
+                            'differences, shifting together parameters that share no channel or constraint '
+                            '(2K+1 evaluations of the term vector for K such groups), after a one-time probe of '
+                            'which terms each parameter enters. The same g2 to rounding; compressed falls back to direct when it '
+                            'saves nothing or cannot be planned, and the JSON report records why')
     extra.add_argument('--jax-impact-top', dest='impact_top', type=int,
                        help='batch-impacts with no -P: Hesse impacts for every floating parameter, then '
-                            '--impact-method batched (or profile) for the POI and the N parameters with '
-                            'the largest Hesse impact, reusing one global fit and covariance')
+                            '--impact-method batched (or profile) for the POI and the Hesse leaders, '
+                            'extended until the N largest profile impacts are settled: a parameter not '
+                            'fitted would need a profile/Hesse impact ratio above the bound (the larger '
+                            'of --jax-impact-ratio and 1.2 x the largest ratio seen) to enter them. '
+                            'One global fit and covariance')
+    extra.add_argument('--jax-impact-top-max', dest='impact_top_max', type=int,
+                       help='At most this many parameters fitted for --jax-impact-top (default 10 x N); '
+                            'the JSON report says when the cap, not the bound, stopped the search')
+    extra.add_argument('--jax-impact-ratio', dest='impact_top_ratio', type=float, default=3.5,
+                       help='Smallest profile/Hesse impact ratio assumed for parameters not fitted by '
+                            '--jax-impact-top (default 3.5)')
+    extra.add_argument('--jax-impact-chunk', dest='impact_top_chunk', type=int,
+                       help='Parameters per --jax-impact-top call (default N + 1, the POI and the N '
+                            'Hesse leaders first); batched calls share one executable')
     extra.add_argument('--jax-analysis', choices=ANALYSES, default='blind',
                        help='Data policy for -D: an observed (non-Asimov) dataset is allowed only for '
                             'hig23006, hig21012 (published) or synthetic; blind (default) allows Asimov '
@@ -229,6 +252,14 @@ def request(args):
             raise ValueError('--jax-impact-top ranks by Hesse, then needs --impact-method batched or profile')
         if args.impact_top < 1:
             raise ValueError('--jax-impact-top must be positive')
+        if args.impact_top_max is not None and args.impact_top_max < args.impact_top:
+            raise ValueError('--jax-impact-top-max must be at least --jax-impact-top')
+        if not math.isfinite(args.impact_top_ratio) or args.impact_top_ratio < 1:
+            raise ValueError('--jax-impact-ratio must be at least 1')
+        if args.impact_top_chunk is not None and args.impact_top_chunk < 2:
+            raise ValueError('--jax-impact-chunk must be at least 2')
+    elif args.impact_top_max is not None or args.impact_top_chunk is not None or args.impact_top_ratio != 3.5:
+        raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
     if args.hessian_batch is None:
         args.hessian_batch = 1 if args.backend == 'cpu' else 16
     if args.hessian_batch < 1:
@@ -247,6 +278,8 @@ def request(args):
         toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi, **minimizer,
         freeze_attributes=list(filter(None, args.freezeWithAttributes.split(','))),
         optimize_bounds=optimize_bounds, native_definitions=native_definitions, impact_top=args.impact_top,
+        impact_top_max=args.impact_top_max, impact_top_ratio=args.impact_top_ratio,
+        impact_top_chunk=args.impact_top_chunk, impact_name=args.name,
         backend=args.backend, discrete_policy=args.discrete_policy, template_convention='v10_density',
         discrete_profile_mode=discrete_mode, discrete_definitions=discrete_definitions,
         cpu_threads=getattr(args, 'threads', None),
@@ -256,4 +289,5 @@ def request(args):
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         save_workspace=args.saveWorkspace, impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
+        seed_method=args.seed_method,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))

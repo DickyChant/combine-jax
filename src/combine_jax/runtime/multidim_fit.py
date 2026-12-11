@@ -82,7 +82,7 @@ def main(request_path, preparation_path, output):
     import jax
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
-    from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking,
+    from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking, adaptive_top_impacts,
                                     floating_parameters, DELTA68)
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
@@ -141,6 +141,7 @@ def main(request_path, preparation_path, output):
             seed_batch_size=config.get('hessian_batch', 1),
             minimizer_tolerance=config.get('minimizer_tolerance', .1),
             discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
+            seed_method=config.get('seed_method', 'direct'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         release_compilation_cache()
@@ -162,25 +163,41 @@ def main(request_path, preparation_path, output):
             if parameters is None:
                 parameters = floating_parameters(driver, poi)
                 report['impact_parameters'] = parameters
+            ranking = None
             if config.get('impact_top'):
                 # Rank every parameter by its Hesse impact; the chosen method then runs on the leaders.
                 ranked, ranking = hesse_ranking(driver, poi, parameters, nll0=nll0, delta_nll=delta)
                 report.update(hesse_impact_results=ranked, impact_ranking=ranking)
-                parameters = [poi]+[r['parameter'] for r in ranking[:config['impact_top']]]
                 save()
-            arguments = (driver, poi, parameters)
             method, fallback = resolve_impact_method(driver, config)
             if fallback:
                 print(f'impact method profile: {fallback}', flush=True)
                 report['impact_method_fallback'] = fallback
-            if method == 'hesse':
-                result = hesse_impacts(*arguments, nll0=nll0, delta_nll=delta)
-            elif method == 'batched':
-                result = batched_impacts(*arguments, nll0=nll0, delta_nll=delta, batch_size=config['impact_batch'])
-                report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes,
-                              impact_seed_covariance=driver.impact_seed_covariance)
+            chunk = config.get('impact_top_chunk') or (config.get('impact_top') or 0)+1
+
+            def run(names):
+                if method == 'hesse':
+                    return hesse_impacts(driver, poi, names, nll0=nll0, delta_nll=delta)
+                if method == 'batched':
+                    # Every --jax-impact-top call is padded to one lane count: one executable.
+                    width = getattr(driver, 'impact_batch_size', None) or config['impact_batch']
+                    output = batched_impacts(driver, poi, names, nll0=nll0, delta_nll=delta, batch_size=width,
+                                             lane_count=2*chunk if ranking is not None else None)
+                    report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes,
+                                  impact_seed_covariance=driver.impact_seed_covariance)
+                    return output
+                return impacts(driver, poi, names, nll0=nll0, delta_nll=delta)
+            if ranking is None:
+                result = run(parameters)
             else:
-                result = impacts(*arguments, nll0=nll0, delta_nll=delta)
+                def progress(state):
+                    report['impact_top'] = state
+                    save()
+                result, report['impact_top'] = adaptive_top_impacts(
+                    run, poi, ranking, config['impact_top'], chunk=chunk,
+                    max_parameters=config.get('impact_top_max') or 10*config['impact_top'],
+                    ratio_floor=config.get('impact_top_ratio') or 3.5, progress=progress)
+                report['impact_parameters_fitted'] = list(result)
             if driver.curvature_record:
                 report['global_curvature'] = driver.curvature_record
             report.update(impact_results=result, impact_method=method)
@@ -190,7 +207,15 @@ def main(request_path, preparation_path, output):
         with_global_restarts(driver, run_method,
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
                              report, save)
-        report.update(status='complete', all_fits_converged=all(r['status'] == 0 for r in driver.records),
+        # Fits abandoned by an unresolved interval side (reported at the range edge, as Combine's
+        # robust search does) are listed, not counted as a failed run.
+        unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})
+        report.update(status='complete',
+            all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') for r in driver.records),
+            unresolved_searches=[dict(parameter=p, kind=k) for p, k in unresolved],
+            unresolved_intervals=[dict(parameter=n, side=side, reason=res['interval'][side].get('reason'))
+                                  for n, res in (report.get('impact_results') or {}).items()
+                                  for side in ('lower', 'upper') if res['interval'][side]['status'] == 'unresolved'],
             execution_wall_seconds=time.perf_counter()-begin)
     except BaseException as exc:
         report.update(status='failed', error=repr(exc), all_fits_converged=False)
@@ -198,7 +223,7 @@ def main(request_path, preparation_path, output):
     finally:
         if driver is not None:
             report.update(timings=driver.timings, compiler_memory=driver.compiler_memory,
-                          seed_batch_size_used=driver.seed_batch_size,
+                          seed_batch_size_used=driver.seed_batch_size, seed=driver.seed_report,
                           gradient_policy=driver.gradient_policy,
                           curvature_linearization=driver.curvature_linearization)
             if driver.curvature_record:  # also when the covariance failed: it holds the diagnosis

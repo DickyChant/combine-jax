@@ -84,7 +84,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       stopping_criterion='projected_gradient', edm_tolerance=1e-4, max_edm_refinements=3,
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
-                      progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None):
+                      progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None,
+                      hessian_seed=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -151,6 +152,17 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     ``max_edm_refinements`` fails, as Minuit2's final MnAboveMaxEdm check.
     The reported covariance stays the raw inverse, never the MnPosDef matrix.
     ``'exact_hessian'`` checks every converged fit, as Minuit2's strategy 2.
+    ``hessian_seed`` (None: with ``'exact_hessian'`` EDM stopping, which the
+    profilers pass so that strategy 2 gets it; default False) starts
+    the search from the exact Hessian at the start, as Minuit2's strategy 2
+    MnSeedGenerator runs MnHesse when no covariance is given: the Hessian in
+    the fit's coordinates, bound-blocked and ``free_mask``-inactive rows set
+    to the identity, MnPosDef, inverted, with Dcovar 0 (1 if MnPosDef changed
+    it). The first EDM test still follows one step (Migrad's do-while). A
+    caller's ``initial_inverse`` takes precedence, and a Hessian whose inverse
+    is not finite leaves the identity (the diagonal seed) with Dcovar 1. The
+    result's ``hessian_seed`` and ``hessian_seed_made_posdef`` say what was
+    used; the seed Hessian counts in ``hessian_evaluations``.
     ``free_mask(data)``, if given, returns the free coordinates the objective
     depends on (``data`` holds ``coordinates`` and the ``model`` arrays). The
     others, such as the parameters of RooMultiPdf alternatives a discrete fit
@@ -172,6 +184,9 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         raise ValueError('edm_validation must be exact_hessian, minuit, directional or estimated')
     hessian_check=stopping_criterion=='edm' and edm_validation in ('exact_hessian','minuit')
     minuit=stopping_criterion=='edm' and edm_validation=='minuit'
+    if hessian_seed is None:
+        hessian_seed=stopping_criterion=='edm' and edm_validation=='exact_hessian'
+    if type(hessian_seed) is not bool:raise ValueError('hessian_seed must be boolean or None')
     if type(progress_path) is not bool:raise ValueError('progress_path must be boolean')
 
     def objective(z, data):return function(physical_parameters(z,data['coordinates']),data['model'])
@@ -198,8 +213,25 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         # seeds the BFGS search metric, e.g. from a nearby exact covariance.
         # Estimated-EDM acceptance still needs one accepted secant update
         # (with seed_metric, one accepted step).
-        result=optimize(jnp.zeros(n,dtype=jnp.float64),data,c['lower'],c['upper'],
-                        initial_inverse=c.get('initial_inverse'))
+        start=jnp.zeros(n,dtype=jnp.float64)
+        seeded=hessian_seed and n>0 and c.get('initial_inverse') is None
+        if seeded:
+            # Strategy 2: MnSeedGenerator's MnHesse at the start.
+            _,g0,h0=curvature(start,data)
+            if free_mask is not None:
+                depends=free_mask(data)
+                h0=jnp.where(depends[:,None]&depends[None,:],h0,jnp.eye(n,dtype=h0.dtype))
+            eps0=32*jnp.finfo(jnp.float64).eps
+            blocked0=((start<=c['lower']+eps0)&(g0>0))|((start>=c['upper']-eps0)&(g0<0))
+            h0=jnp.where(blocked0[:,None]|blocked0[None,:],jnp.eye(n,dtype=h0.dtype),(h0+h0.T)/2)
+            posdef,seed_made=minuit_posdef(h0)
+            seed_inverse=jnp.linalg.inv(posdef)
+            usable=jnp.all(jnp.isfinite(seed_inverse))
+            result=optimize(start,data,c['lower'],c['upper'],
+                            initial_inverse=jnp.where(usable,seed_inverse,jnp.eye(n,dtype=h0.dtype)),
+                            initial_inverse_uncertainty=jnp.where(usable&~seed_made,0.,1.),first_step=True)
+        else:
+            result=optimize(start,data,c['lower'],c['upper'],initial_inverse=c.get('initial_inverse'))
         if n and (covariance or hessian_check):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)
@@ -305,6 +337,9 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         result.setdefault('hessian_evaluations',jnp.int32(0))
         result.setdefault('hessian_made_posdef',jnp.array(False))
         result['edm_refinement_enabled']=jnp.array(hessian_check)
+        result['hessian_seed']=jnp.array(False) if not seeded else usable
+        result['hessian_seed_made_posdef']=jnp.array(False) if not seeded else seed_made&usable
+        if seeded:result['hessian_evaluations']=result['hessian_evaluations']+1
         result['errors']=jnp.sqrt(jnp.diag(result['covariance']))
         result['curvature_errors']=result['errors']
         result['converged']=result['status']==0

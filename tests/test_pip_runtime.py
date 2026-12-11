@@ -114,3 +114,44 @@ def test_pip_mode_scan_and_limits_match_the_wheels_native_combine(tmp_path):
     limits = {n: uproot.open(tmp_path/f'higgsCombine.{n}.AsymptoticLimits.mH120.root')['limit']['limit'].array(
               library='np') for n in ('jax', 'native')}
     assert max(abs(limits['jax']/limits['native']-1)) < 1e-3
+
+
+@pytest.mark.skipif(wheel_version() not in PIP_NATIVE, reason='needs a supported higgs-combine-tool wheel')
+def test_batch_impacts_files_are_collected_by_combinetool(tmp_path):
+    """batch-impacts writes combineTool's files: its collect step and plotImpacts.py take them as its own."""
+    binary = Path(sys.executable).parent
+    env = {k: v for k, v in os.environ.items() if k not in ('DHI_COMBINE_JAX', 'PYTHONPATH')}
+    env['PATH'] = str(binary)+os.pathsep+env.get('PATH', '')
+
+    def call(*command, cwd=tmp_path):
+        subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True)
+    (tmp_path/'card.txt').write_text((Path(__file__).parent/'cards'/'nuisances.txt').read_text())
+    call(str(binary/'text2workspace.py'), 'card.txt', '-o', 'ws.root')
+    common = ['-m', '125', '--setParameters', 'r=1', '--redefineSignalPOIs', 'r']
+    native = tmp_path/'native'
+    native.mkdir()
+    impacts = [str(binary/'combineTool.py'), '-M', 'Impacts', '-d', '../ws.root', *common]
+    call(*impacts, '-t', '-1', '--robustFit', '1', '--doInitialFit', cwd=native)
+    call(*impacts, '-t', '-1', '--robustFit', '1', '--doFits', cwd=native)
+    call(*impacts, '-o', 'impacts.json', cwd=native)
+    call(str(binary/'combine-jax'), '-M', 'MultiDimFit', 'ws.root', *common, '-t', '-1', '--robustFit', '1',
+         '--algo', 'batch-impacts', '--backend', 'cpu', '--output', 'jax', '--workdir', 'work')
+    # The earlier fit_<i>.root names stay, in order, as links to the same files (the inference
+    # repo's JAX impact task moves them by index).
+    receipt = json.loads((tmp_path/'jax.json').read_text())
+    for i, (parameter, entry) in enumerate(receipt['output_files'].items()):
+        legacy = tmp_path/'jax'/f'fit_{i}.root'
+        assert Path(entry['legacy_path']) == legacy and legacy.samefile(entry['path'])
+    call(*impacts, '-o', 'impacts.json', cwd=tmp_path/'jax')
+    call(str(binary/'plotImpacts.py'), '-i', 'impacts.json', '-o', 'impacts', cwd=tmp_path/'jax')
+    assert (tmp_path/'jax'/'impacts.pdf').is_file()
+    results = {n: json.loads((tmp_path/n/'impacts.json').read_text()) for n in ('native', 'jax')}
+    poi = {n: result['POIs'][0]['fit'] for n, result in results.items()}
+    sigma = (poi['native'][2]-poi['native'][0])/2
+    assert max(abs(a-b) for a, b in zip(poi['native'], poi['jax'])) < .01*sigma
+    params = {n: {p['name']: p for p in result['params']} for n, result in results.items()}
+    assert set(params['jax']) == set(params['native']) and len(params['jax']) == 8
+    for name, reference in params['native'].items():
+        value = params['jax'][name]
+        assert value['prefit'] == reference['prefit'] and value['type'] == reference['type']
+        assert abs(value['impact_r']-reference['impact_r']) < .02*sigma

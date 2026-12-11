@@ -87,6 +87,14 @@ def add_limits_command(commands):
                        help="bfgs (default) or migrad: Migrad's steps from Migrad's seed in the continuous fits, as "
                             "MultiDimFit's default; discrete fits take BFGS steps. With --cminDefaultMinimizerStrategy "
                             '1, migrad follows Combine')
+    extra.add_argument('--jax-seed-method', dest='seed_method', choices=('compressed', 'direct'),
+                       default='direct',
+                       help='Migrad\'s seed g2 (the starting metric): direct (default) from 2n NLL evaluations; '
+                            'compressed (experimental) takes them from per-term second '
+                            'differences, shifting together parameters that share no channel or constraint '
+                            '(2K+1 evaluations of the term vector for K such groups), after a one-time probe of '
+                            'which terms each parameter enters. The same g2 to rounding; compressed falls back to direct when it '
+                            'saves nothing or cannot be planned, and the JSON report records why')
     extra.add_argument('--output', type=Path, help='Output path (default: Combine file name)')
     extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
     extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
@@ -121,7 +129,7 @@ def request(args):
         r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
-        edm_validation=edm_validation(args), minimizer=args.minimizer,
+        edm_validation=edm_validation(args), minimizer=args.minimizer, seed_method=args.seed_method,
         cpu_threads=getattr(args, 'threads', None),
         template_convention='v10_density', float64=True, static_guard_gib=8.,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),

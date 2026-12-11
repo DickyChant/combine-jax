@@ -30,6 +30,8 @@ def binned_model(n, seed):
 
 
 def fit(validation, **options):
+    # As the profilers: the Hessian start follows the validation (strategy 2's 'exact_hessian').
+    options.setdefault('hessian_seed', None)
     return jax.jit(make_fit_function(binned_nll if 'objective' not in options else options.pop('objective'),
                                      stopping_criterion='edm', edm_validation=validation, **options))
 
@@ -82,7 +84,8 @@ def test_strategy_one_continues_from_the_exact_hessian_as_migrad():
         a = dict(matrix=q@np.diag(np.geomspace(.01, 100, 7))@q.T, center=rng.normal(size=7))
         one, two = (jax.device_get(f(coordinates(np.zeros(7)), a)) for f in (minuit, every))
         assert one['status'] == 0 and one['value'] < 1e-4
-        assert two['hessian_evaluations'] == 1+two['edm_refinements']
+        # Strategy 2: MnHesse at the seed, then at every convergence.
+        assert two['hessian_seed'] and two['hessian_evaluations'] == 2+two['edm_refinements']
         if one['edm_refinements']:
             continued += 1
             # The continued search starts from the inverse Hessian with Dcovar 0 and is
@@ -106,6 +109,81 @@ def test_strategy_one_edm_uses_mnposdef_but_reports_the_raw_covariance():
     assert exact['covariance_status'] == 4 and not exact['hessian_made_posdef']
 
 
+def quadratic(x, a):
+    delta = x-a['center']
+    return .5*delta@a['matrix']@delta
+
+
+def correlated(n, seed):
+    rng = np.random.default_rng(seed)
+    q, _ = np.linalg.qr(rng.normal(size=(n, n)))
+    return dict(matrix=q@np.diag(np.geomspace(.01, 100, n))@q.T, center=rng.normal(size=n))
+
+
+@pytest.mark.parametrize('migrad', [False, True])
+def test_strategy_two_starts_from_the_exact_hessian(migrad):
+    """MnSeedGenerator with strategy 2 runs MnHesse: on a quadratic the first step is Newton's."""
+    a = correlated(7, 11)
+    seeded = jax.device_get(fit('exact_hessian', covariance=False, objective=quadratic, migrad=migrad,
+                                seed_metric=migrad)(coordinates(np.zeros(7)), a))
+    diagonal = jax.device_get(fit('exact_hessian', covariance=False, objective=quadratic, migrad=migrad,
+                                  seed_metric=migrad, hessian_seed=False)(coordinates(np.zeros(7)), a))
+    assert seeded['hessian_seed'] and not seeded['hessian_seed_made_posdef']
+    assert not diagonal['hessian_seed']
+    assert seeded['status'] == diagonal['status'] == 0
+    # One step reaches the minimum; Migrad's do-while still makes that step before its EDM test.
+    assert seeded['iteration'] == 1 < diagonal['iteration']
+    assert seeded['hessian_evaluations'] == 2 and seeded['edm_refinements'] == 0
+    np.testing.assert_allclose(seeded['values'], a['center'], atol=1e-6)
+    # The diagonal seed stops on its estimated EDM; the Hessian seed is at least as low.
+    assert seeded['value'] <= diagonal['value']+1e-12 and diagonal['value'] < 1e-3
+
+
+def test_strategy_two_seed_goes_through_mnposdef_and_masks():
+    # A saddle at the start: diag(2, -2) is made positive definite, Dcovar 1.
+    def saddle(x, _):
+        return x[0]**2-x[1]**2+x[1]**4+(x[1]-.3)**2
+    result = jax.device_get(fit('exact_hessian', covariance=False, objective=saddle)(coordinates([1., 0.]), {}))
+    assert result['hessian_seed'] and result['hessian_seed_made_posdef']
+    # A coordinate the objective ignores has a zero Hessian row: without the mask MnPosDef
+    # shifts every diagonal element; with it the row is the identity and nothing changes.
+    a = correlated(3, 5)
+
+    def partial(x, a):
+        return quadratic(x[:3], a)
+    start = coordinates(np.zeros(4))
+    unmasked = jax.device_get(fit('exact_hessian', covariance=False, objective=partial)(start, a))
+    masked = jax.device_get(fit('exact_hessian', covariance=False, objective=partial,
+                                free_mask=lambda data: jnp.array([True, True, True, False]))(start, a))
+    assert unmasked['hessian_seed_made_posdef'] and not masked['hessian_seed_made_posdef']
+    assert masked['iteration'] == 1 and masked['status'] == 0
+    np.testing.assert_allclose(masked['values'][:3], a['center'], atol=1e-6)
+
+
+def test_strategies_zero_and_one_and_a_given_metric_keep_their_seed():
+    a = correlated(5, 2)
+    for validation in ('estimated', 'minuit'):
+        result = jax.device_get(fit(validation, covariance=False, objective=quadratic)(coordinates(np.zeros(5)), a))
+        assert not result['hessian_seed']
+    # A caller's metric (MnSeedGenerator's covariance) takes precedence, as for impact lanes.
+    start = coordinates(np.zeros(5))
+    start['initial_inverse'] = jnp.eye(5)
+    given = jax.device_get(fit('exact_hessian', covariance=False, objective=quadratic)(start, a))
+    assert not given['hessian_seed']
+    with pytest.raises(ValueError, match='hessian_seed'):
+        make_fit_function(quadratic, hessian_seed='yes')
+
+
 def test_unknown_edm_validation_is_refused():
     with pytest.raises(ValueError, match='minuit'):
         make_fit_function(binned_nll, edm_validation='strategy1')
+
+
+def test_the_hessian_start_is_off_unless_strategy_two_asks_for_it():
+    """make_fit_function's default validation is 'exact_hessian'; only the profilers' strategy 2
+    (hessian_seed=None, following the validation) starts from the Hessian."""
+    def quadratic(x, a):
+        return .5*jnp.sum((x-1.)**2)
+    default = jax.device_get(jax.jit(make_fit_function(quadratic, stopping_criterion='edm', covariance=False))(
+        coordinates(np.zeros(3)), {}))
+    assert not default['hessian_seed'] and default['hessian_evaluations'] == 1+default['edm_refinements']

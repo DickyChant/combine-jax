@@ -150,7 +150,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         gradient_tolerance=gradient_tolerance, edm_tolerance=edm_tolerance)
 
     def optimize(initial, arrays, lower, upper, initial_inverse=None,
-                 initial_inverse_uncertainty=1., iteration_budget=None, progress_offset=0):
+                 initial_inverse_uncertainty=1., iteration_budget=None, progress_offset=0,
+                 first_step=False):
         if initial.ndim != 1 or initial.dtype != jnp.float64:
             raise ValueError('Optimization requires a one-dimensional float64 vector')
         if any(b.shape != initial.shape or b.dtype != initial.dtype for b in (lower, upper)):
@@ -223,7 +224,10 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
             if stopping_criterion == 'projected_gradient':
                 return jnp.max(jnp.abs(pg), initial=0.) <= gradient_tolerance
             edm = raw_edm(s)*(1+3*s['inverse_uncertainty'])
-            updated = (s['iteration'] > s['skipped_updates']) | (initial_inverse_uncertainty == 0.)
+            # ``first_step``: a fresh Migrad from an exact seed metric (strategy 2's MnHesse,
+            # Dcovar 0) still makes one step before its first EDM test (do-while).
+            certain = (initial_inverse_uncertainty == 0.) & (not first_step)
+            updated = (s['iteration'] > s['skipped_updates']) | certain
             if seed_metric:
                 # Migrad's do-while: one step and update before the first test.
                 updated = updated | (s['accepted_steps'] > 0)

@@ -80,7 +80,9 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
 
     Bracket each side from the global estimate, respecting the imported bounds.
     Every conditional fit uses the same global start. Boundary truncation is
-    explicit. Brent's method supplies a numerical crossing; its path differs
+    explicit. A side whose search fails (a conditional fit that does not
+    converge, e.g. from a NaN start, or no bracket) is 'unresolved': it reports
+    the range edge, as Combine's robust search does, with the reason. Brent's method supplies a numerical crossing; its path differs
     from Minos/robustFit and must be validated against native interval outputs.
     """
     if driver.global_point is None:
@@ -106,30 +108,45 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
         if center == bound:
             ends.append(dict(value=center, status='at_bound', delta_nll=0.))
             continue
-        step = scale
-        for _ in range(60):
-            edge = min(center+step, bound) if direction > 0 else max(center-step, bound)
-            value = evaluate(edge)
-            if value >= 0:
-                lo, hi = sorted([center, edge])
-                def crossing(x):
-                    return -delta_nll if x == center else evaluate(x)
-                root = float(brentq(crossing, lo, hi, xtol=absolute_accuracy,
-                                   rtol=relative_accuracy, maxiter=100))
-                residual = evaluate(root)
-                if abs(residual) > .005:
-                    raise RuntimeError('Profile interval crossing is unresolved: '+str(residual))
-                ends.append(dict(value=root, status='crossing', delta_nll=residual+delta_nll))
-                break
-            if edge == bound:
-                ends.append(dict(value=edge, status='bound_truncated', delta_nll=value+delta_nll))
-                break
-            step *= 2
-        else:
-            raise RuntimeError('Could not bracket profile interval for '+name)
+        first = len(driver.records)
+        try:
+            ends.append(_interval_end(evaluate, center, bound, direction, scale, delta_nll,
+                                      absolute_accuracy, relative_accuracy, name))
+        except BelowGlobalMinimum:
+            raise
+        except RuntimeError as exc:
+            # As Combine's robust search ("No valid low-error found, will report difference to
+            # minimum of range"): this side reports the range edge, and the reason is kept. Its
+            # failed fits are marked, so they do not count as a failed run (``unresolved_search``).
+            for record in driver.records[first:]:
+                if record.get('status') != 0:
+                    record['unresolved_search'] = name
+            ends.append(dict(value=bound, status='unresolved', delta_nll=float('nan'), reason=str(exc)[:500]))
     return dict(parameter=name, center=center, lower=ends[0], upper=ends[1],
                 delta_nll=delta_nll, trace=trace, algorithm='brentq_profile',
                 absolute_accuracy=absolute_accuracy, relative_accuracy=relative_accuracy)
+
+
+def _interval_end(evaluate, center, bound, direction, scale, delta_nll, absolute_accuracy, relative_accuracy, name):
+    """One side of ``interval``: bracket by doubling steps from ``scale``, then Brent's root."""
+    step = scale
+    for _ in range(60):
+        edge = min(center+step, bound) if direction > 0 else max(center-step, bound)
+        value = evaluate(edge)
+        if value >= 0:
+            lo, hi = sorted([center, edge])
+            def crossing(x):
+                return -delta_nll if x == center else evaluate(x)
+            root = float(brentq(crossing, lo, hi, xtol=absolute_accuracy,
+                               rtol=relative_accuracy, maxiter=100))
+            residual = evaluate(root)
+            if abs(residual) > .005:
+                raise RuntimeError('Profile interval crossing is unresolved: '+str(residual))
+            return dict(value=root, status='crossing', delta_nll=residual+delta_nll)
+        if edge == bound:
+            return dict(value=edge, status='bound_truncated', delta_nll=value+delta_nll)
+        step *= 2
+    raise RuntimeError('Could not bracket profile interval for '+name)
 
 
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
@@ -155,8 +172,16 @@ def impact_rows(driver, poi, name, lower, upper, *, nll0):
 def profile_impact(driver, poi, name, *, nll0, delta_nll=.5):
     """One impact from the sequential profile interval and two more conditional fits."""
     error = interval(driver, name, delta_nll=delta_nll)
-    lower, upper = (driver.profile({name: error[side]['value']})[0] for side in ('lower', 'upper'))
-    return dict(rows=impact_rows(driver, poi, name, lower, upper, nll0=nll0), interval=error)
+
+    def end(side):
+        if error[side]['status'] == 'unresolved':
+            # No conditional fit at the range edge (the search failed there): the global point
+            # with this parameter at the edge, so its rows report the edge and no POI shift.
+            point = np.array(driver.global_point)
+            point[driver.names.index(name)] = error[side]['value']
+            return point
+        return driver.profile({name: error[side]['value']})[0]
+    return dict(rows=impact_rows(driver, poi, name, end('lower'), end('upper'), nll0=nll0), interval=error)
 
 
 def _start(driver, parameters):
@@ -243,17 +268,109 @@ def hesse_ranking(driver, poi, parameters, *, nll0, delta_nll=.5):
     return result, [dict(parameter=n, hesse_poi_shift=shift[n]) for n in ranked]
 
 
+# --jax-impact-top: the bound on lane/Hesse impact ratios of parameters not fitted is the
+# larger of this floor and IMPACT_RATIO_MARGIN times the largest ratio among those fitted.
+IMPACT_RATIO_FLOOR = 3.5
+IMPACT_RATIO_MARGIN = 1.2
+# Ratios are taken only where the Hesse shift is at least this fraction of the largest one.
+IMPACT_RATIO_MIN_HESSE = 1e-3
+
+
+def poi_shift(result, poi):
+    """The impact plots' quantity: the larger POI shift at the two interval ends."""
+    rows = result['rows']
+    return max(abs(rows[k]['parameters'][poi]-rows[0]['parameters'][poi]) for k in (1, 2))
+
+
+def adaptive_top_impacts(run, poi, ranking, top, *, chunk, max_parameters, ratio_floor=IMPACT_RATIO_FLOOR,
+                         margin=IMPACT_RATIO_MARGIN, progress=None):
+    """Profile impacts of the Hesse leaders until the top ``top`` by profile impact is settled.
+
+    ``ranking`` is ``hesse_ranking``'s (parameters by decreasing Hesse POI shift,
+    POI excluded). ``run(parameters)`` returns impact results by name; it is
+    called with ``chunk`` parameters at a time (the first call adds the POI in
+    front of ``chunk - 1`` leaders), so batched lanes reuse one executable.
+    After each call, with L the ``top``-th largest profile impact so far and
+    r = max(``ratio_floor``, ``margin`` x the largest profile/Hesse ratio seen),
+    a parameter not yet fitted can only reach the top ``top`` if its profile
+    impact exceeds r times its Hesse shift. So the search stops once the next
+    Hesse shift times r is below L ('guaranteed'), when every ranked parameter
+    has been fitted ('exhaustive'), or at ``max_parameters`` fitted parameters
+    ('cap'). Hesse underestimates one-sided impacts: on HIG-23-006 the ratio
+    reached 2.9, so a fixed Hesse top 100 could miss a true top 20.
+
+    Returns (results, report); ``report['guaranteed_top']`` is the largest
+    k <= ``top`` whose membership the bound settles.
+    """
+    if type(top) is not int or top < 1:
+        raise ValueError('top must be a positive integer')
+    if type(chunk) is not int or chunk < 2:
+        raise ValueError('chunk must be an integer of at least 2')
+    if type(max_parameters) is not int or max_parameters < top:
+        raise ValueError('max_parameters must be an integer of at least top')
+    if not ratio_floor >= 1 or not margin >= 1:
+        raise ValueError('ratio_floor and margin must be at least 1')
+    order = [row['parameter'] for row in ranking]
+    hesse = {row['parameter']: row['hesse_poi_shift'] for row in ranking}
+    if poi in hesse:
+        raise ValueError('The Hesse ranking must exclude the POI')
+    largest = max(hesse.values(), default=0.)
+    results, rounds, fitted = {}, [], 0
+    report = dict(top=top, chunk=chunk, max_parameters=max_parameters, ratio_floor=ratio_floor,
+                  margin=margin, ratio_min_hesse=IMPACT_RATIO_MIN_HESSE*largest, ranked_parameters=len(order))
+    while True:
+        batch = ([poi] if not results else [])+order[fitted:fitted+chunk-(0 if results else 1)]
+        batch = batch[:len(batch)-max(0, fitted+len(batch)-(poi in batch)-max_parameters)]
+        results.update(run(batch))
+        fitted += len(batch)-(poi in batch)
+        impacts = {n: poi_shift(results[n], poi) for n in order[:fitted]}
+        ratios = {n: impacts[n]/hesse[n] for n in impacts if hesse[n] >= IMPACT_RATIO_MIN_HESSE*largest}
+        observed = max(ratios.values(), default=0.)
+        bound = max(ratio_floor, margin*observed)
+        leading = sorted(impacts, key=lambda n: -impacts[n])
+        kth = impacts[leading[top-1]] if fitted >= top else None
+        cutoff = order[fitted] if fitted < len(order) else None
+        state = dict(parameters_fitted=fitted, calls=len(rounds)+1, ratio_max_observed=observed,
+                     ratio_bound=bound, kth_impact=kth, cutoff_parameter=cutoff,
+                     cutoff_hesse=hesse[cutoff] if cutoff else None)
+        rounds.append(state)
+        if cutoff is None:
+            status = 'exhaustive'
+        elif kth is not None and hesse[cutoff]*bound < kth:
+            status = 'guaranteed'
+        elif fitted >= max_parameters:
+            status = 'cap'
+        else:
+            if progress:
+                progress(dict(report, status='running', rounds=rounds))
+            continue
+        break
+    threshold = 0. if cutoff is None else hesse[cutoff]*bound
+    guaranteed = 0
+    for n in leading[:top]:
+        if impacts[n] <= threshold:
+            break
+        guaranteed += 1
+    report.update(status=status, guaranteed_top=guaranteed, rounds=rounds, **state,
+                  leading=[dict(parameter=n, impact=impacts[n], hesse_poi_shift=hesse[n],
+                                ratio=impacts[n]/hesse[n] if n in ratios else None) for n in leading[:top]],
+                  ratios=ratios)
+    return results, report
+
+
 def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8, tolerance=5e-4,
-                    max_rounds=12):
+                    max_rounds=12, lane_count=None):
     """Profile impacts with every (parameter, side) crossing search in one device call.
 
     See ``tensor.batched_impacts``. A parameter whose lane fails is redone
-    with the sequential profile search, and its interval says so.
+    with the sequential profile search, and its interval says so. ``lane_count``
+    pads the call to that many lanes, so calls of fewer parameters reuse the
+    executable compiled for it.
     """
     from ..tensor.batched_impacts import ACCEPTED
     _start(driver, parameters)
     lanes = driver.impact_crossings(parameters, delta_nll=delta_nll, batch_size=batch_size,
-                                    tolerance=tolerance, max_rounds=max_rounds)
+                                    tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count)
     below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
     if below:
         lowest = min(below, key=lambda lane: lane['delta_nll'])

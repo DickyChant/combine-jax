@@ -145,6 +145,77 @@ def make_model_function(model, *, binned_gradient='ad', row_chunk_size=1024):
     return nll
 
 
+LIKELIHOOD_KINDS=('counting_likelihood','template_likelihood','binned_likelihood')
+
+
+def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
+    """The NLL as independent additive terms: ``(terms, blocks)``.
+
+    ``terms(theta, arrays)`` is one vector, the counting channels, template
+    channels, binned channels and constraint terms in that order, whose sum
+    plus ``arrays['offset']`` is ``make_model_function``'s NLL (the same
+    component functions, summed in another order). ``blocks`` is a tuple of
+    ``(name, function)`` giving the same entries block by block; each block
+    function evaluates only the components it needs (the constraint block
+    solves the template profiles it reads), so per-term derivatives of a cheap
+    block never pull back through the binned densities. Parameters that share
+    no term are structurally orthogonal (``seed.py``).
+    """
+    if model.metadata.get('kind') not in LIKELIHOOD_KINDS:
+        raise ValueError('Model has no supported likelihood term decomposition')
+    if binned_gradient not in ('ad', 'structural', 'structural_sequential'):
+        raise ValueError('Unknown binned gradient policy')
+    import jax.numpy as jnp
+    from .jax_scalar import make_function
+    from .constraints import make_constraint_function
+    from .counting import make_counting_function
+    components=unpack_model(model)
+    if 'templates' not in components and components['constraints'].metadata['profile_names']:
+        raise ValueError('A counting model cannot omit a required profile solver')
+    sf=make_function(components['scalars']);cf=make_constraint_function(components['constraints'])
+    chf=make_counting_function(components['channels'])
+    tf=bf=None
+    if 'templates' in components:
+        from .templates import make_template_function
+        tf=make_template_function(components['templates'])
+    if 'binned' in components:
+        from .binned_channels import make_binned_function
+        bf=make_binned_function(components['binned'],gradient=binned_gradient,row_chunk_size=row_chunk_size)
+    names={key:tuple(component.arrays) for key,component in components.items()}
+
+    def buffers(arrays):
+        return {key:{n:arrays[key+'__'+n] for n in fields} for key,fields in names.items()}
+
+    def counting(theta,arrays):
+        b=buffers(arrays);return chf(sf(theta,b['scalars']),b['channels'])
+
+    def templates(theta,arrays):
+        b=buffers(arrays);return tf(sf(theta,b['scalars']),b['templates'])[0]
+
+    def binned(theta,arrays):
+        b=buffers(arrays);return bf(sf(theta,b['scalars']),b['binned'])
+
+    def constraints(theta,arrays):
+        b=buffers(arrays);values=sf(theta,b['scalars'])
+        profiles=tf(values,b['templates'])[1] if tf is not None else jnp.empty((0,),dtype=jnp.float64)
+        return cf(values,profiles,b['constraints'])
+
+    blocks=[('counting',counting)]
+    if tf is not None:blocks.append(('templates',templates))
+    if bf is not None:blocks.append(('binned',binned))
+    blocks.append(('constraints',constraints))
+
+    def terms(theta,arrays):
+        b=buffers(arrays);values=sf(theta,b['scalars'])
+        parts=[chf(values,b['channels'])];profiles=jnp.empty((0,),dtype=jnp.float64)
+        if tf is not None:
+            template_nll,profiles,_=tf(values,b['templates']);parts.append(template_nll)
+        if bf is not None:parts.append(bf(values,b['binned']))
+        parts.append(cf(values,profiles,b['constraints']))
+        return jnp.concatenate([jnp.reshape(p,(-1,)) for p in parts])
+    return terms,tuple(blocks)
+
+
 def evaluate_model_numpy(model,theta):
     from .scalar import evaluate_numpy
     from .constraints import evaluate_constraints

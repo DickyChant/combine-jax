@@ -45,9 +45,11 @@ options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).
 `--algo batch-impacts` is also non-native: it runs many impact fits in one job
-(without `-P`, the POI and every floating parameter); `--jax-impact-top N` ranks
-them by Hesse impact and fits the leading N. `--jax-analysis` sets the data policy
-for `-D` (see below).
+(without `-P`, the POI and every floating parameter) and writes them under
+combineTool's file names, so `combineTool.py -M Impacts ... -o impacts.json` collects
+them (see below). `--jax-impact-top N` ranks the parameters by Hesse impact and
+fits the leaders until the N largest impacts are settled (see below).
+`--jax-analysis` sets the data policy for `-D` (see below).
 `--impact-method auto|profile|batched|hesse` and `--impact-batch` choose how impacts are
 computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
@@ -188,11 +190,41 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
   --algo batch-impacts -P r,lumi,background_norm --backend gpu \
   --output impacts.root
 
-# A post-fit snapshot and its saved Asimov toy; impacts of the 100 leading parameters
+# A post-fit snapshot and its saved Asimov toy; the 100 largest impacts
 combine-jax -M MultiDimFit snapshot.root -D toys/toy_asimov --snapshotName MultiDimFit \
   --redefineSignalPOIs r --X-rtd MINIMIZER_skipDiscreteIterations \
   --algo batch-impacts --jax-impact-top 100 --backend gpu --output impacts
+
+# combineTool collects and plots them as its own (Combine 11.0.0.post2 or later under ROOT 6.40)
+cd impacts
+combineTool.py -M Impacts -d ../snapshot.root -m 125 --redefineSignalPOIs r -o impacts.json
+plotImpacts.py -i impacts.json -o impacts
 ```
+
+`batch-impacts` writes one file per parameter, as combineTool's Impacts step:
+`higgsCombine_initialFit_NAME.MultiDimFit.mHMASS.root` for the POI's interval and
+`higgsCombine_paramFit_NAME_PARAM.MultiDimFit.mHMASS.root` for each other parameter,
+with the rows and branches its collect step reads. `-n NAME` is combineTool's `-n`
+(`Test` by default in both); as in Combine, a seed other than 123456 enters the name. The
+JSON sidecar maps every parameter to its file. The earlier names `fit_0.root`,
+`fit_1.root`, ... (the POI first, then the parameters in order) remain as hard links to
+the same files, for tools that read them. The collect step takes the prefit
+constraints from the workspace, so pass it the workspace combine-jax read.
+
+`--jax-impact-top N` takes the Hesse impact of every parameter, then profile impacts
+(`--impact-method batched`, or `profile`) for the POI and the Hesse leaders,
+`--jax-impact-chunk` parameters per call (default N + 1; batched calls are padded to
+one executable). Hesse is only the linear prediction: on HIG-23-006 the profile
+impact of a one-sided nuisance reached 2.9 times its Hesse impact, so a Hesse top 100
+did not guarantee the profile top 20. So after each call, with L the N-th largest
+profile impact so far and r the larger of `--jax-impact-ratio` (default 3.5) and 1.2
+times the largest profile/Hesse ratio seen (over parameters whose Hesse impact is at
+least 1e-3 of the largest), a parameter not yet fitted could only enter the top N if
+its profile impact exceeded r times its Hesse impact. The search stops when the next
+Hesse impact times r is below L, when every parameter is fitted, or at
+`--jax-impact-top-max` parameters (default 10 N). The JSON report's `impact_top`
+records which, with the bound, the cutoff parameter, every ratio and
+`guaranteed_top`, the number of leading impacts the bound settles.
 
 On a RooMultiPdf card, a snapshot and `toys/toy_asimov` written by native Combine
 v10.3.3 give r = 1.00061 +0.44062 -0.39631 with `-D toys/toy_asimov --snapshotName
@@ -280,8 +312,12 @@ strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite dif
 only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
 few iterations), with MnPosDef applied before the EDM is recomputed; a fit above the EDM
 target continues from that inverse Hessian and is checked again by the same rule. With 2
-every converged fit is checked against the exact Hessian, which costs at least one Hessian
-per fit. `--edm-validation` overrides the choice (`estimated`, `minuit`, `exact_hessian`);
+every fit also starts from the exact Hessian, as Minuit2's MnSeedGenerator runs MnHesse at
+the seed: the Hessian at the start point, with MnPosDef applied and inverted, is the first
+metric instead of diag(1/g2), and the first EDM test still follows one step. Every converged
+fit is then checked against the exact Hessian, so a fit costs at least two Hessians. A fit
+given its own starting metric (a `batched` impact lane, from the conditional covariance)
+keeps it, as Minuit2 skips MnHesse for a seed with a covariance. `--edm-validation` overrides the choice (`estimated`, `minuit`, `exact_hessian`);
 the reported covariance is always the raw inverse Hessian. With strategy 1 or 2, flat global POI
 directions require an explicit `--global-edm-validation estimated` choice and
 independent validation; that choice does not certify global covariance.
@@ -311,8 +347,27 @@ there they change nothing. The impacts float the POI in every fit, which is
 stops. `--saveInactivePOI 0` leaves the POI's branch out of a nuisance's impact tree.
 
 MultiDimFit fits start from Migrad's seed metric diag(1/g2), where g2 is the central
-second difference of the NLL along each free parameter. This costs 2n NLL evaluations for
-n free parameters (`seed_seconds` in the timings). The global fit takes g2 at its start,
+second difference of the NLL along each free parameter. Taken directly (the default,
+`--jax-seed-method direct`), this costs 2n NLL evaluations for n free parameters
+(`seed_seconds` in the timings). A second difference within 32 units of rounding of the NLL
+is unusable, as a nonpositive one: the parameter keeps its scale, or, where a nearby bound
+shortened its step, takes 10 times that step as its scale. (On HIG-23-006 two envelope
+parameters start 1e-7 from their bounds; with their stored scales the line search, which
+stops its first step at the nearest bound, made rounding-sized steps and failed.)
+`--jax-seed-method compressed` (experimental) takes the same g2 from the
+model's independent terms (channels and constraints): parameters that share no term are
+shifted together, and each parameter's g2 is the sum of its own terms' second differences.
+With K such groups (colours) a seed costs 2K+1 evaluations of the term vector. Which terms
+a parameter enters is probed once, from per-term derivatives at a point inside the seed's
+steps; a parameter found in no term gets a group of its own over every term. The JSON
+report's `seed` entry gives the method, K, the probe and plan times, and why a compressed
+seed fell back to the direct one (no fewer evaluations, terms that do not sum to the NLL, a
+non-finite term at the probe point, or a probe above the memory guard). Per-bin
+statistical parameters and category-local nuisances share few terms, so large combinations
+need far fewer colours than parameters; small cards fall back. On HIG-23-006 (11,472
+parameters) it needs 413 colours and its two seeds take 10.5 s instead of 222 s on an RTX
+4090, but the probe (19,162 terms, 17,837 of them constraints) takes 930 s and its compilation
+another 540 s, so it is not yet the default. The global fit takes g2 at its start,
 also when it restarts from a lower conditional fit. Grid points, profile intervals and
 `profile` impacts take g2 once per global fit, at the global minimum. Migrad's iteration
 loop is a do-while: a line search and an update come before each EDM test. So from the
@@ -380,7 +435,7 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | Option | combine-jax |
 |---|---|
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
-| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; MultiDimFit's default, as Combine) or 2 (exact Hessian on every fit): the EDM check, see above; AsymptoticLimits and `--discrete-policy profile` 0 only, their default |
+| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; MultiDimFit's default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above; AsymptoticLimits and `--discrete-policy profile` default to 0 |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
 | `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |

@@ -443,3 +443,36 @@ def test_a_stuck_global_fit_restarts_before_any_result(counting):
     fitted, *_ = stuck(model, groups=[('r',)])
     with pytest.raises(BelowGlobalMinimum, match='improves global baseline'):
         with_global_restarts(fitted, lambda: scan(fitted, ['r'], points, nll0=0.), ['r'], {}, max_restarts=0)
+
+
+def test_an_unresolved_side_reports_the_range_edge_and_the_rest_continue(counting):
+    """As Combine's robust search, a side whose search fails reports the range edge (HIG-21-012:
+    r's lower side reaches yields that make the NLL NaN); the other parameters are unaffected."""
+    from combine_jax.methods.multidim import profile_impact
+    model, names, exact = counting
+    fitted = driver(model, 'exact_hessian', [('r',)])
+    fitted.global_minimum()
+    i = fitted.names.index('r')
+    center = float(fitted.global_point[i])
+    original = fitted.profile
+
+    def failing(fixed, *args, **kwargs):
+        if 'r' in fixed and fixed['r'] < center:
+            raise RuntimeError('Nonconverged MultiDimFit profile: stand-in for a NaN start')
+        return original(fixed, *args, **kwargs)
+    fitted.profile = failing
+    result = profile_impact(fitted, 'r', 'r', nll0=0.)
+    interval = result['interval']
+    assert interval['lower']['status'] == 'unresolved' and 'stand-in' in interval['lower']['reason']
+    assert interval['lower']['value'] == float(fitted.info.arrays['lower'][i])
+    assert interval['upper']['status'] == 'crossing'
+    np.testing.assert_allclose(interval['upper']['value'], ends(exact, 'r')[1], rtol=1e-4)
+    # Every failed fit belongs to the abandoned search, so the run still counts as converged.
+    assert all(r['status'] == 0 or r.get('unresolved_search') == 'r' for r in fitted.records)
+    # The POI's rows: the global value, the range edge, the upper crossing.
+    assert [row['parameters']['r'] for row in result['rows']][:2] == [center, interval['lower']['value']]
+    # Another parameter's impact is untouched by the failing POI probes.
+    other = [n for n in names if n != 'r'][0]
+    fitted.profile = original
+    again = profile_impact(fitted, 'r', other, nll0=0.)
+    assert {again['interval'][s]['status'] for s in ('lower', 'upper')} <= {'crossing', 'bound_truncated', 'at_bound'}

@@ -9,6 +9,20 @@ def drop_inactive_poi(rows, poi, parameter):
     return [dict(row, parameters={n: v for n, v in row['parameters'].items() if n != poi}) for row in rows]
 
 
+def impact_file_name(parameter, *, poi, name='Test', mass=125., seed=123456):
+    """The file combineTool's Impacts step writes and its collect step reads for ``parameter``.
+
+    The POI's interval is the initial fit (``-n _initialFit_NAME --algo singles``),
+    every other parameter's is ``-n _paramFit_NAME_PARAM --algo impact``. As
+    Combine, the seed enters the name only when it is not the default 123456.
+    """
+    if '/' in parameter or '\\' in parameter or '/' in name or '\\' in name:
+        raise ValueError('Invalid impact parameter or output name')
+    stem = '_initialFit_'+name if parameter == poi else f'_paramFit_{name}_{parameter}'
+    seed_name = f'{seed}.' if seed != 123456 else ''
+    return f'higgsCombine{stem}.MultiDimFit.mH{mass:g}.{seed_name}root'
+
+
 def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
     """``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0."""
     import numpy as np

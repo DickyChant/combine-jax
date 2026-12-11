@@ -24,6 +24,27 @@ def discrete_scan(fit):
     return scan
 
 
+# A seed second difference within this many units of rounding of the NLL (eps*|NLL|) is
+# rounding, not curvature: such a g2 is unusable, as a nonpositive one. Near a bound the
+# step shrinks with the room (step 1e-7 on an NLL of 1.2e8 gives +-2 units in the last place).
+SEED_ROUNDOFF_ULPS = 32
+
+
+def unusable_seed_scale(scale, step, usable):
+    """The scale of a free parameter whose seed g2 is unusable: its own, or 10x a bound-shortened step.
+
+    The line search caps its first step where a coordinate meets its bound, so a
+    parameter 1e-7 from its bound with its full scale throttles every
+    coordinate's step (by room/(gradient*scale^2)), and secant updates from such
+    steps are rounding (HIG-23-006: line search failed at iteration 3). Where the
+    room shortened the step below 0.1*scale, the scale becomes 10x that step
+    (5x the room), so the step is the one the seed took; the metric updates can
+    grow it if the parameter leaves its bound.
+    """
+    import jax.numpy as jnp
+    return jnp.where(usable & (step < .1*scale), jnp.minimum(scale, 10*step), scale)
+
+
 def make_seed_scale(function, free, *, batch_size=1):
     """Migrad's starting metric V0 = diag(1/g2) (MnSeedGenerator), as coordinate scales 1/sqrt(g2).
 
@@ -32,8 +53,10 @@ def make_seed_scale(function, free, *, batch_size=1):
     is the central second difference of the NLL along each ``free``
     parameter, with step 0.1*scale shortened to half the room to the nearer
     bound (Minuit's Numerical2PGradientCalculator takes g2 the same way, with
-    its own step). Without room for a step, or with g2 <= 0 or not finite, a
-    parameter keeps its scale. That costs 2n NLL evaluations for n free
+    its own step). Without room for a step, with g2 <= 0 or not finite, or
+    with a second difference within ``SEED_ROUNDOFF_ULPS`` units of rounding
+    of the NLL, a parameter keeps its scale, or takes 10x its step where a
+    bound shortened it (``unusable_seed_scale``). That costs 2n NLL evaluations for n free
     parameters, ``batch_size`` of them vectorized at a time (one: in
     sequence). Returns the full scale vector.
     """
@@ -54,8 +77,11 @@ def make_seed_scale(function, free, *, batch_size=1):
             shift = jnp.zeros_like(point).at[index].set(h)
             return function(point+shift, arrays)+function(point-shift, arrays)
         sums = jax.lax.map(pair, (jnp.asarray(free), step), batch_size=batch_size if batch_size > 1 else None)
-        g2 = (sums-2*center)/step**2
-        seeded = jnp.where(usable & jnp.isfinite(g2) & (g2 > 0), 1/jnp.sqrt(g2), scale[free])
+        difference = sums-2*center
+        g2 = difference/step**2
+        resolved = jnp.abs(difference) > SEED_ROUNDOFF_ULPS*jnp.finfo(center.dtype).eps*jnp.maximum(1., jnp.abs(center))
+        good = usable & jnp.isfinite(g2) & (g2 > 0) & resolved
+        seeded = jnp.where(good, 1/jnp.sqrt(jnp.where(good, g2, 1.)), unusable_seed_scale(scale[free], step, usable))
         return scale.at[free].set(seeded)
     return evaluate
 
@@ -155,6 +181,11 @@ class MultiDimProfiler(ProfileCompiler):
     nearly tied choices they ended on. Batched impact lanes keep their
     conditional-covariance metric.
     ``seed_batch_size`` vectorizes that many seed evaluations at a time.
+    ``seed_method='compressed'`` (opt-in; ``'direct'`` is the default) takes the same g2 from 2K+1
+    evaluations of the model's term vector, K colours of parameters that share
+    no channel or constraint term (``seed.py``); ``'direct'`` takes the 2n NLL
+    evaluations. ``seed_report`` records the method, K and why a compressed
+    seed fell back to the direct one.
     """
 
     def __init__(self, model, *, conditional_parameters, max_iterations=10000,
@@ -162,7 +193,7 @@ class MultiDimProfiler(ProfileCompiler):
                  compile_progress=None, fit_progress=None, defer_compile=False,
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
                  progress_path=False, hessian_batch_size=1, minimizer_tolerance=.1, discrete_tolerance=.001,
-                 seed_batch_size=1, minimizer='bfgs'):
+                 seed_batch_size=1, minimizer='bfgs', seed_method='direct'):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -192,6 +223,8 @@ class MultiDimProfiler(ProfileCompiler):
         if type(seed_batch_size) is not int or seed_batch_size < 1:
             raise ValueError('Seed batch size must be a positive integer')
         self.seed_batch_size = seed_batch_size
+        if seed_method not in ('compressed', 'direct'):
+            raise ValueError('seed_method must be compressed or direct')
         started = time.perf_counter()
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
@@ -233,6 +266,8 @@ class MultiDimProfiler(ProfileCompiler):
         up = .5
         self._fit_options = dict(max_iterations=max_iterations, stopping_criterion='edm',
                                  edm_tolerance=.002*minimizer_tolerance*up, edm_validation=edm_validation,
+                                 # Strategy 2 ('exact_hessian') starts from the exact Hessian (Minuit2's seed).
+                                 hessian_seed=None,
                                  column_batch_size=1, curvature_linearization='reuse',
                                  migrad=minimizer == 'migrad' and not self.discrete,
                                  progress_every=progress_every, progress_path=progress_path)
@@ -247,6 +282,16 @@ class MultiDimProfiler(ProfileCompiler):
         a = self.info.arrays
         self._seed_free = seed['free_indices']
         self._seed_inputs = jax.device_put(np.stack([a['initial'], a['lower'], a['upper'], scale]))
+        # 'compressed' (``seed.py``) takes the same g2 from per-term second differences of
+        # parameters that share no term; 'direct' from 2n full-NLL evaluations.
+        self.seed_method, self.seed_report = seed_method, {}
+        self._seed_terms = self._seed_plan = None
+        if seed_method == 'compressed' and not self.discrete:
+            from .model import make_model_terms, LIKELIHOOD_KINDS
+            if model.metadata.get('kind') in LIKELIHOOD_KINDS:
+                self._seed_terms = make_model_terms(model, binned_gradient=self.gradient_policy)
+            else:
+                self.seed_report['reason'] = 'model has no term decomposition'
         self._coordinates = {}
         groups = [tuple(group) for group in conditional_parameters]
         for group in groups:
@@ -316,30 +361,10 @@ class MultiDimProfiler(ProfileCompiler):
         coordinates = fit_coordinates(self.info, fixed=fixed)
         return {n: coordinates[n][None, ...] for n in COORDINATE_FIELDS}
 
-    def _seed_function(self):
-        import jax
-        evaluate = make_seed_scale(self._function, self._seed_free, batch_size=self.seed_batch_size)
-        # Argument: (point, rows); the point replaces the imported start row.
-        return (jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays)),
-                (self.initial, self._seed_inputs))
-
     def _seed(self, point, arrays):
-        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use."""
-        import jax
-        while 'seed_scale' not in self.executables:
-            function, argument = self._seed_function()
-            try:
-                self.executables['seed_scale'] = self._compile(function, (argument, self.arrays), 'seed_scale',
-                                                               self._compiler_memory_limit_gib)
-            except MemoryError:
-                # 2n NLL evaluations, ``seed_batch_size`` at a time: halve as the Hessian columns do.
-                if self.seed_batch_size == 1:
-                    raise
-                self.seed_batch_size //= 2
-        start = time.perf_counter()
-        scale = jax.block_until_ready(self.executables['seed_scale']((point, self._seed_inputs), arrays))
-        self.timings['seed_seconds'] = self.timings.get('seed_seconds', 0.)+time.perf_counter()-start
-        return scale
+        """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use (``seed.py``)."""
+        from .seed import seed_scale
+        return seed_scale(self, point, arrays)
 
     def _conditional_seed(self, arrays):
         """Migrad's seed at the global point, taken once per global point."""
@@ -627,7 +652,8 @@ class MultiDimProfiler(ProfileCompiler):
         self._curvature = dict(free=free, covariance=embed(result['covariance'], active_free), saddle_free=False)
         return self._curvature
 
-    def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12):
+    def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12,
+                         lane_count=None):
         """Both profile-interval ends of every parameter, as lanes of one device call.
 
         Returns one dict per (parameter, side), lower first: the fixed value,
@@ -635,7 +661,9 @@ class MultiDimProfiler(ProfileCompiler):
         conditional fit's parameter vector and work counters. Accepted lanes
         are added to ``records``; the others go to ``failed_lanes`` for the
         caller to redo sequentially. A MemoryError from the static guard
-        halves the batch width and recompiles.
+        halves the batch width and recompiles. ``lane_count`` pads the call
+        with copies of its last lane to at least that many lanes, so that
+        calls of different sizes share one executable.
         """
         import jax
         import jax.numpy as jnp
@@ -669,7 +697,11 @@ class MultiDimProfiler(ProfileCompiler):
                       scale=jax.device_put(scale), delta=jnp.float64(delta_nll),
                       coupled=jax.device_put(~self.union),
                       indices=(self.global_indices if self.discrete else jnp.zeros(1, dtype=jnp.int32)))
-        count, width = len(specs), min(batch_size, len(specs))
+        if lane_count is not None and (type(lane_count) is not int or lane_count < 1):
+            raise ValueError('lane_count must be a positive integer')
+        count = len(specs)
+        target = max(count, lane_count or 0)
+        width = min(batch_size, target)
         # Each lane holds its dense conditional seed and BFGS inverse. A width
         # whose arguments and those two matrices per lane already exceed the
         # guard is not compiled: XLA can run out of memory while autotuning it.
@@ -677,7 +709,8 @@ class MultiDimProfiler(ProfileCompiler):
         while width > 1 and resident+width*2*8*(len(free)-1)**2 > self._compiler_memory_limit_gib*2**30:
             width //= 2
         while True:
-            padded = specs+[specs[-1]]*(-count % width)
+            padded = specs+[specs[-1]]*(target-count)
+            padded += [specs[-1]]*(-len(padded) % width)
             lanes = jax.device_put({n: np.stack([s[n] for s in padded]) for n in LANE_FIELDS})
             key = f'impact_lanes_{len(padded)}x{width}'
             if key in self.executables:

@@ -9,7 +9,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
                        compiler_memory_limit_gib=8., discrete_policy='profile',
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
                        progress_every=0, progress_path=False, discrete_tolerance=.001,
-                       edm_validation='estimated', minimizer='bfgs'):
+                       edm_validation='estimated', minimizer='bfgs', seed_method='direct'):
     """``edm_validation`` and ``minimizer`` are the LimitProfiler's: the strategy's
     EDM check and the continuous fits' steps (see ``LimitProfiler``)."""
     provenance = validate_expected_model(model, poi, discrete_policy=discrete_policy)
@@ -21,7 +21,8 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         release_compile_cache=release_compile_cache, compile_progress=compile_progress,
         fit_progress=fit_progress, defer_compile=True, progress_every=progress_every,
         progress_path=progress_path, minimizer_tolerance=options.minimizer_tolerance,
-        discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer)
+        discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer,
+        seed_method=seed_method)
     # The runtime passes a temporary model, so these large host arrays can be
     # reclaimed before GPU compilation. Metadata and device inputs stay owned
     # by the profiler; callers that retain their model keep their own ownership.
@@ -52,6 +53,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
             ('function_evaluations', 'gradient_evaluations', 'iteration', 'hessian_evaluations')},
         edm_validation=getattr(profiler, 'edm_validation', edm_validation),
         minimizer=getattr(profiler, 'minimizer', minimizer),
+        seed=getattr(profiler, 'seed_report', None),
         steps='migrad' if getattr(profiler, 'migrad', False) else 'bfgs',
         curvature_linearization=getattr(profiler, 'curvature_linearization', None),
         gradient_policy='structural_sequential', float64=True,
