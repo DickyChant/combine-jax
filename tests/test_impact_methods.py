@@ -322,6 +322,20 @@ def test_impact_method_options():
             request(parser.parse_args(base+extra))
 
 
+def test_global_restarts_option():
+    import argparse
+    from combine_jax.runtime import multidim_fit
+    from combine_jax.runtime.multidim_options import MAX_GLOBAL_RESTARTS, add_multidim_command, request
+    assert MAX_GLOBAL_RESTARTS == multidim_fit.MAX_GLOBAL_RESTARTS
+    parser = argparse.ArgumentParser()
+    add_multidim_command(parser.add_subparsers(dest='command'))
+    base = ['multidim', 'model.root', '--redefineSignalPOIs', 'r', '-t', '-1', '--setParameters', 'r=1']
+    assert request(parser.parse_args(base))['global_restarts'] == 3
+    assert request(parser.parse_args(base+['--jax-global-restarts', '0']))['global_restarts'] == 0
+    with pytest.raises(ValueError, match='must not be negative'):
+        request(parser.parse_args(base+['--jax-global-restarts', '-1']))
+
+
 def test_default_falls_back_to_profile_without_covariance():
     from combine_jax.runtime.multidim_fit import resolve_impact_method
 
@@ -443,9 +457,20 @@ def test_a_stuck_global_fit_restarts_before_any_result(counting):
     np.testing.assert_allclose(ends(result, 'r'), ends(exact, 'r'), atol=1e-3*sigma)
 
     # The number of restarts is capped; past it the error reaches the user.
-    fitted, *_ = stuck(model, groups=[('r',)])
+    class Lowering:
+        """Every run finds a lower point, and every restart lowers the global fit by 1."""
+        names, global_point, global_value = ['r'], np.zeros(1), 0.
+
+        def global_minimum(self, start):
+            self.global_value -= 1.
+
+    lowering, report = Lowering(), {}
+
+    def below():
+        raise BelowGlobalMinimum(dict(value=lowering.global_value-1.), np.zeros(1))
     with pytest.raises(BelowGlobalMinimum, match='improves global baseline'):
-        with_global_restarts(fitted, lambda: scan(fitted, ['r'], points, nll0=0.), ['r'], {}, max_restarts=0)
+        with_global_restarts(lowering, below, ['r'], report, max_restarts=2)
+    assert len(report['global_restarts']) == 2
 
 
 def test_an_unresolved_side_reports_the_range_edge_and_the_rest_continue(counting):
@@ -496,3 +521,26 @@ def test_impact_rows_write_a_constant_poi(counting_path):
         rows = run(fitted, 'r', ['lumi'], nll0=0.)['lumi']['rows']
         assert [row['parameters']['r'] for row in rows] == [1.3]*3
         assert rows[1]['parameters']['lumi'] < rows[0]['parameters']['lumi'] < rows[2]['parameters']['lumi']
+
+
+def test_without_global_restarts_points_below_the_global_fit_are_written(counting):
+    """--jax-global-restarts 0, Combine's behaviour: no restart; the point is written as it is and listed."""
+    from combine_jax.methods.multidim import scan
+    from combine_jax.runtime.multidim_fit import with_global_restarts
+    model, names, _ = counting
+    fitted, truth, sigma = stuck(model, groups=[('r',)])
+    centre = float(truth[0][fitted.names.index('r')])
+    points = [{'r': centre+k*sigma} for k in (-1, 0, 1)]
+    value, report = fitted.global_value, {}
+    rows = with_global_restarts(fitted, lambda: scan(fitted, ['r'], points, nll0=0.), ['r'], report, max_restarts=0)
+    assert report['global_restarts'] == [] and fitted.global_value == value and len(rows) == 4
+    below = report['below_global_minimum']
+    assert [b['fixed'] for b in below] == [p for p, row in zip(points, rows[1:]) if row['deltaNLL'] < -.01]
+    assert below and all(b['delta_nll'] < -.01 for b in below)
+    # Batched impacts: the lanes below are listed and their parameters redone sequentially, as written.
+    fitted, *_ = stuck(model)
+    report = {}
+    result = with_global_restarts(fitted, lambda: batched_impacts(fitted, 'r', names, nll0=0., batch_size=4),
+                                  ['r'], report, max_restarts=0)
+    assert result.keys() == set(names) and report['global_restarts'] == []
+    assert report['below_global_minimum'] and all(b['delta_nll'] < -.01 for b in report['below_global_minimum'])

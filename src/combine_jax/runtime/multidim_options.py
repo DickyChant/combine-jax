@@ -11,6 +11,8 @@ from ..progress_display import add_progress_options, progress_every
 
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
+# runtime.multidim_fit.MAX_GLOBAL_RESTARTS; not imported here to keep the CLI free of the fit stage.
+MAX_GLOBAL_RESTARTS = 3
 DISCRETE_MODES = ('independent', 'native-batched')
 ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
@@ -108,6 +110,11 @@ def add_multidim_command(commands):
                             'parameters), or native-batched (shared shapes, as native '
                             'MINIMIZER_multiMin_maskChannels=2; needs the workspace discreteParams order)')
     add_static_memory_option(extra)
+    extra.add_argument('--jax-global-restarts', dest='global_restarts', type=int, default=MAX_GLOBAL_RESTARTS,
+                       help='Global refits allowed when a grid point, impact lane or interval fit ends more than '
+                            '0.01 below the global fit (default %(default)s); each restarts the method from the '
+                            'lower point. 0 writes such points as they are, as Combine, and lists them in the JSON '
+                            'report (below_global_minimum)')
     extra.add_argument('--impact-method', choices=('auto',)+IMPACT_METHODS, default='auto',
                        help='Impact and singles intervals: profile (sequential root search, as Combine), '
                             'batched (all crossing searches as vmapped lanes of one device call, seeded '
@@ -281,6 +288,8 @@ def request(args):
             raise ValueError('--jax-impact-chunk must be at least 2')
     elif args.impact_top_max is not None or args.impact_top_chunk is not None or args.impact_top_ratio != 3.5:
         raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
+    if args.global_restarts < 0:
+        raise ValueError('--jax-global-restarts must not be negative')
     if args.hessian_batch is not None and args.hessian_batch < 1:
         raise ValueError('--jax-hessian-batch must be positive')
     if args.impact_batch is not None and args.impact_batch < 1:
@@ -309,6 +318,7 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
+        global_restarts=args.global_restarts,
         save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult, impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         seed_method=args.seed_method,

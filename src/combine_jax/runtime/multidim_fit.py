@@ -67,13 +67,19 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
     flat or multimodal direction), so nothing measured from it may be
     reported. The global fit restarts from that conditional fit's point and
     ``run`` starts again. Each restart, with the POIs before and after, is
-    listed in report['global_restarts'].
+    listed in report['global_restarts']. With ``max_restarts`` 0
+    (--jax-global-restarts 0) nothing restarts: as in Combine, such a point is
+    written as it is, and listed in report['below_global_minimum'].
     """
     import jax
     from ..methods.multidim import BelowGlobalMinimum, BELOW_GLOBAL_TOLERANCE
     restarts = report['global_restarts'] = []
     pois = [n for n in pois if n in driver.names]  # not a POI fixed by --floatOtherPOIs 0
     ids = [driver.names.index(n) for n in pois]
+    if max_restarts == 0:
+        driver.below_global = report['below_global_minimum'] = []
+        report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
+        return run()
     while True:
         report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
         try:
@@ -248,7 +254,7 @@ def main(request_path, preparation_path, output):
 
         with_global_restarts(driver, run_method,
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
-                             report, save)
+                             report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
         if config.get('save_fit_result'):
             report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'))
             save()

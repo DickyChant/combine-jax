@@ -25,6 +25,21 @@ class BelowGlobalMinimum(RuntimeError):
         self.record, self.values = record, values
 
 
+def below_global(driver, record, values):
+    """A conditional fit more than BELOW_GLOBAL_TOLERANCE below the global fit.
+
+    Raises BelowGlobalMinimum, for the runtime's global restart; or, when
+    ``driver.below_global`` is a list (--jax-global-restarts 0), lists the
+    fit there and returns, so that the point is written as it is, as Combine
+    writes it.
+    """
+    kept = getattr(driver, 'below_global', None)
+    if kept is None:
+        raise BelowGlobalMinimum(record, values)
+    # A batched lane's record has its delta_nll (and the fixed parameter value as 'value').
+    kept.append(dict(record, delta_nll=record.get('delta_nll', record['value']-driver.global_value)))
+
+
 def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
     """Combine's grid, with the last axis varying fastest.
 
@@ -76,7 +91,7 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=()):
         values, record = driver.profile(point)
         delta = record['value']-baseline
         if delta < -BELOW_GLOBAL_TOLERANCE:
-            raise BelowGlobalMinimum(record, values)
+            below_global(driver, record, values)
         rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
                          quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common,
                          **indices(record.get('discrete_indices'))))
@@ -109,7 +124,7 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     def evaluate(value):
         values, record = driver.profile({name: float(value)}, search=search)
         if record['value'] < driver.global_value-BELOW_GLOBAL_TOLERANCE:
-            raise BelowGlobalMinimum(record, values)
+            below_global(driver, record, values)
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
         return record['value']-target
     ends = []
@@ -435,10 +450,11 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
     lanes = driver.impact_crossings(parameters, delta_nll=delta_nll, batch_size=batch_size,
                                     tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count,
                                     discrete_every_fit=search)
-    below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
-    if below:
-        lowest = min(below, key=lambda lane: lane['delta_nll'])
-        raise BelowGlobalMinimum({k: v for k, v in lowest.items() if k != 'values'}, lowest['values'])
+    # The lowest first: without --jax-global-restarts 0 it restarts the global fit. Otherwise these
+    # lanes are listed and, as failed lanes, redone sequentially below.
+    for lane in sorted((lane for lane in lanes if lane['status'] == 'below_global_minimum'),
+                       key=lambda lane: lane['delta_nll']):
+        below_global(driver, {k: v for k, v in lane.items() if k != 'values'}, lane['values'])
     sides = {}
     for lane in lanes:
         sides.setdefault(lane['parameter'], {})[lane['side']] = lane

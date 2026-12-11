@@ -250,7 +250,10 @@ separately; `--firstPoint` / `--lastPoint` partition the grid. `-P` may name a s
 in Combine (`-P cH --redefineSignalPOIs cH,r_gghh --floatOtherPOIs 1`): the grid runs over it, and
 the other POIs are profiled at each point (`--floatOtherPOIs 1`) or fixed (0, the grid default);
 `--saveInactivePOI 1` writes them. Each conditional fit starts from the saved global
-minimum. Batched impacts reuse the import, global fit and conditional executable;
+minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit
+restarts the global fit from that point and reruns the method, up to `--jax-global-restarts`
+times (default 3); with 0 such points are written as they are, as Combine writes them, and
+listed in the JSON report (`below_global_minimum`). Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
 map.
 
