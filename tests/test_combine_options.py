@@ -340,6 +340,65 @@ def impact_controller(tmp_path, monkeypatch, *extra):
         return handle['limit'].arrays(library='np')
 
 
+@pytest.mark.parametrize('found', ['cpu', 'gpu'])
+def test_backend_auto_is_resolved_before_the_device_check(tmp_path, monkeypatch, found):
+    from combine_jax.runtime import controller
+    prefix = tmp_path/'runtime'
+    prefix.mkdir()
+    (prefix/'runtime.json').write_text(json.dumps(dict(files={}, native_version='10.3.3',
+        native_library_sha256='test', native_cmssw='/unused', lcg_view='/unused')))
+    monkeypatch.setenv('JAX_PLATFORMS', 'cpu')
+    seen = {}
+
+    def stage(command, environment, log, *, rss_limit_mib):
+        seen[log.stem] = command, environment
+        if log.stem == 'backend_probe':
+            (log.parent/'backend.json').write_text(json.dumps(dict(backend=found)))
+        if log.stem == 'native_asimov':
+            raise RuntimeError('stop after the device check')
+        return dict(wall_seconds=0.)
+    monkeypatch.setattr(controller, 'stage', stage)
+    (tmp_path/'workspace.root').write_bytes(b'stand-in')
+    parser = argparse.ArgumentParser()
+    multidim_options.add_multidim_command(parser.add_subparsers(dest='command'))
+    words = ['multidim', str(tmp_path/'workspace.root'), '--redefineSignalPOIs', 'r', '-t', '-1',
+             '--setParameters', 'r=1', '--algo', 'impact', '-P', 'lumi', '--runtime', str(prefix)]
+    args = parser.parse_args(words+['--workdir', str(tmp_path/'work'), '--output', str(tmp_path/'impact.root')])
+    with pytest.raises(RuntimeError, match='stop after the device check'):
+        controller.run_limits(args, method='MultiDimFit')
+    # JAX picks the device itself in the probe; the device check and every later stage get the result.
+    probe, environment = seen['backend_probe']
+    assert '--resolve-backend' in probe and 'JAX_PLATFORMS' not in environment
+    command, environment = seen['device_check']
+    assert command[-2:] == ['--verify', found]
+    assert environment['JAX_PLATFORMS'] == ('cuda,cpu' if found == 'gpu' else 'cpu')
+    request = json.loads((tmp_path/'work'/'request.json').read_text())
+    width = 16 if found == 'gpu' else 1
+    assert (request['backend'], request['backend_requested']) == (found, 'auto')
+    assert request['hessian_batch'] == request['impact_batch'] == width
+    receipt = json.loads((tmp_path/'impact.json').read_text())
+    assert receipt['request']['backend'] == found
+    # An explicit backend runs no probe and keeps its own checks.
+    seen.clear()
+    args = parser.parse_args(words+['--backend', 'gpu', '--workdir', str(tmp_path/'work2'),
+                                    '--output', str(tmp_path/'impact2.root')])
+    with pytest.raises(RuntimeError, match='stop after the device check'):
+        controller.run_limits(args, method='MultiDimFit')
+    assert 'backend_probe' not in seen and seen['device_check'][0][-2:] == ['--verify', 'gpu']
+
+
+def test_resolve_backend_reads_jax_devices(tmp_path, monkeypatch):
+    import jax
+    from combine_jax.runtime.fit import resolve_backend
+    assert resolve_backend(tmp_path/'cpu.json') == 'cpu'
+    assert json.loads((tmp_path/'cpu.json').read_text())['backend'] == 'cpu'
+    monkeypatch.setattr(jax, 'devices', lambda: [SimpleNamespace(platform='gpu', device_kind='NVIDIA H100')])
+    assert resolve_backend(tmp_path/'gpu.json') == 'gpu'
+    # --threads is CPU only: it selects cpu under auto.
+    assert parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 --threads 2')['backend'] == 'cpu'
+    assert parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r')['backend'] == 'auto'
+
+
 def test_impact_tree_writes_the_inactive_poi_and_itoy(tmp_path, monkeypatch):
     tree = impact_controller(tmp_path, monkeypatch)
     assert 'r' in tree and list(tree['lumi']) == [0., -1., 1.] and set(tree['iToy']) == {-1}

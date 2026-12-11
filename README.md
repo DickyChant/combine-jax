@@ -41,7 +41,8 @@ MultiDimFit, Combine's default 1, and `--cminFallbackAlgo` is checked and record
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
 
 Options with no Combine equivalent are listed under **Non-native combine-jax
-options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
+options** in `--help`. The common ones are `--backend auto|cpu|gpu` (default auto: the GPU
+when JAX sees one, else the CPU; the JSON report records which),
 `--discrete-policy profile|fixed|reject` for RooMultiPdf (default profile, as Combine), `--threads`,
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).

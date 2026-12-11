@@ -24,8 +24,8 @@ def dataset_kind(name):
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import (add_discrete_policy, add_input, add_minimizer, add_pois, add_runtime_definitions,
-                               non_native)
+    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+                               add_runtime_definitions, non_native)
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
     add_pois(parser)
@@ -89,7 +89,7 @@ def add_multidim_command(commands):
                        help="The fits' steps: migrad (default; Minuit2 Migrad's parabolic line search and "
                             "Davidon/BFGS update, with its EDM and Dcovar) or bfgs (Armijo line search, BFGS "
                             "update). Both stop at Migrad's EDM threshold; discrete fits use bfgs")
-    extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
+    add_backend(extra)
     add_discrete_policy(extra)
     extra.add_argument('--jax-discrete-mode', choices=DISCRETE_MODES, default='independent',
                        help='Profiled RooMultiPdf driver: independent (alternatives share no shape '
@@ -144,6 +144,16 @@ def add_multidim_command(commands):
     add_progress_options(extra)
 
 
+def device_widths(config):
+    """--jax-hessian-batch and --impact-batch not given: 1 on cpu, where wider lanes ran slower, 16 on gpu.
+
+    With --backend auto the controller calls it once the device is known."""
+    for key in ('hessian_batch', 'impact_batch'):
+        if config[key] is None:
+            config[key] = 1 if config['backend'] == 'cpu' else 16
+    return config
+
+
 def grid_counts(args, pois):
     """Combine: --gridPoints per axis, else --points (2D: ceil(sqrt(points)) per axis)."""
     counts = [int(v) for v in args.gridPoints.split(',') if v]
@@ -161,8 +171,9 @@ def grid_counts(args, pois):
 def request(args):
     from ..methods.multidim import grid_points
     from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
-                               resolve_strategy)
+                               resolve_strategy, threads_backend)
     resolve_input(args)
+    threads_backend(args)
     explicit_profile = args.discrete_policy == 'profile'
     # Combine's strategy 1. Explicit discrete profiling defaults to 0: its fits take BFGS steps, whose
     # Dcovar would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1
@@ -251,15 +262,11 @@ def request(args):
             raise ValueError('--jax-impact-chunk must be at least 2')
     elif args.impact_top_max is not None or args.impact_top_chunk is not None or args.impact_top_ratio != 3.5:
         raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
-    if args.hessian_batch is None:
-        args.hessian_batch = 1 if args.backend == 'cpu' else 16
-    if args.hessian_batch < 1:
+    if args.hessian_batch is not None and args.hessian_batch < 1:
         raise ValueError('--jax-hessian-batch must be positive')
-    if args.impact_batch is None:
-        args.impact_batch = 1 if args.backend == 'cpu' else 16
-    if args.impact_batch < 1:
+    if args.impact_batch is not None and args.impact_batch < 1:
         raise ValueError('--impact-batch must be positive')
-    return dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
+    config = dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
         workspace=str(args.workspace.resolve()), datacard=str(args.datacard.resolve()) if args.datacard else None,
         mass=args.mass, parameters=values, ranges=bounds, points=points, impact_parameters=parameters,
         freeze=freeze_patterns(args.freezeParameters),
@@ -283,3 +290,4 @@ def request(args):
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         seed_method=args.seed_method,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))
+    return config if args.backend == 'auto' else device_widths(config)

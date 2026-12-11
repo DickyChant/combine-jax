@@ -67,8 +67,8 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import (add_discrete_policy, add_input, add_minimizer, add_pois, add_runtime_definitions,
-                               non_native)
+    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+                               add_runtime_definitions, non_native)
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
@@ -98,7 +98,7 @@ def add_limits_command(commands):
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
-    extra.add_argument('--backend', choices=('cpu','gpu'), default='gpu', help='Execution device')
+    add_backend(extra)
     add_discrete_policy(extra)
     extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
                        help="bfgs (default) or migrad: Migrad's steps from Migrad's seed in the continuous fits, as "
@@ -120,8 +120,9 @@ def add_limits_command(commands):
 
 def request(args):
     from .combine_args import (edm_validation, freeze_patterns, minimizer_request, resolve_input,
-                               resolve_strategy, split_runtime_definitions)
+                               resolve_strategy, split_runtime_definitions, threads_backend)
     resolve_input(args)
+    threads_backend(args)
     resolve_strategy(args, 0)
     minimizer = minimizer_request(args)
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.

@@ -182,6 +182,16 @@ class PipRuntime:
         return [self.python, *arguments], env
 
 
+def resolve_backend(config, backend):
+    """--backend auto, once JAX found ``backend``: the request records both, and the widths
+    left to the backend's defaults take them."""
+    config.update(backend=backend, backend_requested='auto')
+    if 'hessian_batch' in config:
+        from .multidim_options import device_widths
+        device_widths(config)
+    return config
+
+
 def select_runtime(args):
     """--runtime or DHI_COMBINE_JAX names a CMSSW runtime; without either, pip mode."""
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
@@ -229,11 +239,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
     output.parent.mkdir(parents=True,exist_ok=True)
     save_json(sidecar,report)
     environment = dict(os.environ)
-    # cuda stays the default platform; progress records need the host CPU platform too.
-    environment.update(JAX_ENABLE_X64='true',JAX_PLATFORMS='cuda,cpu' if args.backend=='gpu' else 'cpu',
-                       XLA_PYTHON_CLIENT_PREALLOCATE='false')
-    if args.backend == 'cpu' and config.get('cpu_threads') is not None:
-        environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
+    environment.update(JAX_ENABLE_X64='true',XLA_PYTHON_CLIENT_PREALLOCATE='false')
     def run(name,command,env,on_poll=None):
         print('Starting',name,flush=True)
         try:
@@ -247,8 +253,21 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 report['stages'][name] = json.loads(evidence.read_text())
             save_json(sidecar,report)
     try:
+        if config['backend'] == 'auto':
+            # Without JAX_PLATFORMS JAX takes a GPU it sees, else the CPU. Every later stage,
+            # the device check included, gets the resolved backend.
+            probe = {k: v for k, v in environment.items() if k != 'JAX_PLATFORMS'}
+            run('backend_probe',*launcher.jax(['-m','combine_jax.runtime.fit','--resolve-backend',
+                                               str(workdir/'backend.json')],probe))
+            resolve_backend(config,json.loads((workdir/'backend.json').read_text())['backend'])
+            save_json(config_path,config)
+            print('Backend auto:',config['backend'],flush=True)
+        # cuda stays the default platform; progress records need the host CPU platform too.
+        environment['JAX_PLATFORMS'] = 'cuda,cpu' if config['backend']=='gpu' else 'cpu'
+        if config['backend'] == 'cpu' and config.get('cpu_threads') is not None:
+            environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
         # Fail a bad CUDA allocation before spending time generating/importing.
-        run('device_check',*launcher.jax(['-m','combine_jax.runtime.fit','--verify',args.backend],environment))
+        run('device_check',*launcher.jax(['-m','combine_jax.runtime.fit','--verify',config['backend']],environment))
         if text_datacard:
             # As Combine.cc: convert with the native stack's text2workspace.py, then fit the binary.
             from .combine_args import text2workspace_command
@@ -357,7 +376,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
             report['saved_fit_result']['sha256'] = sha(target)
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('device_check','text2workspace',native_stage,'import') if n in report['stages']),
+                for n in ('backend_probe','device_check','text2workspace',native_stage,'import')
+                if n in report['stages']),
             receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
                          dataset=config.get('dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))

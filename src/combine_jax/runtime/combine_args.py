@@ -177,6 +177,18 @@ RUNTIME_DEFINITIONS_HELP = (
     'native stage only')
 
 
+def add_backend(parser):
+    parser.add_argument('--backend', choices=('auto', 'cpu', 'gpu'), default='auto',
+                        help='Execution device: auto (default) takes the GPU when JAX sees one, else the CPU, '
+                             'and records which; gpu requires exactly one full GPU. --threads selects cpu')
+
+
+def threads_backend(args):
+    """--threads is CPU only: with --backend auto it selects cpu."""
+    if getattr(args, 'backend', None) == 'auto' and getattr(args, 'threads', None) is not None:
+        args.backend = 'cpu'
+
+
 def add_discrete_policy(parser):
     parser.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'),
                         help='RooMultiPdf indices: profile (default, as Combine: every index not frozen is '

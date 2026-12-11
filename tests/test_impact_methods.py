@@ -273,7 +273,7 @@ def test_impact_method_options():
     parser = argparse.ArgumentParser()
     add_multidim_command(parser.add_subparsers(dest='command'))
     base = ['multidim', 'model.root', '--redefineSignalPOIs', 'r', '-t', '-1', '--setParameters', 'r=1']
-    config = request(parser.parse_args(base+['--algo', 'batch-impacts', '-P', 'lumi,bkg']))
+    config = request(parser.parse_args(base+['--algo', 'batch-impacts', '-P', 'lumi,bkg', '--backend', 'gpu']))
     assert config['impact_method'] == 'batched' and config['impact_method_default'] and config['impact_batch'] == 16
     # auto is profile where batched does not apply; an explicit method is not a default.
     for extra in (['--algo', 'singles'], ['--algo', 'grid', '--setParameterRanges', 'r=0,2']):
