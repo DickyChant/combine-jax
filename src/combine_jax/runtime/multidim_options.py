@@ -48,7 +48,8 @@ def add_multidim_command(commands):
     parser.add_argument('-P', '--parameters', action='append', default=[],
                         help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact, '
                              'the parameters for batch-impacts (default: the POI and every floating '
-                             'parameter). Comma-separated; may be repeated, as in Combine')
+                             'parameter but the shape parameters of profiled RooMultiPdf alternatives, '
+                             'which the JSON report lists). Comma-separated; may be repeated, as in Combine')
     parser.add_argument('--floatOtherPOIs', type=int, choices=(0, 1),
                         help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed at their current '
                              'values in every fit, the global fit included (0). Default as Combine: 1 for impact, '

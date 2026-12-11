@@ -113,7 +113,8 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
         try:
             ends.append(_interval_end(evaluate, center, bound, direction, scale, delta_nll,
                                       absolute_accuracy, relative_accuracy, name))
-        except BelowGlobalMinimum:
+        except (BelowGlobalMinimum, NotImplementedError):
+            # A parameter no conditional fit can fix is refused, not an unresolved side.
             raise
         except RuntimeError as exc:
             # As Combine's robust search ("No valid low-error found, will report difference to
@@ -262,13 +263,31 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=Fa
     return output
 
 
+# Why batch-impacts without -P leaves a floating parameter out (``skipped_parameters``).
+DISCRETE_SHAPE = ('shape parameter of RooMultiPdf alternatives: a conditional fit cannot fix it while the '
+                  'indices are profiled')
+
+
 def floating_parameters(driver, poi):
-    """The POI, then every other parameter left floating in the global fit (combineTool's default set)."""
+    """The POI, then every other parameter left floating in the global fit (combineTool's default set).
+
+    Shape parameters of profiled RooMultiPdf alternatives (``driver.union``)
+    are left out, since a conditional fit cannot fix them
+    (``MultiDimProfiler._check_parameters``); ``skipped_parameters`` lists them.
+    """
     from ..tensor.parameter_info import fit_coordinates
-    free = [driver.names[int(i)] for i in fit_coordinates(driver.info)['free_indices']]
-    if poi not in free:
+    free = [int(i) for i in fit_coordinates(driver.info)['free_indices']]
+    names = [driver.names[i] for i in free if not driver.union[i]]
+    if poi not in names:
         raise ValueError('The POI is not floating: '+poi)
-    return [poi]+[n for n in free if n != poi]
+    return [poi]+[n for n in names if n != poi]
+
+
+def skipped_parameters(driver):
+    """The floating parameters ``floating_parameters`` leaves out, with the reason."""
+    from ..tensor.parameter_info import fit_coordinates
+    return [dict(parameter=driver.names[int(i)], reason=DISCRETE_SHAPE)
+            for i in fit_coordinates(driver.info)['free_indices'] if driver.union[int(i)]]
 
 
 def hesse_ranking(driver, poi, parameters, *, nll0, delta_nll=.5):

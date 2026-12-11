@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 from test_import_model import SOURCE, import_stage
 
 
@@ -72,3 +73,11 @@ def test_float_other_pois_0_fixes_the_poi_in_every_impact_fit(counting_path, tmp
     assert [row['parameters']['r'] for row in fit['rows']] == [1.3]*3
     lumi = [row['parameters']['lumi'] for row in fit['rows']]
     assert lumi[1] < lumi[0] < lumi[2]
+
+
+def test_batch_impacts_without_p_skip_the_alternative_shape_parameters(multipdf_path, tmp_path):  # noqa: F811
+    _, fit = stages(tmp_path, multipdf_path, '--redefineSignalPOIs', 'r', '--algo', 'batch-impacts')
+    assert fit['status'] == 'complete' and fit['impact_parameters'][0] == 'r'
+    skipped = {s['parameter'] for s in fit['impact_parameters_skipped']}
+    assert skipped == {'multi_slope', 'multi_c1', 'multi_c2'} and not skipped & set(fit['impact_parameters'])
+    assert fit['impact_results'].keys() == set(fit['impact_parameters'])
