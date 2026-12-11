@@ -445,9 +445,11 @@ class MultiDimProfiler(ProfileCompiler):
         fields += tuple(n for n in ('inverse_uncertainty', 'hessian_made_posdef') if n in result)
         record = {n: v.item() for n, v in jax.device_get({n: result[n][0] for n in fields}).items()}
         record.update(kind=key, fixed=dict(fixed), execution_seconds=elapsed)
-        if self.discrete:
+        if self.discrete and 'discrete_indices' in result:
             record.update({n: jax.device_get(result[n][0]).tolist() for n in
                 ('discrete_indices', 'candidate_failures', 'continuous_fits', 'short_fits')})
+        elif self.discrete:  # a fit at the global choice of every RooMultiPdf
+            record['discrete_indices'] = jax.device_get(arrays['binned__discrete_indices']).tolist()
         self.records.append(record)
         if self.fit_progress:
             self.fit_progress(dict(record))
@@ -500,7 +502,14 @@ class MultiDimProfiler(ProfileCompiler):
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
 
-    def profile(self, fixed):
+    def profile(self, fixed, *, search=True):
+        """The conditional fit with ``fixed`` parameters held, from the global point.
+
+        With RooMultiPdf indices, ``search`` runs the discrete search in the fit (Combine's
+        minimizer with its discrete loop, as in --robustFit 1 and at impact edges); without it
+        the fit keeps the global choice of every index, as Combine's Minos does, and starts from
+        Migrad's seed there.
+        """
         import jax
         import jax.numpy as jnp
         self._check_parameters(tuple(fixed))
@@ -514,17 +523,36 @@ class MultiDimProfiler(ProfileCompiler):
         c = jax.device_put(self._coordinate_template(fixed))
         indices = jnp.asarray([self.names.index(n) for n in fixed], dtype=jnp.int32)
         reference = self.global_point.at[indices].set(jnp.asarray(list(fixed.values())))[None, :]
-        if self.discrete:
+        if self.discrete and search:
             arrays = {**self.arrays, 'binned__discrete_indices': self.global_indices}
             free = c['free_indices'][0]
             c = {**c, 'reference': reference,
                  'lower': (c['physical_lower']-reference[:, free])/c['scale'],
                  'upper': (c['physical_upper']-reference[:, free])/c['scale']}
         else:
-            arrays = self.arrays
+            arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices} if self.discrete
+                      else self.arrays)
             c = seeded(c, reference, self._conditional_seed(arrays))
+            if self.discrete:
+                key = self._fixed_choice_executable(key, c, arrays)
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
+
+    def _fixed_choice_executable(self, key, coordinates, arrays):
+        """The continuous conditional fit of a RooMultiPdf model at fixed indices, compiled on first use."""
+        name = key+'_fixed_choice'
+        if name not in self.executables:
+            validation = self._fit_options['edm_validation']
+            build = self._scan_builder(validation)
+            while True:
+                try:
+                    self.executables[name] = self._compile(build(), (coordinates, arrays), name,
+                                                           self._compiler_memory_limit_gib)
+                    break
+                except MemoryError:
+                    if not self._economize(_executable_kind(validation)):
+                        raise
+        return name
 
     def ensure_conditional(self, count):
         """Compile the executable for ``count`` fixed parameters if it is missing."""
@@ -653,7 +681,7 @@ class MultiDimProfiler(ProfileCompiler):
         return self._curvature
 
     def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12,
-                         lane_count=None):
+                         lane_count=None, discrete_every_fit=True):
         """Both profile-interval ends of every parameter, as lanes of one device call.
 
         Returns one dict per (parameter, side), lower first: the fixed value,
@@ -712,11 +740,12 @@ class MultiDimProfiler(ProfileCompiler):
             padded = specs+[specs[-1]]*(target-count)
             padded += [specs[-1]]*(-len(padded) % width)
             lanes = jax.device_put({n: np.stack([s[n] for s in padded]) for n in LANE_FIELDS})
-            key = f'impact_lanes_{len(padded)}x{width}'
+            key = f'impact_lanes_{len(padded)}x{width}'+('' if discrete_every_fit or not self.discrete else '_edges')
             if key in self.executables:
                 break
             run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
-                                    max_rounds=max_rounds, discrete_fit=(self._discrete_fits[
+                                    max_rounds=max_rounds, discrete_every_fit=discrete_every_fit,
+                                    discrete_fit=(self._discrete_fits[
                                         self._fit_options['edm_validation'], self.curvature_linearization]
                                         if self.discrete else None),
                                     **self._fit_options)

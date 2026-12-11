@@ -208,11 +208,12 @@ def main(request_path, preparation_path, output):
                     # Every --jax-impact-top call is padded to one lane count: one executable.
                     width = getattr(driver, 'impact_batch_size', None) or config['impact_batch']
                     output = batched_impacts(driver, poi, names, nll0=nll0, delta_nll=delta, batch_size=width,
+                                             search=config['robust_fit'],
                                              lane_count=2*chunk if ranking is not None else None)
                     report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes,
                                   impact_seed_covariance=driver.impact_seed_covariance)
                     return output
-                return impacts(driver, poi, names, nll0=nll0, delta_nll=delta)
+                return impacts(driver, poi, names, nll0=nll0, delta_nll=delta, search=config['robust_fit'])
             if ranking is None:
                 result = run(parameters)
             else:

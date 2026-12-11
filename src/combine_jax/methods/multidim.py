@@ -75,7 +75,7 @@ def scan(driver, pois, points, *, nll0):
     return rows
 
 
-def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_accuracy=1e-6):
+def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_accuracy=1e-6, search=True):
     """Profile interval (native Minos/robustFit Up, not a Hessian surrogate).
 
     Bracket each side from the global estimate, respecting the imported bounds.
@@ -83,7 +83,8 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     explicit. A side whose search fails (a conditional fit that does not
     converge, e.g. from a NaN start, or no bracket) is 'unresolved': it reports
     the range edge, as Combine's robust search does, with the reason. Brent's method supplies a numerical crossing; its path differs
-    from Minos/robustFit and must be validated against native interval outputs.
+    from Minos/robustFit and must be validated against native interval outputs. ``search`` False keeps
+    the global RooMultiPdf choices in every fit (Combine's Minos); True searches them (--robustFit 1).
     """
     if driver.global_point is None:
         driver.global_minimum()
@@ -98,7 +99,7 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     target = driver.global_value+delta_nll
     trace = []
     def evaluate(value):
-        values, record = driver.profile({name: float(value)})
+        values, record = driver.profile({name: float(value)}, search=search)
         if record['value'] < driver.global_value-BELOW_GLOBAL_TOLERANCE:
             raise BelowGlobalMinimum(record, values)
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
@@ -169,9 +170,13 @@ def impact_rows(driver, poi, name, lower, upper, *, nll0):
     return rows
 
 
-def profile_impact(driver, poi, name, *, nll0, delta_nll=.5):
-    """One impact from the sequential profile interval and two more conditional fits."""
-    error = interval(driver, name, delta_nll=delta_nll)
+def profile_impact(driver, poi, name, *, nll0, delta_nll=.5, search=True):
+    """One impact from the sequential profile interval and two more conditional fits.
+
+    The two edge fits always search the RooMultiPdf choices (Combine's doImpact); the interval's
+    fits do with ``search`` (--robustFit 1), else they keep the global choices (Minos).
+    """
+    error = interval(driver, name, delta_nll=delta_nll, search=search)
 
     def end(side):
         if error[side]['status'] == 'unresolved':
@@ -191,10 +196,11 @@ def _start(driver, parameters):
         driver.global_minimum()
 
 
-def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
+def impacts(driver, poi, parameters, *, nll0, delta_nll=.5, search=True):
     """Many nuisance impacts sharing one global and one conditional executable."""
     _start(driver, parameters)
-    return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll) for name in parameters}
+    return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll, search=search)
+            for name in parameters}
 
 
 def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=False):
@@ -359,7 +365,7 @@ def adaptive_top_impacts(run, poi, ranking, top, *, chunk, max_parameters, ratio
 
 
 def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8, tolerance=5e-4,
-                    max_rounds=12, lane_count=None):
+                    max_rounds=12, lane_count=None, search=True):
     """Profile impacts with every (parameter, side) crossing search in one device call.
 
     See ``tensor.batched_impacts``. A parameter whose lane fails is redone
@@ -370,7 +376,8 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
     from ..tensor.batched_impacts import ACCEPTED
     _start(driver, parameters)
     lanes = driver.impact_crossings(parameters, delta_nll=delta_nll, batch_size=batch_size,
-                                    tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count)
+                                    tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count,
+                                    discrete_every_fit=search)
     below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
     if below:
         lowest = min(below, key=lambda lane: lane['delta_nll'])
@@ -385,7 +392,7 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
                 for side, lane in sides[name].items()}
         if any(end['status'] not in ACCEPTED for end in ends.values()):
             driver.ensure_conditional(1)
-            result = profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll)
+            result = profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll, search=search)
             result['interval'].update(algorithm=result['interval']['algorithm']+'_after_batched_lane_failure',
                                       batched_lanes=ends)
             output[name] = result
