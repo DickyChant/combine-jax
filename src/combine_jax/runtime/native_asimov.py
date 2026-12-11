@@ -26,8 +26,10 @@ import time
 # vertical-morphing template caches, by the bin width. With it they follow v10.3.3. 11.0.0.post2
 # adds Python-only fixes for ROOT 6.40's null-pointer comparisons: text2workspace.py no longer stops
 # on formula rateParams that name a later parameter, nor combineTool.py -M Impacts on parameters
-# without a constraint pdf. Its native library is post1's.
-PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40'}
+# without a constraint pdf. Its native library is post1's. 11.1.0.post1 is Combine v11.1.0 with the same
+# three fixes; it also reads workspaces written by Combine v11.1.0, whose RooBernsteinFast<N> layout the
+# 11.0 library reads with empty object names.
+PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40', '11.1.0.post1': '6.40'}
 
 
 def digest(path):

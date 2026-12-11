@@ -59,7 +59,7 @@ def pack_analytic_query(name,node,mode,axes,coordinates,nodes,lookup,depends,row
         fields=dict(coefs=np.array([lookup.get(n,0) for n in names],dtype=np.int32),coef_mask=np.ones(len(names),dtype=bool),basis=table,fixed_basis=fixed)
         return f'analytic_polynomial_{mode}',fields,tuple(names)
     if cls=='RooBernstein' or cls in FAST_BERNSTEIN_CLASSES:
-        fast=cls in FAST_BERNSTEIN_CLASSES
+        fast=cls in FAST_BERNSTEIN_CLASSES and 'matrix' in a
         axis=a['observable_name'];names=a['coefs'];degree=len(names) if fast else len(names)-1
         if (mode=='integral' and axes!=(axis,)) or axis not in coordinates:
             raise UnsupportedModelError(f'{name}: Bernstein query requires its direct observable')

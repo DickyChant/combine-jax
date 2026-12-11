@@ -63,7 +63,8 @@ def main(request_path, generation_path, directory):
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    # The CMSSW runtime's importer venv has 11.0.0; pip mode imports with its native wheel (PIP_NATIVE).
+    # The CMSSW runtime's importer venv has 11.0.0 or 11.1.0.post1; pip mode imports with its native wheel
+    # (PIP_NATIVE).
     if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in ('11.0.0', *PIP_NATIVE):
         raise RuntimeError('Importer must use pip Combine 11.0.0, '+', '.join(PIP_NATIVE)+' / ROOT 6.40.00')
     cbshape, bounds = native_conventions(generation['root_version'])

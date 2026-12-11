@@ -35,14 +35,16 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
     directory.mkdir(parents=True)
     start = time.perf_counter()
     root = load_caching_nll()
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') != '11.0.0':
+    from ..runtime.native_asimov import PIP_NATIVE
+    combine_version = version('higgs-combine-tool')
+    if root.gROOT.GetVersion() != '6.40.00' or combine_version not in ('11.0.0', *PIP_NATIVE):
         raise RuntimeError('Expected the isolated Combine v11 / ROOT 6.40 reference stack')
     if not root.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"'):
         raise RuntimeError('Cannot load Combine Asimov generation declarations')
     prefit = run == 'blind' or no_fit_asimov
     report = dict(status='preparing', method='AsymptoticLimits', run=run, no_fit_asimov=prefit,
         workspace=str(path), workspace_sha256=digest(path), card=str(card), card_sha256=digest(card),
-        combine_version='11.0.0', root_version='6.40.00', signal_strength=0.,template_convention=template_convention)
+        combine_version=combine_version, root_version='6.40.00', signal_strength=0.,template_convention=template_convention)
     with open_workspace(path) as workspace:
         mc = workspace.obj('ModelConfig')
         from ..graph import names, walk
@@ -153,7 +155,7 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
             fit_bounds_policy='workspace_ranges_asymptotic_v11',
             dataset_identity=identity, source_workspace_sha256=report['workspace_sha256'],
             conditional_fit=conditional, globals={str(v.GetName()): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
-            root_version='6.40.00', combine_version='11.0.0',template_convention=template_convention,
+            root_version='6.40.00', combine_version=combine_version,template_convention=template_convention,
             generation_correction=generation_correction)
         model.save(directory / 'model')
         report.update(status='prepared_expected_asimov', dataset=dict(name=name, identity=identity),
