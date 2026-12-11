@@ -1,0 +1,74 @@
+"""The MultiDimFit fit stage after a stand-in native stage and the importer, each in its own process.
+
+The native stage needs a CMSSW or pip Combine runtime; its stand-in applies --setParameters, the freezes
+and --floatOtherPOIs 0 with the native stage's own functions and selects data_obs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from test_import_model import SOURCE, import_stage
+
+
+def native_stand_in(config, source, target):
+    """The native stage's workspace changes, without Asimov generation; returns its generation fields."""
+    from combine_jax.root_io import load_root
+    from combine_jax.runtime.native_asimov import assignment_targets, fix_pois, freeze_parameters
+    R = load_root()
+    handle = R.TFile.Open(str(source))
+    ws = handle.Get('w')
+    variables = {v.GetName(): v for v in ws.allVars()}
+    categories = [c.GetName() for c in ws.allCats()]
+    for key, value in config['parameters'].items():
+        reals, indices = assignment_targets(key, variables, categories)
+        for name in reals:
+            variables[name].setVal(value)
+        for name in indices:
+            ws.cat(name).setIndex(int(value))
+    for name, (low, high) in config['ranges'].items():
+        variables[name].setRange(low, high)
+    nuisances = [v.GetName() for v in ws.obj('ModelConfig').GetNuisanceParameters()
+                 if v.GetName() not in config['pois']]
+    frozen = freeze_parameters(ws, config, nuisances, config['pois'])
+    fixed = fix_pois(ws, config['fixed_pois'])
+    ws.writeToFile(str(target))
+    handle.Close()
+    return dict(frozen_parameters=sorted(frozen), fixed_pois=fixed, native_initial_offset_nll=0.,
+                minos_delta_nll=.5)
+
+
+def stages(tmp_path, source, *words):
+    """A MultiDimFit command on ``source`` with -D data_obs through every stage; returns (config, fit report)."""
+    from combine_jax.runtime.multidim_options import add_multidim_command, request
+    parser = argparse.ArgumentParser()
+    add_multidim_command(parser.add_subparsers(dest='command'))
+    config = request(parser.parse_args(['multidim', str(source), '-D', 'data_obs', '--jax-analysis', 'synthetic',
+                                        '--backend', 'cpu', *words]))
+    config = json.loads(json.dumps(config))  # as the controller writes it
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    generation = native_stand_in(config, source, tmp_path/'native.root')
+    code, output, preparation = import_stage(tmp_path/'import', tmp_path/'native.root', config=config,
+                                             generation=generation)
+    assert code == 0, output[-3000:]
+    env = dict(os.environ, PYTHONPATH=str(SOURCE), JAX_PLATFORMS='cpu', JAX_ENABLE_X64='true')
+    result = subprocess.run([sys.executable, '-m', 'combine_jax.runtime.multidim_fit',
+                             str(tmp_path/'import'/'request.json'), str(tmp_path/'import'/'import'/'preparation.json'),
+                             str(tmp_path/'fit.json')], env=env, capture_output=True, text=True, timeout=600)
+    report = json.loads((tmp_path/'fit.json').read_text()) if (tmp_path/'fit.json').exists() else None
+    assert result.returncode == 0, (result.stdout+result.stderr)[-3000:]
+    return config, report
+
+
+def test_float_other_pois_0_fixes_the_poi_in_every_impact_fit(counting_path, tmp_path):
+    config, fit = stages(tmp_path, counting_path, '--redefineSignalPOIs', 'r', '--algo', 'impact', '-P', 'lumi',
+                         '--floatOtherPOIs', '0', '--setParameters', 'r=1.3')
+    assert config['fixed_pois'] == ['r'] and fit['status'] == 'complete'
+    # r is constant in the global fit and both interval fits, and written at its value.
+    assert 'r' not in fit['global_values']
+    assert [row['parameters']['r'] for row in fit['rows']] == [1.3]*3
+    lumi = [row['parameters']['lumi'] for row in fit['rows']]
+    assert lumi[1] < lumi[0] < lumi[2]

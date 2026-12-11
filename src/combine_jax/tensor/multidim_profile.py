@@ -247,6 +247,9 @@ class MultiDimProfiler(ProfileCompiler):
                                      if not n.startswith('parameter_info__')})
         self.initial = jax.device_put(self.info.arrays['initial'])
         self.global_point = self.global_value = self.global_indices = None
+        # Values of parameters the model holds constant that outputs still name, such as POIs
+        # fixed by --floatOtherPOIs 0; the runtime sets them.
+        self.constants = {}
         # Gradients pull back through all instances of a shape operator at once,
         # and exact AD Hessians (strategy 1 and 2 EDM checks, the global
         # covariance) reuse the gradient's linearization for every column. The

@@ -477,3 +477,20 @@ def test_an_unresolved_side_reports_the_range_edge_and_the_rest_continue(countin
     fitted.profile = original
     again = profile_impact(fitted, 'r', other, nll0=0.)
     assert {again['interval'][s]['status'] for s in ('lower', 'upper')} <= {'crossing', 'bound_truncated', 'at_bound'}
+
+
+def test_impact_rows_write_a_constant_poi(counting_path):
+    """--floatOtherPOIs 0: the model holds r constant; every method writes it at its value."""
+    with open_workspace(counting_path) as workspace:
+        workspace.var('r').setVal(1.3)
+        workspace.var('r').setConstant(True)
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+    fitted = driver(model, groups=[('lumi',)])
+    assert 'r' not in fitted.names
+    with pytest.raises(ValueError, match='Not a model parameter: r'):
+        impacts(fitted, 'r', ['lumi'], nll0=0.)
+    fitted.constants = {'r': 1.3}
+    for run in (impacts, batched_impacts, hesse_impacts):
+        rows = run(fitted, 'r', ['lumi'], nll0=0.)['lumi']['rows']
+        assert [row['parameters']['r'] for row in rows] == [1.3]*3
+        assert rows[1]['parameters']['lumi'] < rows[0]['parameters']['lumi'] < rows[2]['parameters']['lumi']

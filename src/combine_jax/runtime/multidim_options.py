@@ -50,9 +50,9 @@ def add_multidim_command(commands):
                              'the parameters for batch-impacts (default: the POI and every floating '
                              'parameter). Comma-separated; may be repeated, as in Combine')
     parser.add_argument('--floatOtherPOIs', type=int, choices=(0, 1),
-                        help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed (0). Default as Combine: '
-                             '1 for impact, 0 otherwise. Every POI of grid and singles is in -P, so it changes '
-                             'nothing there; impact and batch-impacts implement 1 only')
+                        help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed at their current '
+                             'values in every fit, the global fit included (0). Default as Combine: 1 for impact, '
+                             '0 otherwise')
     parser.add_argument('--saveInactivePOI', type=int, choices=(0, 1),
                         help='Write the POIs not in -P in the output tree (1) or not (0). Default as Combine: 1 '
                              'for impact, 0 otherwise; grid and singles have no such POI')
@@ -231,13 +231,13 @@ def request(args):
         if args.algo == 'impact' and (len(parameters) != 1 or parameters == pois):
             raise ValueError('Impact requires one nuisance parameter')
         points = []
-    # Every POI of grid and singles is in -P: only the impacts have another POI.
     impact = args.algo in IMPACT_ALGOS
     float_other_pois = bool(impact if args.floatOtherPOIs is None else args.floatOtherPOIs)
     save_inactive_poi = bool(impact if args.saveInactivePOI is None else args.saveInactivePOI)
-    if impact and not float_other_pois:
-        raise ValueError(f'--floatOtherPOIs 0 with --algo {args.algo} is not implemented: combine-jax floats '
-                         'the POI in every fit, as --floatOtherPOIs 1 (Combine\'s default for impact)')
+    # MultiDimFit::runSpecific: with --floatOtherPOIs 0 the POIs not in -P are constant in every fit.
+    # Without -P, batch-impacts takes the POI first.
+    listed = parameters if impact else names or pois
+    fixed_pois = [] if float_other_pois or listed is None else [p for p in pois if p not in listed]
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
     if args.saveWorkspace and explicit_profile:
@@ -280,7 +280,8 @@ def request(args):
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected' if selection is None else 'selected', no_fit_asimov=selection is None,
         signal_strength=assigned_value(values, pois[0]), dataset=selection, snapshot=args.snapshotName,
-        toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi, **minimizer,
+        toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi,
+        fixed_pois=fixed_pois, **minimizer,
         freeze_attributes=list(filter(None, args.freezeWithAttributes.split(','))),
         optimize_bounds=optimize_bounds, native_definitions=native_definitions, impact_top=args.impact_top,
         impact_top_max=args.impact_top_max, impact_top_ratio=args.impact_top_ratio,

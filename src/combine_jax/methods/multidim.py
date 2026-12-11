@@ -153,20 +153,32 @@ def _interval_end(evaluate, center, bound, direction, scale, delta_nll, absolute
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
 
 
+def parameter_values(driver, point, names):
+    """``names``' values in the fit vector ``point``. A parameter the model holds
+    constant, such as a POI fixed by --floatOtherPOIs 0, has its value in
+    ``driver.constants``."""
+    point = np.asarray(point)
+    constants = getattr(driver, 'constants', {})
+    values = {}
+    for n in names:
+        if n in driver.names:
+            values[n] = float(point[driver.names.index(n)])
+        elif n in constants:
+            values[n] = float(constants[n])
+        else:
+            raise ValueError('Not a model parameter: '+n)
+    return values
+
+
 def impact_rows(driver, poi, name, lower, upper, *, nll0):
     """The global row, then the parameter vectors at the lower and upper interval ends."""
     names = [poi] if name == poi else [poi, name]
-    ids = [driver.names.index(n) for n in names]
     common = dict(nll0=float(nll0), nll=driver.global_value-driver.initial_nll)
-    global_point = np.asarray(driver.global_point)
-    rows = [dict(parameters={n: float(global_point[i]) for n, i in zip(names, ids)},
-                 deltaNLL=0., quantile=-1., **common)]
+    rows = [dict(parameters=parameter_values(driver, driver.global_point, names), deltaNLL=0., quantile=-1., **common)]
     for point, quantile in [(lower, -.32 if name == poi else .32), (upper, .32)]:
-        point = np.asarray(point)
         # Native doSingles/doImpact never assign deltaNLL_ after the global
         # row. Keep the actual profile NLL in the receipt, not this branch.
-        rows.append(dict(parameters={n: float(point[i]) for n, i in zip(names, ids)},
-                         deltaNLL=0., quantile=quantile, **common))
+        rows.append(dict(parameters=parameter_values(driver, point, names), deltaNLL=0., quantile=quantile, **common))
     return rows
 
 

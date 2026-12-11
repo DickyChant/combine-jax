@@ -14,24 +14,26 @@ from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 SOURCE = Path(__file__).resolve().parents[1]/'src'
 
 
-def import_stage(tmp_path, workspace, **change):
+def import_stage(tmp_path, workspace, config=None, generation=None, **change):
     """Run the importer stage in its own process on ``workspace`` with data_obs selected.
 
-    Returns (returncode, output, preparation or None)."""
+    ``config`` is the request (default: a minimal one, updated by ``change``);
+    ``generation`` adds native-stage results. Returns (returncode, output,
+    preparation or None)."""
     from combine_jax.runtime.native_asimov import discrete_snapshot
     with open_workspace(workspace) as w:
         data = w.data('data_obs')
         dataset = dict(name='data_obs', entries=data.numEntries(), sum_weights=data.sumEntries())
         discrete = discrete_snapshot(w)
-    config = dict(method='MultiDimFit', poi='r', pois=['r'], run='selected', datacard=None, snapshot=None,
-                  dataset=dict(name='data_obs', kind='observed', analysis='synthetic'),
-                  discrete_policy='profile', discrete_profile_mode='independent', optimize_bounds=True)
+    config = config or dict(method='MultiDimFit', poi='r', pois=['r'], run='selected', datacard=None,
+                            snapshot=None, dataset=dict(name='data_obs', kind='observed', analysis='synthetic'),
+                            discrete_policy='profile', discrete_profile_mode='independent', optimize_bounds=True)
     config.update(change)
     tmp_path.mkdir(parents=True, exist_ok=True)
     generation = dict(status='selected_native_v10_dataset', config=config, workspace=str(workspace),
                       workspace_sha256=digest(workspace), source_workspace_sha256=digest(workspace),
                       dataset=dataset, signal_strength=1., root_version='6.40.00', combine_version='11.0.0',
-                      discrete=discrete, globals={})
+                      discrete=discrete, globals={}, **(generation or {}))
     (tmp_path/'request.json').write_text(json.dumps(config))
     (tmp_path/'generation.json').write_text(json.dumps(generation))
     env = dict(os.environ, PYTHONPATH=str(SOURCE), JAX_PLATFORMS='cpu', JAX_ENABLE_X64='true')

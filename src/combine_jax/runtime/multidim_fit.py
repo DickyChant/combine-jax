@@ -72,6 +72,7 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
     import jax
     from ..methods.multidim import BelowGlobalMinimum, BELOW_GLOBAL_TOLERANCE
     restarts = report['global_restarts'] = []
+    pois = [n for n in pois if n in driver.names]  # not a POI fixed by --floatOtherPOIs 0
     ids = [driver.names.index(n) for n in pois]
     while True:
         report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
@@ -170,6 +171,7 @@ def main(request_path, preparation_path, output):
             seed_method=config.get('seed_method', 'direct'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
+        driver.constants = dict(preparation['generation'].get('fixed_pois') or {})
         release_compilation_cache()
         driver.compile()
         begin = time.perf_counter()

@@ -119,7 +119,7 @@ def test_minimizer_tolerance_reaches_the_request(name):
     ('limits', '--X-rtd UNKNOWN_CHANGE=1', 'Unsupported AsymptoticLimits runtime definition'),
     ('impact', '--X-rtd MINIMIZER_multiMin_maskChannels=1', 'Unsupported MultiDimFit runtime definition'),
     ('limits', '--X-rtd MINIMIZER_skipDiscreteIterations --discrete-policy profile', 'skipDiscreteIterations'),
-    ('impact', '--floatOtherPOIs 0', '--floatOtherPOIs 0'), ('grid', '--floatOtherPOIs 2', '--floatOtherPOIs'),
+    ('grid', '--floatOtherPOIs 2', '--floatOtherPOIs'),
     ('singles', '--saveInactivePOI 2', '--saveInactivePOI'),
     ('limits', '--freezeParameters rgx{prop(}', '--freezeParameters'),
     ('grid', '--freezeParameters kl,rgx{prop_bin', '--freezeParameters'),
@@ -233,6 +233,16 @@ def test_float_other_pois_and_save_inactive_poi_defaults_as_combine(name, given,
     assert (config['float_other_pois'], config['save_inactive_poi']) == expected
     batch = parse('-M MultiDimFit ws.root --algo batch-impacts -t -1 --redefineSignalPOIs r --setParameters r=1')
     assert batch['float_other_pois'] and batch['save_inactive_poi']
+
+
+@pytest.mark.parametrize('command, fixed', [
+    ('--algo impact -P lumi', []), ('--algo impact -P lumi --floatOtherPOIs 0', ['r']),
+    ('--algo batch-impacts -P lumi,bkg --floatOtherPOIs 0', ['r']),
+    # Without -P batch-impacts takes the POI, and singles has it in -P: nothing is fixed.
+    ('--algo batch-impacts --floatOtherPOIs 0', []), ('--algo singles --floatOtherPOIs 0', [])])
+def test_float_other_pois_0_fixes_the_pois_not_in_p(command, fixed):
+    config = parse(f'-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 {command}')
+    assert config['fixed_pois'] == fixed
 
 
 def edm_tolerances(monkeypatch, counting_path, **tolerance):

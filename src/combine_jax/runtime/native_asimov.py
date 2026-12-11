@@ -115,6 +115,16 @@ def assignment_targets(name, variables, categories):
     raise ValueError('Unknown assigned parameter '+name)
 
 
+def fix_pois(ws, names):
+    """--floatOtherPOIs 0: these POIs stay constant at their current values in every fit; returns them."""
+    values = {}
+    for name in names:
+        variable = ws.var(name)
+        variable.setConstant(True)
+        values[name] = float(variable.getVal())
+    return values
+
+
 def discrete_snapshot(workspace):
     """Export native stored penalties and active names, without fitting data.
 
@@ -320,6 +330,7 @@ def generate(request_path, directory):
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
     poi.setVal(signal_strength); poi.setConstant(False)
+    fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
     nll0 = None
     removed_bounds = {}
     if multidim:
@@ -365,7 +376,7 @@ def generate(request_path, directory):
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen),
+        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
         root_version=R.gROOT.GetVersion(), combine_version=version,

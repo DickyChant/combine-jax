@@ -343,10 +343,10 @@ Migrad's steps from Migrad's seed (at the start of the global fit, at the global
 conditional fits). Discrete fits take BFGS steps.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
-`batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so
-there they change nothing. The impacts float the POI in every fit, which is
-`--floatOtherPOIs 1`; `--floatOtherPOIs 0` (the POI fixed, also in the global fit)
-stops. `--saveInactivePOI 0` leaves the POI's branch out of a nuisance's impact tree.
+`batch-impacts`) and to 0 otherwise. With `--floatOtherPOIs 0` the POIs not in `-P` are
+constant at their current values in every fit, the global fit included (an impact's POI
+then stays at its `--setParameters` value). `--saveInactivePOI 0` leaves the POI's branch
+out of a nuisance's impact tree.
 
 MultiDimFit fits start from Migrad's seed metric diag(1/g2), where g2 is the central
 second difference of the NLL along each free parameter. Taken directly (the default,
