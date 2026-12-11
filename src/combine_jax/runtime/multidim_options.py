@@ -76,6 +76,9 @@ def add_multidim_command(commands):
     parser.add_argument('--saveNLL', action='store_true')
     parser.add_argument('--saveWorkspace', action='store_true',
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
+    parser.add_argument('--saveFitResult', action='store_true',
+                        help='Write RooFitResult fit_mdf (the global fit and its Hesse covariance from the exact '
+                             'Hessian) in multidimfit<name>.root, as Combine does')
     add_runtime_definitions(parser)
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
     add_minimizer(parser)
@@ -287,7 +290,7 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
-        save_workspace=args.saveWorkspace, impact_method=args.impact_method, impact_method_default=impact_method_default,
+        save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult, impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         seed_method=args.seed_method,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))

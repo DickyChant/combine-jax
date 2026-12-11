@@ -34,6 +34,32 @@ def resolve_impact_method(driver, config):
     return method, None
 
 
+def save_fit_result(driver, path):
+    """--saveFitResult: the global fit's floating values and Hesse covariance for RooFitResult fit_mdf.
+
+    The covariance is the inverse exact Hessian at the global minimum (covariance quality 3, Minuit's
+    "full, accurate"). A Hessian with nonpositive eigenvalues gives the saddle-free covariance (their
+    absolute values), recorded as quality 2, Minuit's "forced positive definite". Parameters frozen
+    in the fit are the constant parameters.
+    """
+    import jax
+    import numpy as np
+    curvature = driver.global_covariance(saddle_free=True)
+    free = np.asarray(jax.device_get(curvature['free']))
+    point = np.asarray(jax.device_get(driver.global_point))
+    covariance = np.asarray(jax.device_get(curvature['covariance']), dtype=np.float64)
+    constant = np.setdiff1d(np.arange(len(driver.names)), free)
+    record = next(r for r in reversed(driver.records) if r.get('kind') == 'global')
+    edm = record.get('hessian_edm')
+    if edm is None or not np.isfinite(edm):
+        edm = record.get('corrected_estimated_edm', float('nan'))
+    np.savez(path, names=np.array([driver.names[i] for i in free]), values=point[free], covariance=covariance,
+             constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant])
+    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(free)),
+                covariance_quality=2 if curvature['saddle_free'] else 3, nll=float(driver.global_value),
+                edm=float(edm), curvature_status=(driver.curvature_record or {}).get('covariance_status'))
+
+
 def with_global_restarts(driver, run, pois, report, save=lambda: None, max_restarts=MAX_GLOBAL_RESTARTS):
     """``run()``, refitting globally whenever a conditional fit goes below the global fit.
 
@@ -207,6 +233,9 @@ def main(request_path, preparation_path, output):
         with_global_restarts(driver, run_method,
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
                              report, save)
+        if config.get('save_fit_result'):
+            report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'))
+            save()
         # Fits abandoned by an unresolved interval side (reported at the range edge, as Combine's
         # robust search does) are listed, not counted as a failed run.
         unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})

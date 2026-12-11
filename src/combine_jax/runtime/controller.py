@@ -344,6 +344,17 @@ def run_limits(args, *, method='AsymptoticLimits'):
             else:
                 writer(output,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
             checksum = sha(output)
+        if multidim and config.get('save_fit_result'):
+            # Combine's multidimfit<name>.root, beside the output (inside it for batch-impacts),
+            # assembled in the workdir so a failed write never leaves a partial file.
+            target = (output if output.is_dir() else output.parent)/('multidimfit'+args.name+'.root')
+            staged = workdir/target.name
+            run('save_fit_result',*launcher.native(launcher.native_script('native_fit_result.py',
+                str(workdir/'native/generation.json'),str(workdir/'fit.json'),str(staged),
+                str(workdir/'fit_result.json')),environment))
+            report['saved_fit_result'] = dict(json.loads((workdir/'fit_result.json').read_text()),file=str(target))
+            shutil.move(staged,target)
+            report['saved_fit_result']['sha256'] = sha(target)
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
                 for n in ('device_check','text2workspace',native_stage,'import') if n in report['stages']),
