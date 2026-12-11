@@ -189,11 +189,15 @@ def test_freeze_targets_as_combine():
     assert freeze_targets('rgx{.*}', variables, nuisances) == nuisances  # nuisance parameters only
     assert freeze_targets('rgx{kl}', variables, nuisances) == []  # matching none freezes none
     assert freeze_targets('var{k.}', variables, nuisances) == ['kl']  # any variable
-    with pytest.raises(ValueError, match='RooCategory pdf_index'):
-        freeze_targets('var{pdf_.*}', variables, nuisances, ['pdf_index'])
+    # RooCategory indices freeze by name or var{}; rgx{} reads the nuisance parameters only, as Combine.
+    categories = ['pdf_index', 'pdfindex_cat1']
+    assert freeze_targets('var{pdf_.*}', variables, nuisances, categories) == ['pdf_index']
+    assert freeze_targets('pdfindex_cat1', variables, nuisances, categories) == ['pdfindex_cat1']
+    assert freeze_targets('rgx{pdf.*}', variables, nuisances, categories) == []
+    assert freeze_targets('allConstrainedNuisances', variables, nuisances, categories) == nuisances
     assert freeze_targets('lumi*', variables, nuisances) == ['lumi', 'lumi_13TeV']  # plain names: fnmatch
     with pytest.raises(ValueError, match='matches no variable: missing'):
-        freeze_targets('missing', variables, nuisances)
+        freeze_targets('missing', variables, nuisances, categories)
 
 
 def test_set_parameters_rgx_as_combine():

@@ -50,26 +50,52 @@ def regex(text, prefix='rgx'):
 def freeze_targets(pattern, variables, nuisances, categories=()):
     """The names one --freezeParameters entry freezes, as Combine.cc's parseRegex.
 
-    rgx{regex}: the ModelConfig nuisance parameters it matches in full (after
-    --redefineSignalPOIs). var{regex}: the workspace RooRealVars it matches in
-    full; a RooCategory match stops, as freezing an index is not implemented.
-    An expression matching nothing freezes nothing, as in Combine. Any other
-    entry is an fnmatch pattern over the RooRealVars that must match one
-    (Combine reads it literally and only warns when it is missing).
+    allConstrainedNuisances: the ModelConfig nuisance parameters (after
+    --redefineSignalPOIs). rgx{regex}: those it matches in full. var{regex}:
+    the workspace RooRealVars and RooCategory indices it matches in full. An
+    expression matching nothing freezes nothing, as in Combine. Any other entry
+    is an fnmatch pattern over the RooRealVars and RooCategory indices that
+    must match one (Combine reads it literally and only warns when it is missing).
     """
+    if pattern == 'allConstrainedNuisances':
+        return list(nuisances)
     expression = regex(pattern)
     if expression:
         return [name for name in nuisances if expression.fullmatch(name)]
+    names = list(variables)+list(categories)
     expression = regex(pattern, 'var')
     if expression:
-        indices = [name for name in categories if expression.fullmatch(name)]
-        if indices:
-            raise ValueError(pattern+' matches RooCategory '+indices[0]+'; freezing an index is not implemented')
-        return [name for name in variables if expression.fullmatch(name)]
-    found = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
+        return [name for name in names if expression.fullmatch(name)]
+    found = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
     if not found:
         raise ValueError('Freeze pattern matches no variable: '+pattern)
     return found
+
+
+def freeze_parameters(ws, config, nuisances, pois):
+    """Set constant what --freezeParameters, --freezeNuisanceGroups and --freezeWithAttributes name.
+
+    RooRealVars and RooCategory indices, as Combine's utils::setAllConstant: a
+    frozen RooMultiPdf index keeps its value (--setParameters or the
+    workspace's) and is not profiled. Returns the frozen names.
+    """
+    variables = {v.GetName(): v for v in ws.allVars()}
+    categories = [c.GetName() for c in ws.allCats()]
+    frozen = set()
+    for pattern in config['freeze']:
+        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
+    for group in config['freeze_groups']:
+        members = ws.set('group_'+group)
+        if not members:
+            raise ValueError('Unknown nuisance group '+group)
+        frozen.update(v.GetName() for v in members)
+    for attribute in config.get('freeze_attributes', []):
+        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
+    if set(pois) & frozen:
+        raise ValueError('Cannot freeze a requested POI')
+    for name in frozen:
+        (variables[name] if name in variables else ws.cat(name)).setConstant(True)
+    return frozen
 
 
 def assignment_targets(name, variables, categories):
@@ -233,21 +259,8 @@ def generate(request_path, directory):
             if not variable.getMin() <= value <= variable.getMax():
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
-    frozen = set()
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    for pattern in config['freeze']:
-        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
-    for group in config['freeze_groups']:
-        members = ws.set('group_'+group)
-        if not members:
-            raise ValueError('Unknown nuisance group '+group)
-        frozen.update(v.GetName() for v in members)
-    for attribute in config.get('freeze_attributes', []):
-        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
-    if set(requested_pois) & frozen:
-        raise ValueError('Cannot freeze a requested POI')
-    for name in frozen:
-        variables[name].setConstant(True)
+    frozen = freeze_parameters(ws, config, nuisances, requested_pois)
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)

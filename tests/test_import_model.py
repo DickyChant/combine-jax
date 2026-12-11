@@ -27,6 +27,7 @@ def import_stage(tmp_path, workspace, **change):
                   dataset=dict(name='data_obs', kind='observed', analysis='synthetic'),
                   discrete_policy='profile', discrete_profile_mode='independent', optimize_bounds=True)
     config.update(change)
+    tmp_path.mkdir(parents=True, exist_ok=True)
     generation = dict(status='selected_native_v10_dataset', config=config, workspace=str(workspace),
                       workspace_sha256=digest(workspace), source_workspace_sha256=digest(workspace),
                       dataset=dataset, signal_strength=1., root_version='6.40.00', combine_version='11.0.0',
@@ -47,3 +48,42 @@ def test_save_workspace_stops_on_profiled_indices_at_import(multipdf_path, tmp_p
     # profiled; the importer does, and stops before any fit.
     code, output, _ = import_stage(tmp_path, multipdf_path, save_workspace=True)
     assert code and '--saveWorkspace does not yet record profiled RooMultiPdf choices' in output
+
+
+@pytest.mark.parametrize('pattern', ['pdf_index', 'var{pdf_.*}'])
+def test_a_frozen_index_keeps_its_value_and_is_not_profiled(multipdf_path, tmp_path, pattern):  # noqa: F811
+    from combine_jax.root_io import load_root
+    from combine_jax.runtime.native_asimov import discrete_snapshot, freeze_parameters
+    from combine_jax.tensor.model import from_workspace
+    R = load_root()
+    handle = R.TFile.Open(str(multipdf_path))
+    ws = handle.Get('w')
+    ws.cat('pdf_index').setIndex(1)  # as --setParameters pdf_index=1 does before freezing
+    nuisances = [v.GetName() for v in ws.obj('ModelConfig').GetNuisanceParameters()]
+    config = dict(freeze=[pattern], freeze_groups=[])
+    assert freeze_parameters(ws, config, nuisances, ['r']) == {'pdf_index'}
+    path = tmp_path/'frozen.root'
+    ws.writeToFile(str(path))
+    handle.Close()
+    # The native stage writes the workspace; the importer reads the frozen index back.
+    with open_workspace(path) as w:
+        assert w.cat('pdf_index').isConstant() and w.cat('pdf_index').getIndex() == 1
+        (native,) = discrete_snapshot(w).values()
+        assert native['category_constant'] and native['initial_index'] == 1
+        model = from_workspace(w, fit_policy='combine_v11_default', discrete_policy='profile')
+    assert 'discrete_profile' not in model.metadata
+    (choice,) = model.metadata['provenance']['discrete_choices'].values()
+    assert choice['index'] == 1 and not choice.get('profiled')
+    names = model.metadata['parameter_names']
+    assert 'multi_c1' in names and 'multi_slope' not in names
+    # Nothing is profiled, so the importer stage takes it, also with --saveWorkspace.
+    code, output, preparation = import_stage(tmp_path/'stage', path, save_workspace=True)
+    assert code == 0, output[-2000:]
+    assert preparation['parameters'] == len(names)
+
+
+def test_a_poi_cannot_be_frozen(multipdf_path):  # noqa: F811
+    from combine_jax.runtime.native_asimov import freeze_parameters
+    with open_workspace(multipdf_path) as w:
+        with pytest.raises(ValueError, match='Cannot freeze a requested POI'):
+            freeze_parameters(w, dict(freeze=['var{r|lumi}'], freeze_groups=[]), [], ['r'])

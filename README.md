@@ -27,7 +27,8 @@ with `-d/--datacard`, or a text datacard in its place (converted first by the na
 `text2workspace.py`, as Combine does: `-m`, `--for-fits` for MultiDimFit, `-v` above 1
 as `--verbose v-1`, then the `--text2workspace` options), `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
 `--setParameters` (also `rgx{regex}=value`), `--setParameterRanges`, `--freezeParameters`
-(also `rgx{regex}` and `var{regex}`), `--freezeNuisanceGroups`, `--freezeWithAttributes`,
+(also `rgx{regex}`, `var{regex}`, `allConstrainedNuisances` and RooMultiPdf indices, which then keep
+their value and are not profiled), `--freezeNuisanceGroups`, `--freezeWithAttributes`,
 `-t -1` (written as `iToy` -1), `-D/--dataset`,
 `--snapshotName`, `--points`, `--gridPoints`, `--alignEdges`
 (default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
