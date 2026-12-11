@@ -298,12 +298,14 @@ def test_impact_method_options():
     for extra, message in [(['--jax-discrete-mode', 'native-batched', '--discrete-policy', 'fixed'],
                             'requires --discrete-policy profile'),
                            (discrete+['--X-rtd', 'MINIMIZER_skipDiscreteIterations'], 'keeps the RooMultiPdf choices fixed'),
-                           (discrete+['--X-rtd', 'MINIMIZER_multiMin_maskChannels=1'], 'Unsupported'),
-                           (discrete+['--jax-static-memory-limit-gib', '12', '--backend', 'cpu'], 'requires --backend gpu')]:
+                           (discrete+['--X-rtd', 'MINIMIZER_multiMin_maskChannels=1'], 'Unsupported')]:
         with pytest.raises(ValueError, match=message):
             request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi']+extra))
     with pytest.raises(SystemExit):
         parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '17'])
+    # Up to 16 GiB on CPU too: the RooMultiPdf couplings cards compile 8.1-8.6 GiB executables there.
+    config = request(parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '12', '--backend', 'cpu']))
+    assert config['static_guard_gib'] == 12. and config['backend'] == 'cpu'
     config = request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--impact-method', 'profile']))
     assert config['impact_method'] == 'profile' and not config['impact_method_default']
     assert request(parser.parse_args(base+['--algo', 'impact', '-P', 'lumi', '--backend', 'cpu']))['impact_batch'] == 1

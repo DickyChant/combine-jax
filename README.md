@@ -286,7 +286,8 @@ generation's own settings; other values stop.
 `MINIMIZER_MaxCalls`, `MINIMIZER_analytic`, `FAST_VERTICAL_MORPH`,
 `SIMNLL_GROUPCONSTRAINTS` and `CACHINGPDF_NOCLONE` have no combine-jax counterpart: they
 apply to the native stage only, and are recorded. Large models can raise the
-compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, GPU only).
+compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, on CPU and GPU, in
+MultiDimFit and AsymptoticLimits; the host RSS guard `--host-memory-limit-gib` still applies).
 Hesse and batched impacts both start from the global covariance, an exact AD Hessian
 built column by column; `--jax-hessian-batch` sets how many columns are computed
 together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes

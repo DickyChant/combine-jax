@@ -58,8 +58,8 @@ class LimitProfiler(ProfileCompiler):
             raise ValueError('seed_method must be compressed or direct')
         if type(seed_batch_size) is not int or seed_batch_size < 1:
             raise ValueError('Seed batch size must be a positive integer')
-        if not 0 < compiler_memory_limit_gib <= 8:
-            raise ValueError('The expected-limit static guard must not exceed 8 GiB')
+        if not 0 < compiler_memory_limit_gib <= 16:
+            raise ValueError('The expected-limit static guard must not exceed 16 GiB')
         if (not compile_kinds or len(set(compile_kinds)) != len(compile_kinds)
                 or set(compile_kinds) - {'global', 'conditional', 'unprofiled'}):
             raise ValueError('Select distinct global, conditional or unprofiled executables')

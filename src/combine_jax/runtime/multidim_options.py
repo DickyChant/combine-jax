@@ -1,9 +1,10 @@
 """Strict, explicit MultiDimFit command configuration: generated Asimov or a selected dataset."""
-import argparse
 import math
 from pathlib import Path
 
-from .options import assignments, ranges, add_host_memory_option, host_memory_limit_gib
+# static_memory_limit_gib and add_static_memory_option are shared with AsymptoticLimits; kept importable from here.
+from .options import (assignments, ranges, add_host_memory_option, host_memory_limit_gib,  # noqa: F401
+                      add_static_memory_option, static_memory_limit_gib)
 # Shared with AsymptoticLimits; kept importable from here.
 from .combine_args import DISCRETE_DEFINITIONS, NATIVE_DEFINITIONS, split_runtime_definitions  # noqa: F401
 from ..progress_display import add_progress_options, progress_every
@@ -19,20 +20,6 @@ IMPACT_ALGOS = ('impact', 'batch-impacts')
 def dataset_kind(name):
     """Selected datasets count as observed unless named as an Asimov toy (toys/toy_asimov)."""
     return 'asimov' if 'asimov' in name.lower() else 'observed'
-
-
-def static_memory_limit_gib(value):
-    value = float(value)
-    if not math.isfinite(value) or not 0 < value <= 16:
-        raise argparse.ArgumentTypeError('must be positive and at most 16 GiB')
-    return value
-
-
-def add_static_memory_option(parser):
-    parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
-                        type=static_memory_limit_gib, default=8.,
-                        help='XLA compiler memory guard per executable in GiB (default 8, at most 16; '
-                             'above 8 needs --backend gpu)')
 
 
 def add_multidim_command(commands):
@@ -198,8 +185,6 @@ def request(args):
     discrete_mode = args.jax_discrete_mode.replace('-', '_')
     if discrete_mode != 'independent' and args.discrete_policy != 'profile':
         raise ValueError('--jax-discrete-mode '+args.jax_discrete_mode+' requires --discrete-policy profile')
-    if args.static_memory_limit_gib > 8 and args.backend != 'gpu':
-        raise ValueError('--jax-static-memory-limit-gib above 8 requires --backend gpu')
     if not all(pois) or len(set(pois)) != len(pois):
         raise ValueError('Distinct nonempty POIs required')
     if selection is None and any(assigned_value(values, poi) is None for poi in pois):

@@ -51,7 +51,7 @@ def main(request_path, preparation_path, output):
     report = dict(provenance(), status='running', config=config, preparation=preparation,
         devices=[dict(platform=d.platform,kind=d.device_kind) for d in devices],
         versions={name:version(name) for name in ('jax','jaxlib','numpy','scipy')},
-        profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=8.)
+        profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'])
     if config['backend'] == 'gpu':
         report['versions']['jax-cuda12-plugin'] = version('jax-cuda12-plugin')
     monitor = Resources(config['backend']=='gpu', output,

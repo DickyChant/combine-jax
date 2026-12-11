@@ -1,4 +1,5 @@
 """Strict Combine-style configuration for the expected-only public entrypoint."""
+import argparse
 import math
 
 from ..progress_display import add_progress_options, progress_every
@@ -14,7 +15,22 @@ def host_memory_limit_gib(value):
 
 def add_host_memory_option(parser):
     parser.add_argument('--host-memory-limit-gib', type=host_memory_limit_gib, default=11.,
-        help='Host RSS guard in GiB (default: 11); independent of the 8 GiB compiler guard')
+        help='Host RSS guard in GiB (default: 11); independent of the compiler guard '
+             '(--jax-static-memory-limit-gib)')
+
+
+def static_memory_limit_gib(value):
+    value = float(value)
+    if not math.isfinite(value) or not 0 < value <= 16:
+        raise argparse.ArgumentTypeError('must be positive and at most 16 GiB')
+    return value
+
+
+def add_static_memory_option(parser):
+    parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
+                        type=static_memory_limit_gib, default=8.,
+                        help='XLA compiler memory guard per executable in GiB (default 8, at most 16, on '
+                             'either backend; the host RSS guard still applies)')
 
 
 def assignments(text):
@@ -78,6 +94,7 @@ def add_limits_command(commands):
                             'its fit methods only')
     extra = non_native(parser)
     add_host_memory_option(extra)
+    add_static_memory_option(extra)
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
@@ -131,7 +148,7 @@ def request(args):
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
         edm_validation=edm_validation(args), minimizer=args.minimizer, seed_method=args.seed_method,
         cpu_threads=getattr(args, 'threads', None),
-        template_convention='v10_density', float64=True, static_guard_gib=8.,
+        template_convention='v10_density', float64=True, static_guard_gib=args.static_memory_limit_gib,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         seed=args.seed, confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
         r_rel_accuracy=args.rRelAcc, progress_every=progress_every(args),
