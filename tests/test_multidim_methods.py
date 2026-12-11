@@ -195,9 +195,10 @@ def test_minimizer_strategy_picks_the_edm_check():
     # Default 1, as Combine: Minuit2 strategy 1's exact-Hessian check, with Migrad's steps.
     config = multidim_options.request(parser.parse_args(scan))
     assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (1, 'minuit', 'migrad')
-    # Discrete profiling's fits have no exact full-space Hessian: 0, the estimated EDM.
-    config = multidim_options.request(parser.parse_args(scan+['--discrete-policy', 'profile']))
-    assert (config['minimizer_strategy'], config['edm_validation']) == (0, 'estimated')
+    # Also with profiled RooMultiPdf indices, explicit or by default, as Combine.
+    for policy in ([], ['--discrete-policy', 'profile']):
+        config = multidim_options.request(parser.parse_args(scan+policy))
+        assert (config['minimizer_strategy'], config['edm_validation']) == (1, 'minuit')
     config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '0']))
     assert config['edm_validation'] == 'estimated'
     # 1: Minuit2 strategy 1, the exact Hessian while Dcovar > 0.05; 2: on every converged fit.
@@ -215,7 +216,7 @@ def test_minimizer_strategy_picks_the_edm_check():
         parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '3'])
     limits = ['limits', 'a.root', '--redefineSignalPOIs', 'r', '--run', 'blind']
     config = options.request(parser.parse_args(limits))
-    assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (0, 'estimated', 'bfgs')
+    assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (1, 'minuit', 'bfgs')
     for strategy, validation in (('0', 'estimated'), ('1', 'minuit'), ('2', 'exact_hessian')):
         config = options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', strategy,
                                                            '--jax-minimizer', 'migrad']))

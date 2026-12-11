@@ -128,7 +128,7 @@ def request(args):
                                resolve_strategy, split_runtime_definitions, threads_backend)
     resolve_input(args)
     threads_backend(args)
-    resolve_strategy(args, 0)
+    resolve_strategy(args, 1)  # Combine's default
     minimizer = minimizer_request(args)
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
     runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(

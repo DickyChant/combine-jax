@@ -187,10 +187,9 @@ def request(args):
     resolve_input(args)
     threads_backend(args)
     explicit_profile = args.discrete_policy == 'profile'
-    # Combine's strategy 1. Explicit discrete profiling defaults to 0: its fits take BFGS steps, whose
-    # Dcovar would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1
-    # or 2 checks the full continuous fits over their active parameters.
-    resolve_strategy(args, 0 if explicit_profile else 1)
+    # Combine's default strategy 1, also for profiled RooMultiPdf indices: the checks cover the full
+    # continuous fits over their active parameters.
+    resolve_strategy(args, 1)
     minimizer = minimizer_request(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)

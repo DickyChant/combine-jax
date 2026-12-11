@@ -38,8 +38,8 @@ AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine)
 `--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
-`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and, on
-MultiDimFit, Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
+`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
+Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
 
@@ -310,13 +310,13 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
   --output impacts.root
 ```
 
-`--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit defaults to 1, as
-Combine; with `--discrete-policy profile` it defaults to 0, as AsymptoticLimits does. Both
+`--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit and AsymptoticLimits
+default to 1, as Combine, also with profiled RooMultiPdf indices. Both
 methods implement 0, 1 and 2. In a discrete fit the checks cover the full continuous fit at the
 chosen RooMultiPdf indices, over its active parameters: the parameters of alternatives not
 chosen take identity rows in the checked Hessian, so MnPosDef sees only the coordinates that
 move the NLL. The short candidate fits that only rank the choices stay at 0. Discrete fits take
-BFGS steps, whose Dcovar calls for a Hessian after almost every fit, hence their default 0. With 0 a fit stops on
+BFGS steps, whose Dcovar calls for a Hessian after almost every fit: strategy 0 avoids that cost. With 0 a fit stops on
 the optimizer's estimated EDM and no Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
 strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite differences:
 only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
@@ -445,7 +445,7 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | Option | combine-jax |
 |---|---|
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
-| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; MultiDimFit's default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above; AsymptoticLimits and `--discrete-policy profile` default to 0 |
+| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; the default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
 | `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
