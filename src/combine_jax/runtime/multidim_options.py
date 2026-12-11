@@ -33,7 +33,9 @@ def add_multidim_command(commands):
                         help='Combine algorithms; none (default, as Combine) is the global fit only; '
                              'batch-impacts is non-native (many impacts in one job)')
     parser.add_argument('-P', '--parameters', action='append', default=[],
-                        help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact, '
+                        help='Parameters to scan or fit: the POIs for grid (default all; a subset is scanned '
+                             'with the other POIs profiled or, with --floatOtherPOIs 0, fixed) and singles, '
+                             'the nuisance for impact, '
                              'the parameters for batch-impacts (default: the POI and every floating '
                              'parameter but the shape parameters of profiled RooMultiPdf alternatives, '
                              'which the JSON report lists). Comma-separated; may be repeated, as in Combine')
@@ -205,17 +207,17 @@ def request(args):
     names = [name for text in args.parameters for name in text.split(',')]
     if not all(names):
         raise ValueError('Empty -P parameter name')
-    if args.algo == 'grid':
-        if names and names != pois:
-            raise ValueError('-P must name the --redefineSignalPOIs for a grid; scanning a subset is not supported')
-        points = grid_points(pois, bounds, grid_counts(args, pois), args.firstPoint, args.lastPoint,
-                             align_edges=bool(args.alignEdges))
+    scanned = []
+    if args.algo in ('grid', 'none'):
+        # -P names the POIs to scan (all by default); MultiDimFit::runSpecific floats the others with
+        # --floatOtherPOIs 1 and fixes them with 0. --algo none, Combine's default, is the global fit,
+        # written as the best-fit row, and nothing else.
+        scanned = names or list(pois)
+        if len(set(scanned)) != len(scanned) or not set(scanned) <= set(pois):
+            raise ValueError(f'-P must name distinct POIs of --redefineSignalPOIs for --algo {args.algo}')
+        points = (grid_points(scanned, bounds, grid_counts(args, scanned), args.firstPoint, args.lastPoint,
+                              align_edges=bool(args.alignEdges)) if args.algo == 'grid' else [])
         parameters = []
-    elif args.algo == 'none':
-        # Combine's default: the global fit, written as the best-fit row, and nothing else.
-        if names and names != pois:
-            raise ValueError('-P must name the --redefineSignalPOIs for --algo none')
-        points, parameters = [], []
     else:
         if len(pois) != 1:
             raise ValueError('Impacts and singles currently require one POI')
@@ -233,7 +235,7 @@ def request(args):
     save_inactive_poi = bool(impact if args.saveInactivePOI is None else args.saveInactivePOI)
     # MultiDimFit::runSpecific: with --floatOtherPOIs 0 the POIs not in -P are constant in every fit.
     # Without -P, batch-impacts takes the POI first.
-    listed = parameters if impact else names or pois
+    listed = scanned if args.algo in ('grid', 'none') else parameters
     fixed_pois = [] if float_other_pois or listed is None else [p for p in pois if p not in listed]
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
@@ -268,7 +270,8 @@ def request(args):
         raise ValueError('--impact-batch must be positive')
     config = dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
         workspace=str(args.workspace.resolve()), datacard=str(args.datacard.resolve()) if args.datacard else None,
-        mass=args.mass, parameters=values, ranges=bounds, points=points, impact_parameters=parameters,
+        mass=args.mass, parameters=values, ranges=bounds, points=points, scan_pois=scanned,
+        impact_parameters=parameters,
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected' if selection is None else 'selected', no_fit_asimov=selection is None,

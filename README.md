@@ -243,7 +243,10 @@ Use the parameter names from the actual workspace and ranges where the native
 likelihood is defined. Invalid points remain explicit failures. Two-dimensional grids take
 `--redefineSignalPOIs first,second` and one range per axis. As in Combine,
 `--points N` gives ceil(sqrt(N)) points per axis and `--gridPoints nx,ny` sets them
-separately; `--firstPoint` / `--lastPoint` partition the grid. Each conditional fit starts from the saved global
+separately; `--firstPoint` / `--lastPoint` partition the grid. `-P` may name a subset of the POIs, as
+in Combine (`-P cH --redefineSignalPOIs cH,r_gghh --floatOtherPOIs 1`): the grid runs over it, and
+the other POIs are profiled at each point (`--floatOtherPOIs 1`) or fixed (0, the grid default);
+`--saveInactivePOI 1` writes them. Each conditional fit starts from the saved global
 minimum. Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
 map.

@@ -81,3 +81,31 @@ def test_batch_impacts_without_p_skip_the_alternative_shape_parameters(multipdf_
     skipped = {s['parameter'] for s in fit['impact_parameters_skipped']}
     assert skipped == {'multi_slope', 'multi_c1', 'multi_c2'} and not skipped & set(fit['impact_parameters'])
     assert fit['impact_results'].keys() == set(fit['impact_parameters'])
+
+
+@pytest.fixture(scope='module')
+def two_pois_path(tmp_path_factory):
+    """The counting card with a background rate parameter, a second POI for --redefineSignalPOIs r,bscale."""
+    directory = tmp_path_factory.mktemp('two_pois')
+    card = (Path(__file__).parent/'cards'/'counting.txt').read_text()+'bscale rateParam * background 1 [0.5,1.5]\n'
+    (directory/'card.txt').write_text(card)
+    subprocess.run(['text2workspace.py', 'card.txt', '-o', 'workspace.root'], cwd=directory, check=True,
+                   capture_output=True)
+    return directory/'workspace.root'
+
+
+@pytest.mark.parametrize('float_other', ['0', '1'])
+def test_a_grid_over_a_subset_of_the_pois(two_pois_path, tmp_path, float_other):
+    config, fit = stages(tmp_path, two_pois_path, '--redefineSignalPOIs', 'r,bscale', '-P', 'r', '--algo', 'grid',
+                         '--points', '4', '--setParameterRanges', 'r=0,2', '--setParameters', 'r=1,bscale=1.1',
+                         '--floatOtherPOIs', float_other, '--saveInactivePOI', '1')
+    assert config['scan_pois'] == ['r'] and fit['status'] == 'complete'
+    rows = fit['rows']
+    assert [row['parameters']['r'] for row in rows[1:]] == [.25, .75, 1.25, 1.75]
+    assert min(row['deltaNLL'] for row in rows) > -1e-6 and rows[0]['deltaNLL'] == 0.
+    bscale = [row['parameters']['bscale'] for row in rows]
+    if float_other == '1':
+        # Profiled at every point: the conditional fits move it.
+        assert len(set(bscale)) == len(rows) and 'bscale' in fit['global_values']
+    else:
+        assert bscale == [1.1]*len(rows) and 'bscale' not in fit['global_values']

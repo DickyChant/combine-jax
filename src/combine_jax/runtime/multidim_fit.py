@@ -152,7 +152,9 @@ def main(request_path, preparation_path, output):
     driver = None
     try:
         method = config.get('impact_method', 'profile')
-        groups = ([tuple(config['pois'])] if config['algo'] == 'grid'
+        # The POIs -P names for grid and none (all by default); the others float or are constant.
+        scanned = config.get('scan_pois') or config['pois']
+        groups = ([tuple(scanned)] if config['algo'] == 'grid'
                   else [(n,) for n in config['impact_parameters'] or ()])
         if config['algo'] != 'grid' and method != 'profile':
             # Batched lanes and Hesse need no conditional executable; a failed
@@ -181,7 +183,9 @@ def main(request_path, preparation_path, output):
         def run_method():
             if config['algo'] in ('none', 'grid'):
                 # --algo none has no points: the best-fit row only, as Combine writes it.
-                report['rows'] = scan(driver, config['pois'], config['points'], nll0=nll0)
+                # --saveInactivePOI 1 writes the POIs not scanned at each fit.
+                saved = [p for p in config['pois'] if p not in scanned] if config.get('save_inactive_poi') else []
+                report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved)
                 return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:

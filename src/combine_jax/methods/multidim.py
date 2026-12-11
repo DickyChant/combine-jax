@@ -53,15 +53,17 @@ def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
         for index in range(first, last+1)]
 
 
-def scan(driver, pois, points, *, nll0):
-    """Standard best-fit and grid rows; never silently clip a negative deltaNLL."""
+def scan(driver, pois, points, *, nll0, saved=()):
+    """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
+
+    ``pois`` are the scanned POIs. Every row also writes the parameters
+    ``saved`` (e.g. the POIs not scanned, --saveInactivePOI) at its own fit.
+    """
     if driver.global_point is None:
         driver.global_minimum()
-    indices = [driver.names.index(n) for n in pois]
-    minimum = np.asarray(driver.global_point)[indices]
     baseline = driver.global_value
     common = dict(nll0=float(nll0), nll=baseline-driver.initial_nll)
-    rows = [dict(parameters=dict(zip(pois, map(float, minimum), strict=True)),
+    rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
                  deltaNLL=0., quantile=-1., **common)]
     for point in points:
         if set(point) != set(pois):
@@ -70,7 +72,7 @@ def scan(driver, pois, points, *, nll0):
         delta = record['value']-baseline
         if delta < -BELOW_GLOBAL_TOLERANCE:
             raise BelowGlobalMinimum(record, values)
-        rows.append(dict(parameters=dict(point), deltaNLL=delta,
+        rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
                          quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common))
     return rows
 

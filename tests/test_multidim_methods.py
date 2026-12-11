@@ -141,10 +141,19 @@ def test_multidim_cli_takes_combine_argument_names():
     with pytest.raises(ValueError, match='Give the workspace once'):
         request(parser.parse_args(['multidim', 'a.root', '-d', 'b.root', '--redefineSignalPOIs', 'r',
             '--algo', 'singles', '-t', '-1', '--setParameters', 'r=1']))
-    with pytest.raises(ValueError, match='-P must name'):
-        request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-P', 'r',
-            '--algo', 'grid', '--points', '4', '--setParameterRanges', 'r=0,1:s=0,1',
-            '-t', '-1', '--setParameters', 'r=1,s=1']))
+    # -P a subset: the grid scans it, the other POIs are fixed (--floatOtherPOIs 0, grid's default) or float.
+    subset = ['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '--algo', 'grid', '--points', '4',
+              '--setParameterRanges', 'r=0,4', '-t', '-1', '--setParameters', 'r=1,s=1']
+    config = request(parser.parse_args(subset+['-P', 'r']))
+    assert config['scan_pois'] == ['r'] and config['pois'] == ['r', 's'] and config['fixed_pois'] == ['s']
+    assert config['points'] == [{'r': .5}, {'r': 1.5}, {'r': 2.5}, {'r': 3.5}]
+    config = request(parser.parse_args(subset+['-P', 'r', '--floatOtherPOIs', '1']))
+    assert config['fixed_pois'] == [] and len(config['points']) == 4
+    assert request(parser.parse_args(subset+['--gridPoints', '3', '-P', 's', '--setParameterRanges',
+                                             'r=0,4:s=0,3']))['points'] == [{'s': .5}, {'s': 1.5}, {'s': 2.5}]
+    for bad in ('x', 'r,r'):
+        with pytest.raises(ValueError, match='-P must name'):
+            request(parser.parse_args(subset+['-P', bad]))
     config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r', '--algo', 'impact',
         '-P', 'lumi', '-t', '-1', '--setParameters', 'r=1', '--jax-channel-card', 'card.txt']))
     assert config['impact_parameters'] == ['lumi'] and config['datacard'].endswith('card.txt')
@@ -163,7 +172,11 @@ def test_algo_none_is_combines_default_global_fit():
         assert config['impact_method'] == 'profile'
     config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-t', '-1',
                                         '--setParameters', 'r=1,s=1']))
-    assert config['pois'] == ['r', 's'] and config['points'] == []
+    assert config['pois'] == ['r', 's'] and config['points'] == [] and config['fixed_pois'] == []
+    # -P r: the best fit of r, s fixed at 1 as --floatOtherPOIs 0 (Combine's default for none) asks.
+    config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-t', '-1',
+                                        '--setParameters', 'r=1,s=1', '-P', 'r']))
+    assert config['scan_pois'] == ['r'] and config['fixed_pois'] == ['s']
     with pytest.raises(ValueError, match='-P must name'):
         request(parser.parse_args(base+['-P', 'lumi']))
     for method in ('batched', 'hesse'):
