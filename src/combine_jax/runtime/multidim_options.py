@@ -65,6 +65,16 @@ def add_multidim_command(commands):
     parser.add_argument('--firstPoint', type=int, default=0)
     parser.add_argument('--lastPoint', type=int)
     parser.add_argument('--saveNLL', action='store_true')
+    parser.add_argument('--saveSpecifiedNuis', default='',
+                        help='Write these nuisance parameters at each fit, as Combine: comma-separated names and '
+                             'groups, or all (also allConstrainedNuisances) for every nuisance not frozen. '
+                             'grid and none')
+    parser.add_argument('--saveSpecifiedIndex', default='',
+                        help='Write these RooCategory indices at each fit (int branches), as Combine: the '
+                             'profiled RooMultiPdf choice, or the fixed value. grid and none')
+    parser.add_argument('--expectSignal', type=float,
+                        help='With -t -1: generate the Asimov at r = X, over --setParameters (as Combine, for a '
+                             'POI named r only; otherwise, or without -t, it changes nothing). The fits start there')
     parser.add_argument('--saveWorkspace', action='store_true',
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
     parser.add_argument('--saveFitResult', action='store_true',
@@ -200,7 +210,12 @@ def request(args):
         raise ValueError('--jax-discrete-mode '+args.jax_discrete_mode+' requires --discrete-policy profile')
     if not all(pois) or len(set(pois)) != len(pois):
         raise ValueError('Distinct nonempty POIs required')
-    if selection is None and any(assigned_value(values, poi) is None for poi in pois):
+    # Combine.cc: --expectSignal sets r for the toys only, and only a POI named r.
+    expect_signal = args.expectSignal if args.toys is not None and 'r' in pois else None
+    if expect_signal is not None and not math.isfinite(expect_signal):
+        raise ValueError('--expectSignal must be finite')
+    if selection is None and any(assigned_value(values, poi) is None and (poi != 'r' or expect_signal is None)
+                                 for poi in pois):
         raise ValueError('Explicit nominal Asimov --setParameters values required for every POI')
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
@@ -237,6 +252,9 @@ def request(args):
     # Without -P, batch-impacts takes the POI first.
     listed = scanned if args.algo in ('grid', 'none') else parameters
     fixed_pois = [] if float_other_pois or listed is None else [p for p in pois if p not in listed]
+    for option in ('saveSpecifiedNuis', 'saveSpecifiedIndex'):
+        if getattr(args, option) and args.algo not in ('grid', 'none'):
+            raise ValueError(f'--{option} is implemented for --algo none and grid')
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
     if args.saveWorkspace and explicit_profile:
@@ -275,7 +293,10 @@ def request(args):
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected' if selection is None else 'selected', no_fit_asimov=selection is None,
-        signal_strength=assigned_value(values, pois[0]), dataset=selection, snapshot=args.snapshotName,
+        signal_strength=expect_signal if expect_signal is not None and pois[0] == 'r' else assigned_value(
+            values, pois[0]), expect_signal=expect_signal, save_specified_nuisances=args.saveSpecifiedNuis,
+        save_specified_index=list(filter(None, args.saveSpecifiedIndex.split(','))),
+        dataset=selection, snapshot=args.snapshotName,
         toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi,
         fixed_pois=fixed_pois, **minimizer,
         freeze_attributes=list(filter(None, args.freezeWithAttributes.split(','))),

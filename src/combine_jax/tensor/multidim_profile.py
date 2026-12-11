@@ -229,6 +229,9 @@ class MultiDimProfiler(ProfileCompiler):
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
         self.discrete = 'discrete_profile' in model.metadata
+        # The RooCategory of each entry of the profiled index vectors (``global_indices``, records).
+        self.categories = ([c['name'] for c in model.metadata['discrete_profile']['categories']]
+                           if self.discrete else [])
         if edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown EDM validation policy')
         global_edm_validation = global_edm_validation or edm_validation

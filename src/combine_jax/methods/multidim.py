@@ -53,18 +53,23 @@ def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
         for index in range(first, last+1)]
 
 
-def scan(driver, pois, points, *, nll0, saved=()):
+def scan(driver, pois, points, *, nll0, saved=(), categories=()):
     """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
 
     ``pois`` are the scanned POIs. Every row also writes the parameters
-    ``saved`` (e.g. the POIs not scanned, --saveInactivePOI) at its own fit.
+    ``saved`` (--saveSpecifiedNuis, the POIs not scanned with --saveInactivePOI)
+    at its own fit, and the RooCategory indices ``categories``
+    (--saveSpecifiedIndex) as ``indices``.
     """
     if driver.global_point is None:
         driver.global_minimum()
     baseline = driver.global_value
     common = dict(nll0=float(nll0), nll=baseline-driver.initial_nll)
+
+    def indices(choices):
+        return dict(indices=category_values(driver, choices, categories)) if categories else {}
     rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
-                 deltaNLL=0., quantile=-1., **common)]
+                 deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices))]
     for point in points:
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
@@ -73,7 +78,8 @@ def scan(driver, pois, points, *, nll0, saved=()):
         if delta < -BELOW_GLOBAL_TOLERANCE:
             raise BelowGlobalMinimum(record, values)
         rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
-                         quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common))
+                         quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common,
+                         **indices(record.get('discrete_indices'))))
     return rows
 
 
@@ -170,6 +176,24 @@ def parameter_values(driver, point, names):
             values[n] = float(constants[n])
         else:
             raise ValueError('Not a model parameter: '+n)
+    return values
+
+
+def category_values(driver, choices, names):
+    """RooCategory indices ``names`` at a fit whose profiled choices are ``choices``
+    (ordered as ``driver.categories``); an index the model does not profile has
+    its value in ``driver.constants``."""
+    profiled = list(getattr(driver, 'categories', ()))
+    choices = [] if choices is None else np.asarray(choices).tolist()
+    constants = getattr(driver, 'constants', {})
+    values = {}
+    for n in names:
+        if n in profiled:
+            values[n] = int(choices[profiled.index(n)])
+        elif n in constants:
+            values[n] = int(constants[n])
+        else:
+            raise ValueError('Not a RooCategory of the model: '+n)
     return values
 
 

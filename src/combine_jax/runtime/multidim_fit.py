@@ -173,7 +173,10 @@ def main(request_path, preparation_path, output):
             seed_method=config.get('seed_method', 'direct'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
-        driver.constants = dict(preparation['generation'].get('fixed_pois') or {})
+        generation = preparation['generation']
+        # Start values of what rows name but the model does not fit (it holds them constant).
+        driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),
+                            **(generation.get('fixed_pois') or {})}
         release_compilation_cache()
         driver.compile()
         begin = time.perf_counter()
@@ -184,8 +187,11 @@ def main(request_path, preparation_path, output):
             if config['algo'] in ('none', 'grid'):
                 # --algo none has no points: the best-fit row only, as Combine writes it.
                 # --saveInactivePOI 1 writes the POIs not scanned at each fit.
-                saved = [p for p in config['pois'] if p not in scanned] if config.get('save_inactive_poi') else []
-                report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved)
+                saved = list(generation.get('saved_nuisances') or ())
+                if config.get('save_inactive_poi'):
+                    saved += [p for p in config['pois'] if p not in scanned]
+                report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved,
+                                      categories=list(generation.get('saved_indices') or ()))
                 return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:

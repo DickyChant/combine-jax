@@ -32,6 +32,9 @@ their value and are not profiled), `--freezeNuisanceGroups`, `--freezeWithAttrib
 `-t -1` (written as `iToy` -1), `-D/--dataset`,
 `--snapshotName`, `--points`, `--gridPoints`, `--alignEdges`
 (default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
+`--saveSpecifiedNuis` and `--saveSpecifiedIndex` (grid and none: the nuisances, or `all`, and the
+RooCategory indices at each point's fit), `--expectSignal` (with `-t -1`, the Asimov at r = X; on
+AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine),
 `--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and

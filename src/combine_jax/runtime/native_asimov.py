@@ -125,6 +125,48 @@ def fix_pois(ws, names):
     return values
 
 
+def saved_outputs(ws, config, nuisances, pois):
+    """--saveSpecifiedNuis and --saveSpecifiedIndex as MultiDimFit::initOnce, with start values.
+
+    'all' (or allConstrainedNuisances, Combine's --freezeParameters keyword for
+    the same set) names every ModelConfig nuisance parameter in ``nuisances``
+    (frozen ones are not: Combine removes them); otherwise each comma-separated
+    entry is a group (its group_<name> set) or a nuisance parameter, and a POI
+    is skipped. Returns ({nuisance: value}, {category: index}); the fit stage
+    writes the values of those its model does not fit.
+    """
+    text = config.get('save_specified_nuisances') or ''
+    if text in ('all', 'allConstrainedNuisances'):
+        names = list(nuisances)
+    else:
+        names = []
+        for token in filter(None, text.split(',')):
+            group = ws.set('group_'+token)
+            names += [v.GetName() for v in group] if group else [token]
+    values = {}
+    for name in names:
+        if name in pois or name in values:
+            continue
+        if name not in nuisances:
+            raise ValueError('Nuisance parameter '+name+' not in model.')
+        values[name] = float(ws.var(name).getVal())
+    indices = {}
+    for name in config.get('save_specified_index') or ():
+        category = ws.cat(name)
+        if not category:
+            raise ValueError(name+' not a RooCategory.')
+        indices[name] = int(category.getIndex())
+    return values, indices
+
+
+def apply_expect_signal(ws, value):
+    """--expectSignal X with -t -1: Combine.cc generates the Asimov at r = X, over --setParameters."""
+    r = ws.var('r')
+    if not r.getMin() <= value <= r.getMax():
+        raise ValueError('--expectSignal outside the range of r')
+    r.setVal(value)
+
+
 def discrete_snapshot(workspace):
     """Export native stored penalties and active names, without fitting data.
 
@@ -271,6 +313,8 @@ def generate(request_path, directory):
             variable.setVal(value)
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
     frozen = freeze_parameters(ws, config, nuisances, requested_pois)
+    if multidim and config.get('expect_signal') is not None:
+        apply_expect_signal(ws, config['expect_signal'])
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
@@ -331,6 +375,8 @@ def generate(request_path, directory):
             raise RuntimeError('Asimov workspace import failed')
     poi.setVal(signal_strength); poi.setConstant(False)
     fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
+    saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
+                                                   requested_pois)
     nll0 = None
     removed_bounds = {}
     if multidim:
@@ -377,6 +423,7 @@ def generate(request_path, directory):
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
         signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
+        saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
         root_version=R.gROOT.GetVersion(), combine_version=version,

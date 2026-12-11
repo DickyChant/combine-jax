@@ -75,6 +75,11 @@ def add_limits_command(commands):
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
                         help='-1 only: accepted and written as iToy -1. The pre-fit expected limits never read '
                              'the data, so the Asimov data set changes nothing')
+    parser.add_argument('--expectSignal', type=float,
+                        help='With -t -1 and a POI named r: recorded, as Combine generates that Asimov at r = X. '
+                             'The expected limits of --run blind and --run expected --noFitAsimov use the pre-fit '
+                             'background-only Asimov (AsymptoticLimits::asimovDataset), so X changes nothing; the '
+                             'limit on the r = X Asimov is the observed row, not implemented')
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
@@ -138,6 +143,9 @@ def request(args):
         raise ValueError('Output name must not contain a path')
     if args.rMax is not None and (not math.isfinite(args.rMax) or args.rMax <= 0):
         raise ValueError('rMax must be positive and finite')
+    expect_signal = args.expectSignal if args.toys is not None and args.poi == 'r' else None
+    if expect_signal is not None and not math.isfinite(expect_signal):
+        raise ValueError('--expectSignal must be finite')
     return dict(workspace=str(args.workspace.resolve()),
         datacard=str(args.datacard.resolve()) if args.datacard else None,
         poi=args.poi, mass=args.mass, parameters=assignments(args.setParameters),
@@ -145,6 +153,7 @@ def request(args):
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=[s for s in args.freezeNuisanceGroups.split(',') if s],
         r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
+        expect_signal=expect_signal,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
         edm_validation=edm_validation(args), minimizer=args.minimizer, seed_method=args.seed_method,

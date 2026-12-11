@@ -89,3 +89,28 @@ def test_a_poi_cannot_be_frozen(multipdf_path):  # noqa: F811
     with open_workspace(multipdf_path) as w:
         with pytest.raises(ValueError, match='Cannot freeze a requested POI'):
             freeze_parameters(w, dict(freeze=['var{r|lumi}'], freeze_groups=[]), [], ['r'])
+
+
+def test_saved_outputs_resolve_as_multidimfit_initonce(multipdf_path):  # noqa: F811
+    from combine_jax.runtime.native_asimov import apply_expect_signal, saved_outputs
+    with open_workspace(multipdf_path) as w:
+        nuisances = ['lumi', 'background_norm']
+        w.cat('pdf_index').setIndex(1)
+        for text in ('all', 'allConstrainedNuisances'):
+            assert saved_outputs(w, dict(save_specified_nuisances=text), nuisances, ['r'])[0] == dict(
+                lumi=0., background_norm=0.)
+        names, indices = saved_outputs(w, dict(save_specified_nuisances='background_norm,r',
+                                               save_specified_index=['pdf_index']), nuisances, ['r'])
+        assert names == dict(background_norm=0.) and indices == dict(pdf_index=1)
+        # Combine: a name that is not a nuisance (e.g. a frozen one) and an unknown category stop.
+        with pytest.raises(ValueError, match='Nuisance parameter multi_c1 not in model'):
+            saved_outputs(w, dict(save_specified_nuisances='multi_c1'), nuisances, ['r'])
+        with pytest.raises(ValueError, match='missing_index not a RooCategory'):
+            saved_outputs(w, dict(save_specified_index=['missing_index']), nuisances, ['r'])
+        assert saved_outputs(w, {}, nuisances, ['r']) == ({}, {})
+        # --expectSignal sets r for the Asimov generation, over --setParameters.
+        w.var('r').setVal(.3)
+        apply_expect_signal(w, 1.5)
+        assert w.var('r').getVal() == 1.5
+        with pytest.raises(ValueError, match='outside the range of r'):
+            apply_expect_signal(w, 1e9)

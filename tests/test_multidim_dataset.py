@@ -164,7 +164,8 @@ def test_hessian_column_batches_give_the_same_covariance(counting_path, monkeypa
 
 def test_hessian_batch_option(parse):
     base = ['--algo', 'batch-impacts', '-D', 'toys/toy_asimov']
-    assert parse(base+['--backend', 'gpu'])['hessian_batch'] == 16 and parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
+    assert parse(base+['--backend', 'gpu'])['hessian_batch'] == 16
+    assert parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
     # --backend auto (the default): set once the controller knows the device.
     assert parse(base)['hessian_batch'] is None and parse(base)['backend'] == 'auto'
     assert parse(base+['--jax-hessian-batch', '4'])['hessian_batch'] == 4

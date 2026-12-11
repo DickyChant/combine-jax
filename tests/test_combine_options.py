@@ -395,7 +395,8 @@ def test_resolve_backend_reads_jax_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(jax, 'devices', lambda: [SimpleNamespace(platform='gpu', device_kind='NVIDIA H100')])
     assert resolve_backend(tmp_path/'gpu.json') == 'gpu'
     # --threads is CPU only: it selects cpu under auto.
-    assert parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 --threads 2')['backend'] == 'cpu'
+    command = '-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 --threads 2'
+    assert parse(command)['backend'] == 'cpu'
     assert parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r')['backend'] == 'auto'
 
 
@@ -418,3 +419,29 @@ def test_limit_tree_itoy(tmp_path):
         write_limit_tree(tmp_path/f'{toy}.root', rows, toy=toy)
         with uproot.open(tmp_path/f'{toy}.root') as handle:
             assert np.all(handle['limit'].arrays(library='np')['iToy'] == toy)
+
+
+def test_save_specified_and_expect_signal_options():
+    base = '-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameterRanges r=0,2 '
+    config = parse(base+'--algo grid --setParameters r=1 --saveSpecifiedNuis all --saveSpecifiedIndex a,b')
+    assert config['save_specified_nuisances'] == 'all' and config['save_specified_index'] == ['a', 'b']
+    for algo in ('singles', 'impact -P lumi', 'batch-impacts'):
+        for option in ('--saveSpecifiedNuis lumi', '--saveSpecifiedIndex a'):
+            with pytest.raises(ValueError, match='implemented for --algo none and grid'):
+                parse(f'{base}--setParameters r=1 --algo {algo} {option}')
+    # --expectSignal: r's Asimov value with -t -1, over --setParameters, as Combine.cc.
+    config = parse(base+'--expectSignal 1.5')
+    assert config['expect_signal'] == 1.5 and config['signal_strength'] == 1.5
+    assert parse(base+'--expectSignal 1.5 --setParameters r=0.3')['signal_strength'] == 1.5
+    # Without -t, or without a POI named r, Combine ignores it; the other POIs still need values.
+    selected = parse('-M MultiDimFit ws.root -D toys/toy_asimov --redefineSignalPOIs r --expectSignal 1')
+    assert selected['expect_signal'] is None
+    with pytest.raises(ValueError, match='Explicit nominal'):
+        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
+    with pytest.raises(ValueError, match='Explicit nominal'):
+        parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    # AsymptoticLimits: recorded; the pre-fit expected limits use the background-only Asimov regardless.
+    limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind -t -1 --expectSignal 1')
+    assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.
+    limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind --expectSignal 1')
+    assert limits['expect_signal'] is None

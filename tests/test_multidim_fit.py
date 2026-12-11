@@ -18,7 +18,8 @@ from test_import_model import SOURCE, import_stage
 def native_stand_in(config, source, target):
     """The native stage's workspace changes, without Asimov generation; returns its generation fields."""
     from combine_jax.root_io import load_root
-    from combine_jax.runtime.native_asimov import assignment_targets, fix_pois, freeze_parameters
+    from combine_jax.runtime.native_asimov import (apply_expect_signal, assignment_targets, fix_pois,
+                                                   freeze_parameters, saved_outputs)
     R = load_root()
     handle = R.TFile.Open(str(source))
     ws = handle.Get('w')
@@ -35,11 +36,15 @@ def native_stand_in(config, source, target):
     nuisances = [v.GetName() for v in ws.obj('ModelConfig').GetNuisanceParameters()
                  if v.GetName() not in config['pois']]
     frozen = freeze_parameters(ws, config, nuisances, config['pois'])
+    if config['expect_signal'] is not None:
+        apply_expect_signal(ws, config['expect_signal'])
     fixed = fix_pois(ws, config['fixed_pois'])
+    saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
+                                                   config['pois'])
     ws.writeToFile(str(target))
     handle.Close()
-    return dict(frozen_parameters=sorted(frozen), fixed_pois=fixed, native_initial_offset_nll=0.,
-                minos_delta_nll=.5)
+    return dict(frozen_parameters=sorted(frozen), fixed_pois=fixed, saved_nuisances=saved_nuisances,
+                saved_indices=saved_indices, native_initial_offset_nll=0., minos_delta_nll=.5)
 
 
 def stages(tmp_path, source, *words):
@@ -109,3 +114,24 @@ def test_a_grid_over_a_subset_of_the_pois(two_pois_path, tmp_path, float_other):
         assert len(set(bscale)) == len(rows) and 'bscale' in fit['global_values']
     else:
         assert bscale == [1.1]*len(rows) and 'bscale' not in fit['global_values']
+
+
+def test_a_grid_saves_the_specified_nuisances_and_indices(multipdf_path, tmp_path):  # noqa: F811
+    import uproot
+    from combine_jax.methods.multidim_output import write_multidim_tree
+    _, fit = stages(tmp_path, multipdf_path, '--redefineSignalPOIs', 'r', '--algo', 'grid', '--points', '3',
+                    '--setParameterRanges', 'r=0,6', '--saveSpecifiedNuis', 'all', '--saveSpecifiedIndex', 'pdf_index')
+    rows = fit['rows']
+    assert fit['status'] == 'complete' and len(rows) == 4
+    # The nuisances at each point's own fit; the index the profiled fit chose there.
+    assert list(rows[0]['parameters']) == ['r', 'lumi', 'background_norm']
+    assert rows[0]['parameters']['lumi'] == fit['global_values']['lumi']
+    assert len({row['parameters']['lumi'] for row in rows}) == len(rows)
+    records = [p for p in fit['profiles'] if p['kind'] != 'global']
+    assert [row['indices'] for row in rows[1:]] == [dict(pdf_index=p['discrete_indices'][0]) for p in records]
+    # Written as Combine writes them: float branches for the nuisances, an int branch for the index.
+    write_multidim_tree(tmp_path/'scan.root', rows)
+    with uproot.open(tmp_path/'scan.root') as handle:
+        tree = handle['limit'].arrays(library='np')
+    assert tree['pdf_index'].dtype.kind == 'i' and list(tree['pdf_index']) == [r['indices']['pdf_index'] for r in rows]
+    assert tree['lumi'].dtype == 'float32'
