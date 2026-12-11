@@ -51,7 +51,8 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
+    from .combine_args import (add_discrete_policy, add_input, add_minimizer, add_pois, add_runtime_definitions,
+                               non_native)
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
@@ -81,8 +82,7 @@ def add_limits_command(commands):
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
     extra.add_argument('--backend', choices=('cpu','gpu'), default='gpu', help='Execution device')
-    extra.add_argument('--discrete-policy', choices=('reject','fixed','profile'), default='reject',
-                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    add_discrete_policy(extra)
     extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
                        help="bfgs (default) or migrad: Migrad's steps from Migrad's seed in the continuous fits, as "
                             "MultiDimFit's default; discrete fits take BFGS steps. With --cminDefaultMinimizerStrategy "

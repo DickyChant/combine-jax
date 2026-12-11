@@ -177,6 +177,13 @@ RUNTIME_DEFINITIONS_HELP = (
     'native stage only')
 
 
+def add_discrete_policy(parser):
+    parser.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'),
+                        help='RooMultiPdf indices: profile (default, as Combine: every index not frozen is '
+                             'profiled), fixed (keep the workspace choices; the default with --X-rtd '
+                             'MINIMIZER_skipDiscreteIterations), or reject (stop on any RooMultiPdf)')
+
+
 def add_runtime_definitions(parser, note=''):
     parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
                         help=RUNTIME_DEFINITIONS_HELP+note)
@@ -188,8 +195,9 @@ def split_runtime_definitions(texts, discrete_policy, method='MultiDimFit'):
     Returns (runtime, discrete, native, optimize_bounds, discrete_policy).
     A NAME without a value is 1, as in Combine. MINIMIZER_skipDiscreteIterations
     is Combine's way to keep the RooMultiPdf choices fixed, so it selects
-    --discrete-policy fixed. TMCSO_*=0 joins the native group: the native stage
-    sets both to 0 anyway.
+    --discrete-policy fixed. A policy not given (None) is Combine's default,
+    profile. TMCSO_*=0 joins the native group: the native stage sets both to 0
+    anyway.
     """
     runtime, discrete, native, optimize_bounds = {}, {}, {}, True
     for definition in texts:
@@ -214,7 +222,7 @@ def split_runtime_definitions(texts, discrete_policy, method='MultiDimFit'):
             native[name] = int(value or NATIVE_DEFINITIONS[name])
         else:
             raise ValueError(f'Unsupported {method} runtime definition: '+definition)
-    return runtime, discrete, native, optimize_bounds, discrete_policy
+    return runtime, discrete, native, optimize_bounds, discrete_policy or 'profile'
 
 
 def regex(text, option):

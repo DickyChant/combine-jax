@@ -41,7 +41,7 @@ as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
 
 Options with no Combine equivalent are listed under **Non-native combine-jax
 options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
-`--discrete-policy reject|fixed|profile` for RooMultiPdf, `--threads`,
+`--discrete-policy profile|fixed|reject` for RooMultiPdf (default profile, as Combine), `--threads`,
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).
 `--algo batch-impacts` is also non-native: it runs many impact fits in one job
@@ -139,7 +139,8 @@ nuisances/global observables and the requested mass. The importer consumes those
 same rows using the corrected `v10_density` template convention. JAX uses the
 `structural_sequential` gradient and device-resident BFGS/EDM fit, retaining
 workspace nuisance bounds and an 8 GiB XLA static allocation guard.
-RooMultiPdf requires an explicit policy. `--discrete-policy profile` runs the
+RooMultiPdf indices are profiled by default, as in Combine (every index not frozen):
+`--discrete-policy profile` runs the
 native short-combination ordering and stored correction penalties with on-device
 continuous fits. Independent, unconstrained alternative-shape parameters are
 supported; shared/constrained shapes and nested MultiPdfs raise errors pending
@@ -398,7 +399,7 @@ observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather th
 `-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
 Asimov the global fit is the nominal point, so the snapshot gains little there;
 it pays off for fits whose minimum is far from the starting values.
-`--saveWorkspace` is not yet available with `--discrete-policy profile` or
+`--saveWorkspace` is not yet available with profiled RooMultiPdf indices or
 `--algo batch-impacts`.
 
 The inference branch also supplies `--scan-backend jax` and

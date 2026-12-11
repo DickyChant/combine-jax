@@ -80,7 +80,7 @@ def test_cws_options_parse_on_both_methods(name, monkeypatch):
     assert config['runtime_definitions'] == {'REMOVE_CONSTANT_ZERO_POINT': 1}
     assert config['discrete_definitions'] == DISCRETE
     assert config['native_definitions'] == {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
-    assert config['discrete_policy'] == 'reject'
+    assert config['discrete_policy'] == 'profile'
     json.dumps(config)  # the request is written as JSON
     if name == 'limits':
         assert config['run'] == 'blind' and config['signal_strength'] == 0.
@@ -141,6 +141,18 @@ def test_runtime_definitions_are_shared_and_record_tmcso():
     config = request('limits', '--X-rtd MINIMIZER_skipDiscreteIterations --X-rtd OPTIMIZE_BOUNDS=0')
     assert config['discrete_policy'] == 'fixed' and 'optimize_bounds' not in config
     assert config['native_definitions']['OPTIMIZE_BOUNDS'] == 0
+
+
+@pytest.mark.parametrize('name', ['limits', 'grid'])
+def test_discrete_policy_defaults_to_profile_as_combine(name):
+    # Combine profiles every RooMultiPdf index that is not frozen; fixed and reject stay selectable.
+    assert request(name)['discrete_policy'] == 'profile'
+    for policy in ('fixed', 'reject'):
+        assert request(name, '--discrete-policy '+policy)['discrete_policy'] == policy
+    # Combine's switch for fixed choices selects fixed; with an explicit profile it contradicts it.
+    assert request(name, '--X-rtd MINIMIZER_skipDiscreteIterations')['discrete_policy'] == 'fixed'
+    with pytest.raises(ValueError, match='skipDiscreteIterations'):
+        request(name, '--X-rtd MINIMIZER_skipDiscreteIterations --discrete-policy profile')
 
 
 @pytest.mark.parametrize('text, parsed', [

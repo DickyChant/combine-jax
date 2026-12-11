@@ -60,7 +60,7 @@ def test_native_runtime_definitions(parse):
         MINIMIZER_skipDiscreteIterations=1)
     assert config['discrete_definitions']['MINIMIZER_multiMin_maskChannels'] == 2
     assert config['runtime_definitions'] == {}
-    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'reject'
+    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'profile'
     for bad in ('MINIMIZER_MaxCalls=0', 'MINIMIZER_MaxCalls=many', 'OPTIMIZE_BOUNDS=2', 'FAST_VERTICAL_MORPH=2'):
         with pytest.raises(ValueError, match='Unsupported MultiDimFit runtime definition'):
             parse(words+['--X-rtd', bad])

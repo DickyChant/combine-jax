@@ -86,6 +86,9 @@ def main(request_path, generation_path, directory):
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':
         raise NotImplementedError('RooMultiPdf requires explicit --discrete-policy profile or fixed')
+    if config.get('save_workspace') and any(c.get('profiled') for c in choices.values()):
+        raise NotImplementedError('--saveWorkspace does not yet record profiled RooMultiPdf choices: freeze the '
+                                  'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(

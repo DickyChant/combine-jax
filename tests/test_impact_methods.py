@@ -295,7 +295,8 @@ def test_impact_method_options():
     assert request(parser.parse_args(base+discrete))['discrete_profile_mode'] == 'independent'
     config = request(parser.parse_args(base+discrete+['--jax-static-memory-limit-gib', '16']))
     assert config['static_guard_gib'] == 16. and request(parser.parse_args(base+discrete))['static_guard_gib'] == 8.
-    for extra, message in [(['--jax-discrete-mode', 'native-batched'], 'requires --discrete-policy profile'),
+    for extra, message in [(['--jax-discrete-mode', 'native-batched', '--discrete-policy', 'fixed'],
+                            'requires --discrete-policy profile'),
                            (discrete+['--X-rtd', 'MINIMIZER_skipDiscreteIterations'], 'keeps the RooMultiPdf choices fixed'),
                            (discrete+['--X-rtd', 'MINIMIZER_multiMin_maskChannels=1'], 'Unsupported'),
                            (discrete+['--jax-static-memory-limit-gib', '12', '--backend', 'cpu'], 'requires --backend gpu')]:

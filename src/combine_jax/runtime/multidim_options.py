@@ -37,7 +37,8 @@ def add_static_memory_option(parser):
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
+    from .combine_args import (add_discrete_policy, add_input, add_minimizer, add_pois, add_runtime_definitions,
+                               non_native)
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
     add_pois(parser)
@@ -101,8 +102,7 @@ def add_multidim_command(commands):
                             "Davidon/BFGS update, with its EDM and Dcovar) or bfgs (Armijo line search, BFGS "
                             "update). Both stop at Migrad's EDM threshold; discrete fits use bfgs")
     extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
-    extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
-                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    add_discrete_policy(extra)
     extra.add_argument('--jax-discrete-mode', choices=DISCRETE_MODES, default='independent',
                        help='Profiled RooMultiPdf driver: independent (alternatives share no shape '
                             'parameters), or native-batched (shared shapes, as native '
@@ -175,10 +175,11 @@ def request(args):
     from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
                                resolve_strategy)
     resolve_input(args)
-    # Combine's strategy 1. Discrete profiling defaults to 0: its fits take BFGS steps, whose Dcovar
-    # would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1 or 2
-    # checks the full continuous fits over their active parameters.
-    resolve_strategy(args, 0 if args.discrete_policy == 'profile' else 1)
+    explicit_profile = args.discrete_policy == 'profile'
+    # Combine's strategy 1. Explicit discrete profiling defaults to 0: its fits take BFGS steps, whose
+    # Dcovar would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1
+    # or 2 checks the full continuous fits over their active parameters.
+    resolve_strategy(args, 0 if explicit_profile else 1)
     minimizer = minimizer_request(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
@@ -239,7 +240,8 @@ def request(args):
                          'the POI in every fit, as --floatOtherPOIs 1 (Combine\'s default for impact)')
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
-    if args.saveWorkspace and args.discrete_policy == 'profile':
+    if args.saveWorkspace and explicit_profile:
+        # The default profile policy is checked at import, where the profiled indices are known.
         raise ValueError('--saveWorkspace does not yet record profiled RooMultiPdf choices')
     impact_method_default = args.impact_method == 'auto'
     if impact_method_default:
