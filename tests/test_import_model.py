@@ -114,3 +114,13 @@ def test_saved_outputs_resolve_as_multidimfit_initonce(multipdf_path):  # noqa: 
         assert w.var('r').getVal() == 1.5
         with pytest.raises(ValueError, match='outside the range of r'):
             apply_expect_signal(w, 1e9)
+
+
+def test_the_importer_applies_the_data_policy_with_the_workspace_parameters(counting_path, tmp_path):
+    # The request checks the policy by name; the importer checks it again with the workspace's parameters.
+    blind = dict(name='data_obs', kind='observed', analysis='blind')
+    code, output, _ = import_stage(tmp_path/'blind', counting_path, dataset=blind)
+    assert code and 'prohibited for this blind analysis' in output
+    unblinded = dict(name='data_obs', kind='observed', analysis='unblinded')
+    code, output, preparation = import_stage(tmp_path/'unblinded', counting_path, dataset=unblinded)
+    assert code == 0, output[-2000:]

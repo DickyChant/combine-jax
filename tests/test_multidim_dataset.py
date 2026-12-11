@@ -218,3 +218,24 @@ def test_failed_covariance_reports_its_diagnosis(counting_path, monkeypatch):
     assert np.all(np.abs(covariance[0, 1:]) <= 1e-9*np.sqrt(covariance[0, 0]*np.diag(covariance)[1:]))
     np.testing.assert_allclose(covariance[1:, 1:], c[1:, 1:]-np.outer(c[1:, 0], c[0, 1:])/c[0, 0],
                                rtol=1e-6, atol=1e-9*np.max(np.abs(c)))
+
+
+def test_observed_data_need_an_explicit_opt_in(parse):
+    # Without -t or -D Combine fits data_obs: combine-jax needs --jax-analysis unblinded for that.
+    with pytest.raises(ValueError, match='--jax-analysis unblinded'):
+        parse(['--algo', 'singles'])
+    config = parse(['--algo', 'singles', '--jax-analysis', 'unblinded'])
+    assert config['dataset'] == dict(name='data_obs', kind='observed', analysis='unblinded',
+                                     observed_data_accessed=True, authorization='explicit --jax-analysis unblinded')
+    assert config['run'] == 'selected' and config['toys'] is None
+    assert parse(['-D', 'data_obs', '--jax-analysis', 'unblinded'])['dataset']['observed_data_accessed']
+    assert parse(['--jax-analysis', 'hig23006'])['dataset']['name'] == 'data_obs'
+    with pytest.raises(ValueError, match='prohibited for this blind analysis.*--jax-analysis unblinded'):
+        parse(['-D', 'data_obs'])
+    with pytest.raises(ValueError, match='at most one of -t -1'):
+        parse(['-t', '-1', '-D', 'toys/toy_asimov'])
+    # The opt-in leaves the blind-analysis refusal as it is.
+    from combine_jax.datasets import dataset_selection
+    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
+        dataset_selection('data_obs', analysis='blind', kind='observed')
+    assert not dataset_selection('toy', analysis='unblinded', kind='asimov')['observed_data_accessed']

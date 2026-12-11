@@ -14,7 +14,7 @@ IMPACT_METHODS = ('profile', 'batched', 'hesse')
 # runtime.multidim_fit.MAX_GLOBAL_RESTARTS; not imported here to keep the CLI free of the fit stage.
 MAX_GLOBAL_RESTARTS = 3
 DISCRETE_MODES = ('independent', 'native-batched')
-ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic')
+ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic', 'unblinded')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
 IMPACT_ALGOS = ('impact', 'batch-impacts')
 
@@ -54,10 +54,11 @@ def add_multidim_command(commands):
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
-                        help='-1: fit the Asimov dataset generated from the starting values')
+                        help='-1: fit the Asimov dataset generated from the starting values. Without -t '
+                             'and -D, the observed data_obs, as Combine (needs --jax-analysis unblinded)')
     parser.add_argument('--dataset', '-D',
                         help='Fit this dataset instead of generating one: a workspace dataset, or an object '
-                             'path in the input file such as toys/toy_asimov. Exactly one of -t -1 and -D')
+                             'path in the input file such as toys/toy_asimov. At most one of -t -1 and -D')
     parser.add_argument('--snapshotName', help='Load this workspace snapshot before --setParameters')
     parser.add_argument('--freezeWithAttributes', default='',
                         help='Freeze every parameter carrying one of these attributes')
@@ -151,7 +152,8 @@ def add_multidim_command(commands):
                        help='Parameters per --jax-impact-top call (default N + 1, the POI and the N '
                             'Hesse leaders first); batched calls share one executable')
     extra.add_argument('--jax-analysis', choices=ANALYSES, default='blind',
-                       help='Data policy for -D: an observed (non-Asimov) dataset is allowed only for '
+                       help='Data policy: observed (non-Asimov) data, -D or data_obs without -t, are allowed '
+                            'with unblinded (the explicit opt-in, for any workspace not of a blind analysis), '
                             'hig23006, hig21012 (published) or synthetic; blind (default) allows Asimov '
                             'datasets only')
     extra.add_argument('--impact-batch', type=int,
@@ -203,12 +205,23 @@ def request(args):
     bounds = ranges(args.setParameterRanges)
     (runtime_definitions, discrete_definitions, native_definitions, optimize_bounds,
      args.discrete_policy) = split_runtime_definitions(args.runtime_definitions, args.discrete_policy)
-    if (args.toys is None) == (args.dataset is None):
-        raise ValueError('Give exactly one of -t -1 (generated Asimov) and -D/--dataset')
+    if args.toys is not None and args.dataset is not None:
+        raise ValueError('Give at most one of -t -1 (generated Asimov) and -D/--dataset')
+    dataset = args.dataset
+    if args.toys is None and dataset is None:
+        if args.jax_analysis == 'blind':
+            raise ValueError('Without -t -1 or -D, MultiDimFit fits the observed data_obs, as Combine: pass '
+                             '--jax-analysis unblinded to allow observed data, or -t -1 for the Asimov dataset')
+        dataset = 'data_obs'
     selection = None
-    if args.dataset is not None:
+    if dataset is not None:
         from ..datasets import dataset_selection
-        selection = dataset_selection(args.dataset, analysis=args.jax_analysis, kind=dataset_kind(args.dataset))
+        try:
+            selection = dataset_selection(dataset, analysis=args.jax_analysis, kind=dataset_kind(dataset))
+        except ValueError as error:
+            if args.jax_analysis != 'blind':
+                raise
+            raise ValueError(f'{error}: -D {dataset} is observed data; --jax-analysis unblinded allows it') from None
         if args.saveWorkspace:
             raise ValueError('--saveWorkspace is not yet supported with -D')
     discrete_mode = args.jax_discrete_mode.replace('-', '_')

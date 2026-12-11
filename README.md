@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`) or a selected dataset (`-D`, with `--snapshotName`); `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
+| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, with `--jax-analysis unblinded`, the observed `data_obs` (no `-t`); `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
@@ -176,9 +176,11 @@ explicit generation value for every POI, or an existing dataset selected with
 the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. A selected
-dataset counts as observed unless its name contains `asimov`; observed data run
-only with `--jax-analysis hig23006` or `synthetic`, and the default `blind` policy
-refuses them. `--setParameters` also sets RooCategory indices, such as the
+dataset counts as observed unless its name contains `asimov`; observed data (`-D`, or
+`data_obs` when neither `-t` nor `-D` is given, as Combine fits it) run only with the explicit
+opt-in `--jax-analysis unblinded` (any workspace that is not a blind analysis's: the
+blind-analysis refusal still applies, also at import with the workspace's parameters), or
+`hig23006`, `hig21012` or `synthetic`; the default `blind` policy refuses them. `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash

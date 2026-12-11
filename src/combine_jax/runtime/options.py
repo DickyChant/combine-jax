@@ -85,7 +85,9 @@ def add_limits_command(commands):
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
-    parser.add_argument('--run', choices=('blind','expected'), default='blind')
+    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='blind',
+                        help='blind (default) or expected with --noFitAsimov: the pre-fit expected limits. both '
+                             'and observed stop: observed limits are not implemented')
     parser.add_argument('--noFitAsimov', action='store_true')
     parser.add_argument('--rMax', type=float)
     parser.add_argument('--cl', '-C', type=float, default=.95)
@@ -133,6 +135,10 @@ def request(args):
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
     runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(
         args.runtime_definitions, args.discrete_policy, 'AsymptoticLimits')
+    if args.run in ('both', 'observed'):
+        raise ValueError(f'--run {args.run}: observed AsymptoticLimits are not implemented (the observed limit '
+                         'and its post-fit expected bands need fits to the data); use --run blind or --run '
+                         'expected --noFitAsimov')
     if args.run == 'expected' and not args.noFitAsimov:
         raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:

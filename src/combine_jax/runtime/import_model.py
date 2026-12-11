@@ -71,6 +71,12 @@ def main(request_path, generation_path, directory):
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
     with open_workspace(generation['workspace']) as workspace:
+        if selected:
+            # The data policy again, now with the workspace's parameter names.
+            from ..datasets import dataset_selection
+            dataset_selection(config['dataset']['name'], analysis=config['dataset']['analysis'],
+                              kind=config['dataset']['kind'],
+                              parameter_names=[str(v.GetName()) for v in workspace.allVars()])
         name = generation['dataset']['name']
         identity = workspace_dataset_identity(workspace, name)
         data = workspace.data(name)

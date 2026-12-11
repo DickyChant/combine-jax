@@ -33,8 +33,9 @@ def test_public_cli_blinding_and_combine_options():
         parse('--jax-static-memory-limit-gib','17')
     with pytest.raises(ValueError,match='pre-fit only'):
         request(parse('--run','expected'))
-    with pytest.raises(SystemExit):
-        parse('--run','observed')
+    for run in ('observed', 'both'):
+        with pytest.raises(ValueError, match='observed AsymptoticLimits are not implemented'):
+            request(parse('--run', run))
     with pytest.raises(ValueError,match='exactly one POI'):
         request(parse('--poi','r,r2'))
 
