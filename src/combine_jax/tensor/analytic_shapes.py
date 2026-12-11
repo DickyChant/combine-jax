@@ -11,9 +11,9 @@ from ..graph import UnsupportedModelError
 
 
 FAST_BERNSTEIN_CLASSES=frozenset(f'RooBernsteinFast<{degree}>' for degree in range(1,8))
-ANALYTIC_CLASSES=FAST_BERNSTEIN_CLASSES|frozenset(('RooGaussian','RooExponential','RooPower','RooDoubleCB','RooDoubleCBFast','RooErfExpPdf','RooBernstein','RooChebychev','RooSumTwoExpPdf','RooCBShape','RooLandau'))
+ANALYTIC_CLASSES=FAST_BERNSTEIN_CLASSES|frozenset(('RooGaussian','RooExponential','RooPower','RooDoubleCB','RooDoubleCBFast','RooErfExpPdf','RooBernstein','RooChebychev','RooPolynomial','RooSumTwoExpPdf','RooCBShape','RooLandau'))
 ARITIES={'gaussian':2,'exponential':1,'power':1,'doublecb':7,'doublecbfast':6,'erfexp':3,'sumtwoexp':4,'cbshape630':4,'cbshape640':4,'landau':2}
-ANALYTIC_OPERATIONS=frozenset(f'analytic_{kind}_{mode}' for kind in (*ARITIES,'bernstein','fastbernstein','chebychev') for mode in ('value','integral'))
+ANALYTIC_OPERATIONS=frozenset(f'analytic_{kind}_{mode}' for kind in (*ARITIES,'bernstein','fastbernstein','chebychev','polynomial') for mode in ('value','integral'))
 GRID_ANALYTIC_OPERATIONS=frozenset(op.replace('analytic_','gridanalytic_',1) for op in ANALYTIC_OPERATIONS)
 
 
@@ -41,6 +41,23 @@ def pack_analytic_query(name,node,mode,axes,coordinates,nodes,lookup,depends,row
             fixed=np.full(rows,hi-lo,dtype=np.float64)
         fields=dict(coefs=np.array([lookup.get(n,0) for n in names],dtype=np.int32),coef_mask=np.ones(degree,dtype=bool),basis=table,fixed_basis=fixed)
         return f'analytic_chebychev_{mode}',fields,tuple(names)
+    if cls=='RooPolynomial':
+        from ..polynomial import power_integrals
+        axis=a['observable_name'];names=a['coefs'];lowest=a['lowest_order']
+        if (mode=='integral' and axes!=(axis,)) or axis not in coordinates:
+            raise UnsupportedModelError(f'{name}: polynomial query requires its direct observable')
+        if any((n not in lookup and not allow_grid) or depends(n,axis) for n in names):
+            raise UnsupportedModelError(f'{name}: observable/profile-dependent polynomial coefficient')
+        constant=1. if lowest>0 else 0.
+        if mode=='value':
+            x=np.asarray(coordinates[axis],dtype=np.float64)
+            table=np.array([x**k for k in range(lowest,lowest+len(names))]).reshape(len(names),rows);fixed=np.full(rows,constant)
+        else:
+            lo,hi=(nodes[axis][2][n] for n in ('minimum','maximum'))
+            table=np.broadcast_to(np.array(power_integrals(len(names),lowest,lo,hi),dtype=np.float64)[:,None],(len(names),rows)).copy()
+            fixed=np.full(rows,constant*(hi-lo))
+        fields=dict(coefs=np.array([lookup.get(n,0) for n in names],dtype=np.int32),coef_mask=np.ones(len(names),dtype=bool),basis=table,fixed_basis=fixed)
+        return f'analytic_polynomial_{mode}',fields,tuple(names)
     if cls=='RooBernstein' or cls in FAST_BERNSTEIN_CLASSES:
         fast=cls in FAST_BERNSTEIN_CLASSES
         axis=a['observable_name'];names=a['coefs'];degree=len(names) if fast else len(names)-1
@@ -124,7 +141,7 @@ def _tail(low,high,alpha,power,xp):
 
 def analytic_operation(op,scalars,b,xp=np,parameters=None):
     _,kind,mode=op.split('_')
-    if kind in ('bernstein','fastbernstein','chebychev'):
+    if kind in ('bernstein','fastbernstein','chebychev','polynomial'):
         if parameters is not None:result=xp.einsum('hcr,hcr->hr',parameters,b['basis'])
         else:
             coefs=xp.where(b['coef_mask'],scalars[b['coefs']],0.)
@@ -216,7 +233,7 @@ def validate_analytic_fields(op,b,rows):
     if op not in ANALYTIC_OPERATIONS|GRID_ANALYTIC_OPERATIONS:raise ValueError(f'Unknown analytic operation {op}')
     grid=op in GRID_ANALYTIC_OPERATIONS;layout=b['children'] if grid else b['coefs']
     kind=op.split('_')[1];batch=len(layout)
-    if kind in ('bernstein','fastbernstein','chebychev'):
+    if kind in ('bernstein','fastbernstein','chebychev','polynomial'):
         if b['basis'].shape!=(batch,layout.shape[1],rows):raise ValueError('Invalid Bernstein basis layout')
         if kind!='bernstein' and b['fixed_basis'].shape!=(batch,rows):raise ValueError('Invalid fixed polynomial basis layout')
         return

@@ -261,6 +261,8 @@ def default_registry(*, template_convention='native', profile_multipdf=False, cb
     registry.register("RooExponential", extract_exponential, exponential_value, integral=exponential_integral)
     registry.register("RooBernstein", extract_bernstein, bernstein_value, integral=bernstein_integral)
     registry.register("RooChebychev", extract_chebyshev, chebyshev_value, integral=chebyshev_integral)
+    from .polynomial import extract_polynomial, polynomial_value, polynomial_integral
+    registry.register("RooPolynomial", extract_polynomial, polynomial_value, integral=polynomial_integral)
     registry.register("RooSumTwoExpPdf", extract_twoexp, twoexp_value, integral=twoexp_integral)
     registry.register("RooCBShape", partial(extract_cbshape,convention=cbshape_convention), cbshape_value, integral=cbshape_integral)
     registry.register("RooLandau", extract_landau, landau_value, integral=landau_integral)
