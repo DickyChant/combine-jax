@@ -78,6 +78,42 @@ def physical_parameters(z, coordinates):
     return c['reference'].at[c['free_indices']].set(corrected, unique_indices=True)
 
 
+def lane_objectives(objective, lanes):
+    """The value and the value-and-gradient of ``objective(z, data)``, whose vmap goes
+    through ``lanes`` (``make_fit_function``): one call for all lanes, gradients pulled
+    back to each lane's coordinates through ``physical_parameters``."""
+    import jax
+    import jax.numpy as jnp
+
+    def coordinates(size, in_batched, z, data):
+        z_batched, data_batched = in_batched
+        z = z if z_batched else jnp.broadcast_to(z, (size,)+z.shape)
+        c = jax.tree_util.tree_map(lambda x, b: x if b else jnp.broadcast_to(x, (size,)+jnp.shape(x)),
+                                   data['coordinates'], data_batched['coordinates'])
+        return z, c, data_batched['model']
+
+    @jax.custom_batching.custom_vmap
+    def value(z, data):
+        return objective(z, data)
+
+    @value.def_vmap
+    def value_lanes(size, in_batched, z, data):
+        z, c, batched = coordinates(size, in_batched, z, data)
+        return lanes(jax.vmap(physical_parameters)(z, c), data['model'], batched, False), True
+
+    @jax.custom_batching.custom_vmap
+    def value_and_gradient(z, data):
+        return jax.value_and_grad(objective)(z, data)
+
+    @value_and_gradient.def_vmap
+    def gradient_lanes(size, in_batched, z, data):
+        z, c, batched = coordinates(size, in_batched, z, data)
+        thetas, pullback = jax.vjp(lambda z: jax.vmap(physical_parameters)(z, c), z)
+        values, gradients = lanes(thetas, data['model'], batched, True)
+        return (values, pullback(gradients)[0]), (True, True)
+    return value, value_and_gradient
+
+
 def make_fit_function(function, *, covariance=True, return_matrices=True, column_batch_size=4,
                       curvature_linearization='reuse',
                       max_iterations=1000, max_linesearch=40, gradient_tolerance=1e-6,armijo_roundoff_multiplier=8.,
@@ -85,7 +121,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
                       progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None,
-                      hessian_seed=False):
+                      hessian_seed=False, lanes=None):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -169,6 +205,15 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     has not chosen, have zero gradient and zero Hessian rows; the exact-Hessian
     checks give them identity rows, as bound-blocked coordinates, so that
     MnPosDef and the inverse see only the coordinates that move the NLL.
+    ``lanes(thetas, model, batched, gradient)``, if given, evaluates the
+    objectives of several fits at once when ``fit`` is vmapped: it takes the
+    physical parameter vectors of the lanes (rows of ``thetas``), their
+    ``model`` data (``batched`` says which leaves have the lane axis) and
+    returns the lanes' values, with their gradients by ``thetas`` if
+    ``gradient``. The minimizer's evaluations then go through it (the exact
+    Hessians of the EDM checks do not); unbatched, the objective is evaluated
+    as usual. ``discrete_fit`` runs independent RooMultiPdf candidate fits
+    this way, one evaluation of the shared channels for all of them.
     """
     import jax
     import jax.numpy as jnp
@@ -190,9 +235,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     if type(progress_path) is not bool:raise ValueError('progress_path must be boolean')
 
     def objective(z, data):return function(physical_parameters(z,data['coordinates']),data['model'])
+    value_function,value_and_gradient=(objective,None) if lanes is None else lane_objectives(objective,lanes)
     def guard_objective(z, data):
         return edm_curvature_function(physical_parameters(z,data['coordinates']),data['model'])
-    optimize=make_bfgs(objective,max_iterations=max_iterations,max_linesearch=max_linesearch,
+    optimize=make_bfgs(value_function,value_and_gradient=value_and_gradient,
+        max_iterations=max_iterations,max_linesearch=max_linesearch,
         gradient_tolerance=gradient_tolerance,armijo_roundoff_multiplier=armijo_roundoff_multiplier,
         stopping_criterion=stopping_criterion,edm_tolerance=edm_tolerance,
         inverse_update_block_size=inverse_update_block_size,

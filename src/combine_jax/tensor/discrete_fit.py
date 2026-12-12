@@ -47,8 +47,47 @@ def candidate_options(fit_options):
     return {**fit_options, 'edm_validation': 'estimated'}
 
 
+def candidate_rounds(membership,offsets,*,width=None):
+    """The candidate fits of a discrete pass as rounds of independent lanes (host, static).
+
+    Candidate ``j`` (row ``j`` of ``offsets``) fits on the channels of the category
+    that changed from the previous candidate (all channels when none did, as for
+    the anchor), the shape parameters of every category in those channels; its
+    ranking NLL changes only on the channels of those categories and of its own
+    changed category, its set ``A_j``. Candidates with disjoint sets touch
+    disjoint channels and parameters: they run together, each after every
+    earlier candidate (native order) whose set meets its own, from which it may
+    start. Returns dict(rounds=(R, L) candidate numbers, -1 in rounds with
+    fewer lanes, at most ``width`` lanes per round; position=(J,) flat index of
+    each candidate in ``rounds``; changed=(J,) category, -1 for none;
+    affected=(J, channels) its set), or None if an offset changes two categories.
+    """
+    import numpy as np
+    membership=np.asarray(membership,dtype=bool);offsets=np.asarray(offsets)
+    if np.any(np.count_nonzero(offsets,axis=1)>1):return None
+    previous=np.zeros(offsets.shape[1],dtype=offsets.dtype);rounds=[];placed=[];changed=[]
+    for j,offset in enumerate(offsets):
+        moved=np.flatnonzero(offset!=previous);previous=offset
+        changed.append(moved.max() if len(moved) else -1)
+        if not len(moved):
+            affected=np.ones(len(membership),dtype=bool)
+        else:
+            channels=membership[:,moved.max()]
+            enabled=membership[channels].any(axis=0)|(offset!=0)
+            affected=membership[:,enabled].any(axis=1)
+        r=1+max((q for q,a,_ in placed if np.any(a&affected)),default=-1)
+        while width is not None and r<len(rounds) and len(rounds[r])>=width:r+=1
+        rounds+= [[] for _ in range(r+1-len(rounds))]
+        placed.append((r,affected,len(rounds[r])))
+        rounds[r].append(j)
+    table=np.full((len(rounds),max(map(len,rounds))),-1,dtype=np.int32)
+    for i,members in enumerate(rounds):table[i,:len(members)]=members
+    return dict(rounds=table,position=np.asarray([r*table.shape[1]+lane for r,_,lane in placed],dtype=np.int32),
+                changed=np.asarray(changed,dtype=np.int32),affected=np.stack([a for _,a,_ in placed]))
+
+
 def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_iterations=15,
-                               _full_function=None,_channel_function=None,**fit_options):
+                               candidate_lanes=True,_full_function=None,_channel_function=None,**fit_options):
     """Return fit(full_coordinates, short_coordinates, arrays), for one outer JIT.
 
     Match the native short-combination ordering and reset only the parameters
@@ -83,6 +122,46 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
         return jnp.sum(jnp.where(payload['channels'],small(point,payload['arrays']),0.))
     full_fit=make_fit_function(objective,covariance=False,free_mask=active_free,**fit_options)
     short_fit=make_fit_function(short_objective,covariance=False,**candidate_options(fit_options))
+    # Candidate fits on disjoint channels run as lanes of one vmapped fit, all
+    # lanes' objectives from one evaluation of the discrete channels.
+    plan=None
+    if candidate_lanes:
+        import numpy as np
+        a=model.arrays
+        shapes=max(1,int(np.count_nonzero(a['discrete_profile__parameter_union'])))
+        # Each lane carries a dense BFGS metric over the shape coordinates.
+        plan=candidate_rounds(a['discrete_profile__channel_categories'],a['discrete_profile__orthogonal_offsets'],
+                              width=max(1,2**28//(8*shapes*shapes)))
+        if plan is not None and plan['rounds'].shape[1]<2:plan=None
+    def combined(points,active,base,indices,anchor):
+        """One parameter vector and index vector holding every lane's (lanes are disjoint)."""
+        point=jnp.where(jnp.any(active,axis=0),jnp.sum(jnp.where(active,points,0.),axis=0),base)
+        moved=indices!=anchor
+        return point,jnp.where(jnp.any(moved,axis=0),jnp.sum(jnp.where(moved,indices,0),axis=0),anchor)
+    def lane_objective(theta,payload):
+        point=jnp.where(payload['active'],theta,payload['reference'])
+        data={**payload['arrays'],'binned__discrete_indices':payload['indices']}
+        return jnp.sum(jnp.where(payload['channels'],small(point,data),0.))
+    def evaluate_lanes(thetas,payload,batched,gradient):
+        # The lanes share the model arrays, base point and anchor; a vmapped cond
+        # (the line search's accepted step) broadcasts its operands, so these may
+        # arrive as identical rows.
+        shared={n:jax.tree_util.tree_map(lambda x,b:x[0] if b else x,payload[n],batched[n])
+                for n in ('arrays','base','anchor')}
+        payload={**payload,**shared}
+        size=thetas.shape[0]
+        lanes={n:payload[n] if batched[n] else jnp.broadcast_to(payload[n],(size,)+payload[n].shape)
+               for n in ('active','channels','indices')}
+        point,indices=combined(thetas,lanes['active'],payload['base'],lanes['indices'],payload['anchor'])
+        data={**payload['arrays'],'binned__discrete_indices':indices}
+        weights=lanes['channels'].astype(thetas.dtype)
+        if not gradient:
+            return weights@small(point,data)
+        values,pullback=jax.vjp(lambda p:small(p,data),point)
+        # Lanes own disjoint channels and parameters: one pullback of all their channels.
+        return weights@values,jnp.where(lanes['active'],pullback(jnp.sum(weights,axis=0))[0],0.)
+    lane_fit=(make_fit_function(lane_objective,covariance=False,lanes=evaluate_lanes,**candidate_options(fit_options))
+              if plan is not None else None)
     def continuous(coordinates,arrays,indices):
         active=active_parameters(indices,arrays)
         data={**arrays,'binned__discrete_indices':indices}
@@ -121,6 +200,51 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
                 previous=anchor,best_indices=anchor,
                 counts={name:value+(1 if name=='function_evaluations' else 0) for name,value in s['counts'].items()},
                 failures=s['candidate_failures'])
+            def lane_candidates():
+                """Every candidate fit, as rounds of lanes, then the native sequential
+                selection over their stored results (the same choice, point and counts)."""
+                rounds=jnp.asarray(plan['rounds']);changed_at=jnp.asarray(plan['changed'])
+                affected=jnp.asarray(plan['affected'])
+                data={**arrays,'binned__discrete_indices':anchor}
+                baseline_channels=small(base,data)
+                def lane(number,written):
+                    valid=number>=0;j=jnp.maximum(number,0)
+                    indices=(anchor+offsets[j])%sizes
+                    changed=changed_at[j]
+                    channels=((changed<0)|membership[:,jnp.maximum(changed,0)])&valid
+                    enabled=jnp.any(membership&channels[:,None],axis=0)
+                    active=jnp.any(table[category_ids,indices]&enabled[:,None],axis=0)&union
+                    return indices,channels,active,jnp.where((j>0)&reset,base,written)
+                def run(written,numbers):
+                    indices,channels,active,point=jax.vmap(lane,in_axes=(0,None))(numbers,written)
+                    payload=dict(arrays=arrays,base=base,anchor=anchor,active=active,reference=point,
+                                 channels=channels,indices=indices)
+                    result=jax.vmap(lane_fit,in_axes=(0,dict(arrays=None,base=None,anchor=None,active=0,
+                        reference=0,channels=0,indices=0)))(
+                        jax.vmap(recenter,in_axes=(None,0))(short_coordinates,point),payload)
+                    point=jnp.where(active,result['values'],point)
+                    # Each lane's full-NLL change, on the channels it can change.
+                    fitted,moved=combined(point,active,base,indices,anchor)
+                    change=small(fitted,{**arrays,'binned__discrete_indices':moved})-baseline_channels
+                    mine=affected[jnp.maximum(numbers,0)]&(numbers>=0)[:,None]
+                    value=s['result']['value']+jnp.sum(jnp.where(mine,change,0.),axis=1)
+                    written=jnp.where(jnp.any(active,axis=0),jnp.sum(jnp.where(active,point,0.),axis=0),written)
+                    return written,dict(point=point,active=active,value=value,indices=indices,status=result['status'],
+                        edm=result['corrected_estimated_edm'],**{n:result[n] for n in COUNTERS})
+                _,out=jax.lax.scan(run,base,rounds)
+                out=jax.tree_util.tree_map(lambda x:x.reshape((-1,)+x.shape[2:])[jnp.asarray(plan['position'])],out)
+                def select(carry,item):
+                    number,c=item
+                    point=jnp.where((number>0)&reset,base,carry['point'])
+                    point=jnp.where(c['active'],c['point'],point)
+                    accept=(c['status']==0)&jnp.isfinite(c['value'])&(c['value']<carry['best_value'])
+                    return dict(point=point,best_point=jnp.where(accept,point,carry['best_point']),
+                        best_value=jnp.where(accept,c['value'],carry['best_value']),previous=c['indices'],
+                        best_indices=jnp.where(accept,c['indices'],carry['best_indices']),
+                        counts={name:carry['counts'][name]+c[name]+(1 if name=='function_evaluations' else 0) for name in COUNTERS},
+                        failures=carry['failures']+((c['status']!=0)|~jnp.isfinite(c['value'])).astype(jnp.int32)),dict(
+                            status=c['status'],iterations=c['iteration'],edm=c['edm'],indices=c['indices'])
+                return jax.lax.scan(select,start,(jnp.arange(len(offsets)),out))
             def candidate(carry,item):
                 number,offset=item
                 indices=(anchor+offset)%sizes
@@ -144,7 +268,8 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
                     counts={name:carry['counts'][name]+result[name]+(1 if name=='function_evaluations' else 0) for name in COUNTERS},
                     failures=carry['failures']+((result['status']!=0)|~jnp.isfinite(value)).astype(jnp.int32)),dict(
                         status=result['status'],iterations=result['iteration'],edm=result['corrected_estimated_edm'],indices=indices)
-            best,trace=jax.lax.scan(candidate,start,(jnp.arange(len(offsets)),offsets))
+            best,trace=(lane_candidates() if plan is not None else
+                        jax.lax.scan(candidate,start,(jnp.arange(len(offsets)),offsets)))
             result=continuous(recenter(coordinates,best['best_point']),arrays,best['best_indices'])
             return dict(result=result,indices=best['best_indices'],
                 delta=jnp.abs(result['value']-s['result']['value']),

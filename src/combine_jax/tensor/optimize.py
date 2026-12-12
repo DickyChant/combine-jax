@@ -12,7 +12,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
               edm_directional_check=False, edm_curvature_function=None, edm_guard_patience=0,
               progress_every=0, progress_parameters=None, seed_metric=False, migrad=False,
-              migrad_internal_scale=None, minuit_end_rule=True):
+              migrad_internal_scale=None, minuit_end_rule=True, value_and_gradient=None):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -152,7 +152,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         raise ValueError('edm_tolerance must be finite and positive')
     if isinstance(armijo_roundoff_multiplier,bool) or not math.isfinite(armijo_roundoff_multiplier) or armijo_roundoff_multiplier<0:
         raise ValueError('armijo_roundoff_multiplier must be finite and nonnegative')
-    vg = jax.value_and_grad(function)
+    # ``value_and_gradient``, if given, is the objective's value and gradient
+    # evaluated together; ``function`` remains its value.
+    vg = value_and_gradient if value_and_gradient is not None else jax.value_and_grad(function)
     if migrad:
         from .fitting import minuit_posdef
         from .migrad_line_search import migrad_line_search
