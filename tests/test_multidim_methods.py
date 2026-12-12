@@ -63,7 +63,7 @@ class QuadraticProfiler:
     class info:
         arrays = dict(error=np.ones(2), lower=np.array([-10., -10.]), upper=np.array([10., 10.]))
 
-    def profile(self, fixed):
+    def profile(self, fixed, *, search=True):  # no RooMultiPdf: search changes nothing
         i = self.names.index(next(iter(fixed)))
         value = next(iter(fixed.values()))
         point = self.global_point.copy()
