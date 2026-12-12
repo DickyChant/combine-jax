@@ -179,6 +179,8 @@ def main(request_path, preparation_path, output):
             seed_method=config.get('seed_method', 'direct'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
+        # Concurrent compilations stay within the RSS limit the controller enforces.
+        driver.host_memory_limit_gib = config.get('host_memory_limit_gib', 11.)
         generation = preparation['generation']
         # Start values of what rows name but the model does not fit (it holds them constant).
         driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),

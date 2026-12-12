@@ -195,18 +195,17 @@ class LimitProfiler(ProfileCompiler):
         lets a GPU-only owner discard its neutral NumPy model before compiler
         workers are created, while device buffers and objective metadata remain.
         """
-        for name in tuple(self._pending_compile):
-            variants, coordinates = self._pending_compile.pop(name)
-            while True:
-                function = variants.get(self.curvature_linearization, variants['reuse'])
-                try:
-                    self.executables[name] = self._compile(function,
-                        (coordinates, self.arrays), name, self._compiler_memory_limit_gib)
-                    break
-                except MemoryError:
-                    if self.curvature_linearization != 'reuse' or 'recompute' not in variants:
-                        raise
-                    self.curvature_linearization = 'recompute'
+        pending, self._pending_compile = self._pending_compile, {}
+
+        def entry(variants, coordinates):
+            def retry():
+                if self.curvature_linearization != 'reuse' or 'recompute' not in variants:
+                    return False
+                self.curvature_linearization = 'recompute'
+                return True
+            return (lambda: variants.get(self.curvature_linearization, variants['reuse']), coordinates, retry)
+        self.executables.update(self._compile_all({name: entry(*value) for name, value in pending.items()},
+                                                  self._compiler_memory_limit_gib))
 
     def _seed(self, point):
         """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use (``seed.py``)."""

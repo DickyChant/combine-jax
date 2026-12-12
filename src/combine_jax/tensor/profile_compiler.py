@@ -1,27 +1,66 @@
 """Shared guarded compilation for statistical profile drivers."""
+import os
+import threading
 import time
+
+# Progress callbacks (which may write reports) run one at a time, also from concurrent compilations.
+_PROGRESS = threading.Lock()
+
+
+def _host_memory():
+    """(resident bytes of this process, bytes the host has available), or None where unknown."""
+    try:
+        with open('/proc/self/statm') as f:
+            rss = int(f.read().split()[1])*os.sysconf('SC_PAGE_SIZE')
+        with open('/proc/meminfo') as f:
+            available = next(int(line.split()[1])*1024 for line in f if line.startswith('MemAvailable:'))
+    except (OSError, ValueError, StopIteration):
+        return None
+    return rss, available
+
+
+class _Lowered:
+    """An executable lowered ahead of ``_compile``, which then only compiles it."""
+
+    def __init__(self, lowered):
+        self.lowered = lowered
 
 
 class ProfileCompiler:
-    def _compile(self, function, arguments, name, limit):
-        def progress(stage):
-            if self.compile_progress is not None:
+    # Executables ``_compile_all`` compiles at once: None chooses from the host
+    # (``_compile_workers``), 1 compiles them one after another.
+    compile_workers = None
+    # The RSS limit the runtime enforces on this process, if any (GiB).
+    host_memory_limit_gib = None
+
+    def _progress(self, name, stage):
+        if self.compile_progress is not None:
+            with _PROGRESS:
                 self.compile_progress(name, stage, dict(self.timings), dict(self.compiler_memory))
 
-        def release():
-            if self.release_compile_cache:
-                from ..local import release_compilation_cache
-                start = time.perf_counter()
-                release_compilation_cache()
-                self.timings['cache_release_seconds'] += time.perf_counter()-start
+    def _release(self):
+        if self.release_compile_cache:
+            from ..local import release_compilation_cache
+            start = time.perf_counter()
+            release_compilation_cache()
+            self.timings['cache_release_seconds'] += time.perf_counter()-start
 
-        progress('lowering')
+    def _lower(self, function, arguments, name):
+        self._progress(name, 'lowering')
         start = time.perf_counter()
         lowered = function.lower(*arguments)
         self.timings['lower_seconds'] += time.perf_counter()-start
-        progress('lowered')
-        release()
-        progress('compiling')
+        self._progress(name, 'lowered')
+        return lowered
+
+    def _compile(self, function, arguments, name, limit):
+        # A ``_Lowered`` function comes from ``_compile_all``, which times the
+        # concurrent compilations as one and releases the caches around them.
+        prepared = isinstance(function, _Lowered)
+        lowered = function.lowered if prepared else self._lower(function, arguments, name)
+        if not prepared:
+            self._release()
+        self._progress(name, 'compiling')
         start = time.perf_counter()
         try:
             compiled = lowered.compile()
@@ -30,10 +69,14 @@ class ProfileCompiler:
             # analysis exists; callers treat that like the static guard.
             if 'RESOURCE_EXHAUSTED' not in str(exc):
                 raise
+            if not prepared:
+                self.timings['compile_seconds'] += time.perf_counter()-start
+            error = MemoryError(f'{name} compilation ran out of device memory: '
+                                +str(exc).strip().splitlines()[0][:300])
+            error.device_exhausted = True
+            raise error from exc
+        if not prepared:
             self.timings['compile_seconds'] += time.perf_counter()-start
-            raise MemoryError(f'{name} compilation ran out of device memory: '
-                              +str(exc).strip().splitlines()[0][:300]) from exc
-        self.timings['compile_seconds'] += time.perf_counter()-start
         memory = compiled.memory_analysis()
         if memory is None:
             raise RuntimeError('Compiler memory analysis unavailable; cannot apply the static guard')
@@ -44,7 +87,89 @@ class ProfileCompiler:
         if total > limit*2**30:
             raise MemoryError(f'{name} executable needs {total/2**30:.3f} GiB, above {limit:g} GiB guard')
         del lowered, function
-        release()
-        progress('compiled')
+        if not prepared:
+            self._release()
+        self._progress(name, 'compiled')
         return compiled
 
+    def _memory_policy(self):
+        """What a retry after a guard trip changes (``_compile_all``)."""
+        return tuple(getattr(self, n, None) for n in ('gradient_policy', 'curvature_linearization',
+                                                         'seed_batch_size', 'hessian_batch_size'))
+
+    def _compile_workers(self, count):
+        """Concurrent compilations for ``count`` executables.
+
+        A compilation can take about as much host memory as the process holds,
+        so they stay within the RSS limit and what the host has free; at most
+        four, and half the CPUs this process may run on.
+        """
+        if count < 2:
+            return 1
+        if self.compile_workers is not None:
+            return max(1, min(count, int(self.compile_workers)))
+        memory = _host_memory()
+        if memory is None:
+            return 1
+        rss, room = memory
+        if self.host_memory_limit_gib is not None:
+            room = min(room, self.host_memory_limit_gib*2**30-rss)
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+        return max(1, min(count, 4, cpus//2, int(room//max(rss, 2**30))))
+
+    def _compile_all(self, entries, limit):
+        """Compile ``entries``, name -> (build, argument, retry), under the static guard.
+
+        ``build()`` gives the jitted function for the current memory policy,
+        called on ``(argument, self.arrays)``; after a guard trip ``retry()``
+        changes the policy and says whether to build again. With one worker each
+        executable is lowered and compiled in turn, releasing the caches in
+        between, and a trip changes the policy of every later one. With more,
+        all are lowered first (the objective is traced once for all of them) and
+        then compiled concurrently: jaxlib releases the GIL while XLA compiles,
+        and XLA's passes over one module are mostly serial. Executables that
+        pass the guard keep their policy; one that trips is lowered again with
+        the policy its retry sets, and one whose device ran out of memory while
+        others compiled (autotuning) first gets the device to itself.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        entries, compiled = dict(entries), {}
+        while entries:
+            workers = self._compile_workers(len(entries))
+            if workers == 1:
+                for name, (build, argument, retry) in entries.items():
+                    while True:
+                        try:
+                            compiled[name] = self._compile(build(), (argument, self.arrays), name, limit)
+                            break
+                        except MemoryError:
+                            if not retry():
+                                raise
+                return compiled
+            policy = self._memory_policy()
+            lowered = {name: self._lower(build(), (argument, self.arrays), name)
+                       for name, (build, argument, _) in entries.items()}
+            self._release()
+
+            def attempt(name):
+                try:
+                    return self._compile(_Lowered(lowered[name]), (), name, limit)
+                except MemoryError as error:
+                    return error
+            start = time.perf_counter()
+            with ThreadPoolExecutor(workers) as pool:
+                outcomes = dict(zip(lowered, pool.map(attempt, lowered)))
+            for name, outcome in outcomes.items():
+                if getattr(outcome, 'device_exhausted', False):
+                    outcomes[name] = attempt(name)
+            self.timings['compile_seconds'] += time.perf_counter()-start
+            del lowered
+            self._release()
+            for name, outcome in outcomes.items():
+                if not isinstance(outcome, MemoryError):
+                    compiled[name] = outcome
+                    del entries[name]
+                # Another executable's retry this round already changed the policy.
+                elif self._memory_policy() == policy and not entries[name][2]():
+                    raise outcome
+        return compiled
