@@ -1,17 +1,20 @@
 """Strict, explicit MultiDimFit command configuration: generated Asimov or a selected dataset."""
-import argparse
 import math
 from pathlib import Path
 
-from .options import assignments, ranges, add_host_memory_option, host_memory_limit_gib
+# static_memory_limit_gib and add_static_memory_option are shared with AsymptoticLimits; kept importable from here.
+from .options import (assignments, ranges, add_host_memory_option, host_memory_limit_gib,  # noqa: F401
+                      add_static_memory_option, static_memory_limit_gib)
 # Shared with AsymptoticLimits; kept importable from here.
 from .combine_args import DISCRETE_DEFINITIONS, NATIVE_DEFINITIONS, split_runtime_definitions  # noqa: F401
 from ..progress_display import add_progress_options, progress_every
 
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
+# runtime.multidim_fit.MAX_GLOBAL_RESTARTS; not imported here to keep the CLI free of the fit stage.
+MAX_GLOBAL_RESTARTS = 3
 DISCRETE_MODES = ('independent', 'native-batched')
-ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic')
+ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic', 'unblinded')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
 IMPACT_ALGOS = ('impact', 'batch-impacts')
 
@@ -21,23 +24,10 @@ def dataset_kind(name):
     return 'asimov' if 'asimov' in name.lower() else 'observed'
 
 
-def static_memory_limit_gib(value):
-    value = float(value)
-    if not math.isfinite(value) or not 0 < value <= 16:
-        raise argparse.ArgumentTypeError('must be positive and at most 16 GiB')
-    return value
-
-
-def add_static_memory_option(parser):
-    parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
-                        type=static_memory_limit_gib, default=8.,
-                        help='XLA compiler memory guard per executable in GiB (default 8, at most 16; '
-                             'above 8 needs --backend gpu)')
-
-
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
+    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+                               add_runtime_definitions, non_native)
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
     add_pois(parser)
@@ -45,13 +35,16 @@ def add_multidim_command(commands):
                         help='Combine algorithms; none (default, as Combine) is the global fit only; '
                              'batch-impacts is non-native (many impacts in one job)')
     parser.add_argument('-P', '--parameters', action='append', default=[],
-                        help='Parameters to scan or fit: the POIs for grid/singles, the nuisance for impact, '
+                        help='Parameters to scan or fit: the POIs for grid (default all; a subset is scanned '
+                             'with the other POIs profiled or, with --floatOtherPOIs 0, fixed) and singles, '
+                             'the nuisance for impact, '
                              'the parameters for batch-impacts (default: the POI and every floating '
-                             'parameter). Comma-separated; may be repeated, as in Combine')
+                             'parameter but the shape parameters of profiled RooMultiPdf alternatives, '
+                             'which the JSON report lists). Comma-separated; may be repeated, as in Combine')
     parser.add_argument('--floatOtherPOIs', type=int, choices=(0, 1),
-                        help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed (0). Default as Combine: '
-                             '1 for impact, 0 otherwise. Every POI of grid and singles is in -P, so it changes '
-                             'nothing there; impact and batch-impacts implement 1 only')
+                        help='POIs of --redefineSignalPOIs not in -P float (1) or are fixed at their current '
+                             'values in every fit, the global fit included (0). Default as Combine: 1 for impact, '
+                             '0 otherwise')
     parser.add_argument('--saveInactivePOI', type=int, choices=(0, 1),
                         help='Write the POIs not in -P in the output tree (1) or not (0). Default as Combine: 1 '
                              'for impact, 0 otherwise; grid and singles have no such POI')
@@ -61,10 +54,11 @@ def add_multidim_command(commands):
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
-                        help='-1: fit the Asimov dataset generated from the starting values')
+                        help='-1: fit the Asimov dataset generated from the starting values. Without -t '
+                             'and -D, the observed data_obs, as Combine (needs --jax-analysis unblinded)')
     parser.add_argument('--dataset', '-D',
                         help='Fit this dataset instead of generating one: a workspace dataset, or an object '
-                             'path in the input file such as toys/toy_asimov. Exactly one of -t -1 and -D')
+                             'path in the input file such as toys/toy_asimov. At most one of -t -1 and -D')
     parser.add_argument('--snapshotName', help='Load this workspace snapshot before --setParameters')
     parser.add_argument('--freezeWithAttributes', default='',
                         help='Freeze every parameter carrying one of these attributes')
@@ -74,8 +68,21 @@ def add_multidim_command(commands):
     parser.add_argument('--firstPoint', type=int, default=0)
     parser.add_argument('--lastPoint', type=int)
     parser.add_argument('--saveNLL', action='store_true')
+    parser.add_argument('--saveSpecifiedNuis', default='',
+                        help='Write these nuisance parameters at each fit, as Combine: comma-separated names and '
+                             'groups, or all (also allConstrainedNuisances) for every nuisance not frozen. '
+                             'grid and none')
+    parser.add_argument('--saveSpecifiedIndex', default='',
+                        help='Write these RooCategory indices at each fit (int branches), as Combine: the '
+                             'profiled RooMultiPdf choice, or the fixed value. grid and none')
+    parser.add_argument('--expectSignal', type=float,
+                        help='With -t -1: generate the Asimov at r = X, over --setParameters (as Combine, for a '
+                             'POI named r only; otherwise, or without -t, it changes nothing). The fits start there')
     parser.add_argument('--saveWorkspace', action='store_true',
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
+    parser.add_argument('--saveFitResult', action='store_true',
+                        help='Write RooFitResult fit_mdf (the global fit and its Hesse covariance from the exact '
+                             'Hessian) in multidimfit<name>.root, as Combine does')
     add_runtime_definitions(parser)
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
     add_minimizer(parser)
@@ -97,14 +104,18 @@ def add_multidim_command(commands):
                        help="The fits' steps: migrad (default; Minuit2 Migrad's parabolic line search and "
                             "Davidon/BFGS update, with its EDM and Dcovar) or bfgs (Armijo line search, BFGS "
                             "update). Both stop at Migrad's EDM threshold; discrete fits use bfgs")
-    extra.add_argument('--backend', choices=('cpu', 'gpu'), default='gpu', help='Execution device')
-    extra.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'), default='reject',
-                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    add_backend(extra)
+    add_discrete_policy(extra)
     extra.add_argument('--jax-discrete-mode', choices=DISCRETE_MODES, default='independent',
                        help='Profiled RooMultiPdf driver: independent (alternatives share no shape '
                             'parameters), or native-batched (shared shapes, as native '
                             'MINIMIZER_multiMin_maskChannels=2; needs the workspace discreteParams order)')
     add_static_memory_option(extra)
+    extra.add_argument('--jax-global-restarts', dest='global_restarts', type=int, default=MAX_GLOBAL_RESTARTS,
+                       help='Global refits allowed when a grid point, impact lane or interval fit ends more than '
+                            '0.01 below the global fit (default %(default)s); each restarts the method from the '
+                            'lower point. 0 writes such points as they are, as Combine, and lists them in the JSON '
+                            'report (below_global_minimum)')
     extra.add_argument('--impact-method', choices=('auto',)+IMPACT_METHODS, default='auto',
                        help='Impact and singles intervals: profile (sequential root search, as Combine), '
                             'batched (all crossing searches as vmapped lanes of one device call, seeded '
@@ -141,7 +152,8 @@ def add_multidim_command(commands):
                        help='Parameters per --jax-impact-top call (default N + 1, the POI and the N '
                             'Hesse leaders first); batched calls share one executable')
     extra.add_argument('--jax-analysis', choices=ANALYSES, default='blind',
-                       help='Data policy for -D: an observed (non-Asimov) dataset is allowed only for '
+                       help='Data policy: observed (non-Asimov) data, -D or data_obs without -t, are allowed '
+                            'with unblinded (the explicit opt-in, for any workspace not of a blind analysis), '
                             'hig23006, hig21012 (published) or synthetic; blind (default) allows Asimov '
                             'datasets only')
     extra.add_argument('--impact-batch', type=int,
@@ -151,6 +163,16 @@ def add_multidim_command(commands):
     extra.add_argument('--workdir', type=Path, help='Directory for stage logs and receipts')
     extra.add_argument('--runtime', type=Path, help='Runtime prefix created by scripts/setup_runtime.sh')
     add_progress_options(extra)
+
+
+def device_widths(config):
+    """--jax-hessian-batch and --impact-batch not given: 1 on cpu, where wider lanes ran slower, 16 on gpu.
+
+    With --backend auto the controller calls it once the device is known."""
+    for key in ('hessian_batch', 'impact_batch'):
+        if config[key] is None:
+            config[key] = 1 if config['backend'] == 'cpu' else 16
+    return config
 
 
 def grid_counts(args, pois):
@@ -170,51 +192,66 @@ def grid_counts(args, pois):
 def request(args):
     from ..methods.multidim import grid_points
     from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
-                               resolve_strategy)
+                               resolve_strategy, threads_backend)
     resolve_input(args)
-    # Combine's strategy 1. Discrete profiling defaults to 0: its fits take BFGS steps, whose Dcovar
-    # would call for an exact Hessian after almost every fit; --cminDefaultMinimizerStrategy 1 or 2
-    # checks the full continuous fits over their active parameters.
-    resolve_strategy(args, 0 if args.discrete_policy == 'profile' else 1)
+    threads_backend(args)
+    explicit_profile = args.discrete_policy == 'profile'
+    # Combine's default strategy 1, also for profiled RooMultiPdf indices: the checks cover the full
+    # continuous fits over their active parameters.
+    resolve_strategy(args, 1)
     minimizer = minimizer_request(args)
     pois = args.poi.split(',')
     values = assignments(args.setParameters)
     bounds = ranges(args.setParameterRanges)
     (runtime_definitions, discrete_definitions, native_definitions, optimize_bounds,
      args.discrete_policy) = split_runtime_definitions(args.runtime_definitions, args.discrete_policy)
-    if (args.toys is None) == (args.dataset is None):
-        raise ValueError('Give exactly one of -t -1 (generated Asimov) and -D/--dataset')
+    if args.toys is not None and args.dataset is not None:
+        raise ValueError('Give at most one of -t -1 (generated Asimov) and -D/--dataset')
+    dataset = args.dataset
+    if args.toys is None and dataset is None:
+        if args.jax_analysis == 'blind':
+            raise ValueError('Without -t -1 or -D, MultiDimFit fits the observed data_obs, as Combine: pass '
+                             '--jax-analysis unblinded to allow observed data, or -t -1 for the Asimov dataset')
+        dataset = 'data_obs'
     selection = None
-    if args.dataset is not None:
+    if dataset is not None:
         from ..datasets import dataset_selection
-        selection = dataset_selection(args.dataset, analysis=args.jax_analysis, kind=dataset_kind(args.dataset))
+        try:
+            selection = dataset_selection(dataset, analysis=args.jax_analysis, kind=dataset_kind(dataset))
+        except ValueError as error:
+            if args.jax_analysis != 'blind':
+                raise
+            raise ValueError(f'{error}: -D {dataset} is observed data; --jax-analysis unblinded allows it') from None
         if args.saveWorkspace:
             raise ValueError('--saveWorkspace is not yet supported with -D')
     discrete_mode = args.jax_discrete_mode.replace('-', '_')
     if discrete_mode != 'independent' and args.discrete_policy != 'profile':
         raise ValueError('--jax-discrete-mode '+args.jax_discrete_mode+' requires --discrete-policy profile')
-    if args.static_memory_limit_gib > 8 and args.backend != 'gpu':
-        raise ValueError('--jax-static-memory-limit-gib above 8 requires --backend gpu')
     if not all(pois) or len(set(pois)) != len(pois):
         raise ValueError('Distinct nonempty POIs required')
-    if selection is None and any(assigned_value(values, poi) is None for poi in pois):
+    # Combine.cc: --expectSignal sets r for the toys only, and only a POI named r.
+    expect_signal = args.expectSignal if args.toys is not None and 'r' in pois else None
+    if expect_signal is not None and not math.isfinite(expect_signal):
+        raise ValueError('--expectSignal must be finite')
+    if selection is None and any(assigned_value(values, poi) is None and (poi != 'r' or expect_signal is None)
+                                 for poi in pois):
         raise ValueError('Explicit nominal Asimov --setParameters values required for every POI')
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
     names = [name for text in args.parameters for name in text.split(',')]
     if not all(names):
         raise ValueError('Empty -P parameter name')
-    if args.algo == 'grid':
-        if names and names != pois:
-            raise ValueError('-P must name the --redefineSignalPOIs for a grid; scanning a subset is not supported')
-        points = grid_points(pois, bounds, grid_counts(args, pois), args.firstPoint, args.lastPoint,
-                             align_edges=bool(args.alignEdges))
+    scanned = []
+    if args.algo in ('grid', 'none'):
+        # -P names the POIs to scan (all by default); MultiDimFit::runSpecific floats the others with
+        # --floatOtherPOIs 1 and fixes them with 0. --algo none, Combine's default, is the global fit,
+        # written as the best-fit row, and nothing else.
+        scanned = names or list(pois)
+        if len(set(scanned)) != len(scanned) or not set(scanned) <= set(pois):
+            raise ValueError(f'-P must name distinct POIs of --redefineSignalPOIs for --algo {args.algo}')
+        points = (grid_points(scanned, bounds, grid_counts(args, scanned), args.firstPoint, args.lastPoint,
+                              align_edges=bool(args.alignEdges)) if args.algo == 'grid' else [])
         parameters = []
-    elif args.algo == 'none':
-        # Combine's default: the global fit, written as the best-fit row, and nothing else.
-        if names and names != pois:
-            raise ValueError('-P must name the --redefineSignalPOIs for --algo none')
-        points, parameters = [], []
     else:
         if len(pois) != 1:
             raise ValueError('Impacts and singles currently require one POI')
@@ -227,16 +264,20 @@ def request(args):
         if args.algo == 'impact' and (len(parameters) != 1 or parameters == pois):
             raise ValueError('Impact requires one nuisance parameter')
         points = []
-    # Every POI of grid and singles is in -P: only the impacts have another POI.
     impact = args.algo in IMPACT_ALGOS
     float_other_pois = bool(impact if args.floatOtherPOIs is None else args.floatOtherPOIs)
     save_inactive_poi = bool(impact if args.saveInactivePOI is None else args.saveInactivePOI)
-    if impact and not float_other_pois:
-        raise ValueError(f'--floatOtherPOIs 0 with --algo {args.algo} is not implemented: combine-jax floats '
-                         'the POI in every fit, as --floatOtherPOIs 1 (Combine\'s default for impact)')
+    # MultiDimFit::runSpecific: with --floatOtherPOIs 0 the POIs not in -P are constant in every fit.
+    # Without -P, batch-impacts takes the POI first.
+    listed = scanned if args.algo in ('grid', 'none') else parameters
+    fixed_pois = [] if float_other_pois or listed is None else [p for p in pois if p not in listed]
+    for option in ('saveSpecifiedNuis', 'saveSpecifiedIndex'):
+        if getattr(args, option) and args.algo not in ('grid', 'none'):
+            raise ValueError(f'--{option} is implemented for --algo none and grid')
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
-    if args.saveWorkspace and args.discrete_policy == 'profile':
+    if args.saveWorkspace and explicit_profile:
+        # The default profile policy is checked at import, where the profiled indices are known.
         raise ValueError('--saveWorkspace does not yet record profiled RooMultiPdf choices')
     impact_method_default = args.impact_method == 'auto'
     if impact_method_default:
@@ -260,22 +301,25 @@ def request(args):
             raise ValueError('--jax-impact-chunk must be at least 2')
     elif args.impact_top_max is not None or args.impact_top_chunk is not None or args.impact_top_ratio != 3.5:
         raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
-    if args.hessian_batch is None:
-        args.hessian_batch = 1 if args.backend == 'cpu' else 16
-    if args.hessian_batch < 1:
+    if args.global_restarts < 0:
+        raise ValueError('--jax-global-restarts must not be negative')
+    if args.hessian_batch is not None and args.hessian_batch < 1:
         raise ValueError('--jax-hessian-batch must be positive')
-    if args.impact_batch is None:
-        args.impact_batch = 1 if args.backend == 'cpu' else 16
-    if args.impact_batch < 1:
+    if args.impact_batch is not None and args.impact_batch < 1:
         raise ValueError('--impact-batch must be positive')
-    return dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
+    config = dict(method='MultiDimFit', algo=args.algo, pois=pois, poi=pois[0],
         workspace=str(args.workspace.resolve()), datacard=str(args.datacard.resolve()) if args.datacard else None,
-        mass=args.mass, parameters=values, ranges=bounds, points=points, impact_parameters=parameters,
+        mass=args.mass, parameters=values, ranges=bounds, points=points, scan_pois=scanned,
+        impact_parameters=parameters,
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=list(filter(None, args.freezeNuisanceGroups.split(','))),
         run='expected' if selection is None else 'selected', no_fit_asimov=selection is None,
-        signal_strength=assigned_value(values, pois[0]), dataset=selection, snapshot=args.snapshotName,
-        toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi, **minimizer,
+        signal_strength=expect_signal if expect_signal is not None and pois[0] == 'r' else assigned_value(
+            values, pois[0]), expect_signal=expect_signal, save_specified_nuisances=args.saveSpecifiedNuis,
+        save_specified_index=list(filter(None, args.saveSpecifiedIndex.split(','))),
+        dataset=selection, snapshot=args.snapshotName,
+        toys=args.toys, float_other_pois=float_other_pois, save_inactive_poi=save_inactive_poi,
+        fixed_pois=fixed_pois, **minimizer,
         freeze_attributes=list(filter(None, args.freezeWithAttributes.split(','))),
         optimize_bounds=optimize_bounds, native_definitions=native_definitions, impact_top=args.impact_top,
         impact_top_max=args.impact_top_max, impact_top_ratio=args.impact_top_ratio,
@@ -287,7 +331,9 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
-        save_workspace=args.saveWorkspace, impact_method=args.impact_method, impact_method_default=impact_method_default,
+        global_restarts=args.global_restarts,
+        save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult, impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         seed_method=args.seed_method,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))
+    return config if args.backend == 'auto' else device_widths(config)

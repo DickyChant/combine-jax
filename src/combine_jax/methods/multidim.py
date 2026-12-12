@@ -25,6 +25,21 @@ class BelowGlobalMinimum(RuntimeError):
         self.record, self.values = record, values
 
 
+def below_global(driver, record, values):
+    """A conditional fit more than BELOW_GLOBAL_TOLERANCE below the global fit.
+
+    Raises BelowGlobalMinimum, for the runtime's global restart; or, when
+    ``driver.below_global`` is a list (--jax-global-restarts 0), lists the
+    fit there and returns, so that the point is written as it is, as Combine
+    writes it.
+    """
+    kept = getattr(driver, 'below_global', None)
+    if kept is None:
+        raise BelowGlobalMinimum(record, values)
+    # A batched lane's record has its delta_nll (and the fixed parameter value as 'value').
+    kept.append(dict(record, delta_nll=record.get('delta_nll', record['value']-driver.global_value)))
+
+
 def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
     """Combine's grid, with the last axis varying fastest.
 
@@ -53,29 +68,37 @@ def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
         for index in range(first, last+1)]
 
 
-def scan(driver, pois, points, *, nll0):
-    """Standard best-fit and grid rows; never silently clip a negative deltaNLL."""
+def scan(driver, pois, points, *, nll0, saved=(), categories=()):
+    """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
+
+    ``pois`` are the scanned POIs. Every row also writes the parameters
+    ``saved`` (--saveSpecifiedNuis, the POIs not scanned with --saveInactivePOI)
+    at its own fit, and the RooCategory indices ``categories``
+    (--saveSpecifiedIndex) as ``indices``.
+    """
     if driver.global_point is None:
         driver.global_minimum()
-    indices = [driver.names.index(n) for n in pois]
-    minimum = np.asarray(driver.global_point)[indices]
     baseline = driver.global_value
     common = dict(nll0=float(nll0), nll=baseline-driver.initial_nll)
-    rows = [dict(parameters=dict(zip(pois, map(float, minimum), strict=True)),
-                 deltaNLL=0., quantile=-1., **common)]
+
+    def indices(choices):
+        return dict(indices=category_values(driver, choices, categories)) if categories else {}
+    rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
+                 deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices))]
     for point in points:
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
         values, record = driver.profile(point)
         delta = record['value']-baseline
         if delta < -BELOW_GLOBAL_TOLERANCE:
-            raise BelowGlobalMinimum(record, values)
-        rows.append(dict(parameters=dict(point), deltaNLL=delta,
-                         quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common))
+            below_global(driver, record, values)
+        rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
+                         quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common,
+                         **indices(record.get('discrete_indices'))))
     return rows
 
 
-def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_accuracy=1e-6):
+def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_accuracy=1e-6, search=True):
     """Profile interval (native Minos/robustFit Up, not a Hessian surrogate).
 
     Bracket each side from the global estimate, respecting the imported bounds.
@@ -83,7 +106,8 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     explicit. A side whose search fails (a conditional fit that does not
     converge, e.g. from a NaN start, or no bracket) is 'unresolved': it reports
     the range edge, as Combine's robust search does, with the reason. Brent's method supplies a numerical crossing; its path differs
-    from Minos/robustFit and must be validated against native interval outputs.
+    from Minos/robustFit and must be validated against native interval outputs. ``search`` False keeps
+    the global RooMultiPdf choices in every fit (Combine's Minos); True searches them (--robustFit 1).
     """
     if driver.global_point is None:
         driver.global_minimum()
@@ -98,9 +122,9 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     target = driver.global_value+delta_nll
     trace = []
     def evaluate(value):
-        values, record = driver.profile({name: float(value)})
+        values, record = driver.profile({name: float(value)}, search=search)
         if record['value'] < driver.global_value-BELOW_GLOBAL_TOLERANCE:
-            raise BelowGlobalMinimum(record, values)
+            below_global(driver, record, values)
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
         return record['value']-target
     ends = []
@@ -112,7 +136,8 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
         try:
             ends.append(_interval_end(evaluate, center, bound, direction, scale, delta_nll,
                                       absolute_accuracy, relative_accuracy, name))
-        except BelowGlobalMinimum:
+        except (BelowGlobalMinimum, NotImplementedError):
+            # A parameter no conditional fit can fix is refused, not an unresolved side.
             raise
         except RuntimeError as exc:
             # As Combine's robust search ("No valid low-error found, will report difference to
@@ -152,26 +177,60 @@ def _interval_end(evaluate, center, bound, direction, scale, delta_nll, absolute
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
 
 
+def parameter_values(driver, point, names):
+    """``names``' values in the fit vector ``point``. A parameter the model holds
+    constant, such as a POI fixed by --floatOtherPOIs 0, has its value in
+    ``driver.constants``."""
+    point = np.asarray(point)
+    constants = getattr(driver, 'constants', {})
+    values = {}
+    for n in names:
+        if n in driver.names:
+            values[n] = float(point[driver.names.index(n)])
+        elif n in constants:
+            values[n] = float(constants[n])
+        else:
+            raise ValueError('Not a model parameter: '+n)
+    return values
+
+
+def category_values(driver, choices, names):
+    """RooCategory indices ``names`` at a fit whose profiled choices are ``choices``
+    (ordered as ``driver.categories``); an index the model does not profile has
+    its value in ``driver.constants``."""
+    profiled = list(getattr(driver, 'categories', ()))
+    choices = [] if choices is None else np.asarray(choices).tolist()
+    constants = getattr(driver, 'constants', {})
+    values = {}
+    for n in names:
+        if n in profiled:
+            values[n] = int(choices[profiled.index(n)])
+        elif n in constants:
+            values[n] = int(constants[n])
+        else:
+            raise ValueError('Not a RooCategory of the model: '+n)
+    return values
+
+
 def impact_rows(driver, poi, name, lower, upper, *, nll0):
     """The global row, then the parameter vectors at the lower and upper interval ends."""
     names = [poi] if name == poi else [poi, name]
-    ids = [driver.names.index(n) for n in names]
     common = dict(nll0=float(nll0), nll=driver.global_value-driver.initial_nll)
-    global_point = np.asarray(driver.global_point)
-    rows = [dict(parameters={n: float(global_point[i]) for n, i in zip(names, ids)},
-                 deltaNLL=0., quantile=-1., **common)]
+    rows = [dict(parameters=parameter_values(driver, driver.global_point, names), deltaNLL=0., quantile=-1., **common)]
     for point, quantile in [(lower, -.32 if name == poi else .32), (upper, .32)]:
-        point = np.asarray(point)
         # Native doSingles/doImpact never assign deltaNLL_ after the global
         # row. Keep the actual profile NLL in the receipt, not this branch.
-        rows.append(dict(parameters={n: float(point[i]) for n, i in zip(names, ids)},
-                         deltaNLL=0., quantile=quantile, **common))
+        rows.append(dict(parameters=parameter_values(driver, point, names), deltaNLL=0., quantile=quantile, **common))
     return rows
 
 
-def profile_impact(driver, poi, name, *, nll0, delta_nll=.5):
-    """One impact from the sequential profile interval and two more conditional fits."""
-    error = interval(driver, name, delta_nll=delta_nll)
+def profile_impact(driver, poi, name, *, nll0, delta_nll=.5, search=True):
+    """One impact from the sequential profile interval and two more conditional fits.
+
+    The two edge fits always search the RooMultiPdf choices (Combine's doImpact); the interval's
+    fits do with ``search`` (--robustFit 1), else they keep the global choices (Minos).
+    """
+    error = interval(driver, name, delta_nll=delta_nll, search=search)
 
     def end(side):
         if error[side]['status'] == 'unresolved':
@@ -191,10 +250,11 @@ def _start(driver, parameters):
         driver.global_minimum()
 
 
-def impacts(driver, poi, parameters, *, nll0, delta_nll=.5):
+def impacts(driver, poi, parameters, *, nll0, delta_nll=.5, search=True):
     """Many nuisance impacts sharing one global and one conditional executable."""
     _start(driver, parameters)
-    return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll) for name in parameters}
+    return {name: profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll, search=search)
+            for name in parameters}
 
 
 def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=False):
@@ -244,13 +304,31 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=Fa
     return output
 
 
+# Why batch-impacts without -P leaves a floating parameter out (``skipped_parameters``).
+DISCRETE_SHAPE = ('shape parameter of RooMultiPdf alternatives: a conditional fit cannot fix it while the '
+                  'indices are profiled')
+
+
 def floating_parameters(driver, poi):
-    """The POI, then every other parameter left floating in the global fit (combineTool's default set)."""
+    """The POI, then every other parameter left floating in the global fit (combineTool's default set).
+
+    Shape parameters of profiled RooMultiPdf alternatives (``driver.union``)
+    are left out, since a conditional fit cannot fix them
+    (``MultiDimProfiler._check_parameters``); ``skipped_parameters`` lists them.
+    """
     from ..tensor.parameter_info import fit_coordinates
-    free = [driver.names[int(i)] for i in fit_coordinates(driver.info)['free_indices']]
-    if poi not in free:
+    free = [int(i) for i in fit_coordinates(driver.info)['free_indices']]
+    names = [driver.names[i] for i in free if not driver.union[i]]
+    if poi not in names:
         raise ValueError('The POI is not floating: '+poi)
-    return [poi]+[n for n in free if n != poi]
+    return [poi]+[n for n in names if n != poi]
+
+
+def skipped_parameters(driver):
+    """The floating parameters ``floating_parameters`` leaves out, with the reason."""
+    from ..tensor.parameter_info import fit_coordinates
+    return [dict(parameter=driver.names[int(i)], reason=DISCRETE_SHAPE)
+            for i in fit_coordinates(driver.info)['free_indices'] if driver.union[int(i)]]
 
 
 def hesse_ranking(driver, poi, parameters, *, nll0, delta_nll=.5):
@@ -359,7 +437,7 @@ def adaptive_top_impacts(run, poi, ranking, top, *, chunk, max_parameters, ratio
 
 
 def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8, tolerance=5e-4,
-                    max_rounds=12, lane_count=None):
+                    max_rounds=12, lane_count=None, search=True):
     """Profile impacts with every (parameter, side) crossing search in one device call.
 
     See ``tensor.batched_impacts``. A parameter whose lane fails is redone
@@ -370,11 +448,13 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
     from ..tensor.batched_impacts import ACCEPTED
     _start(driver, parameters)
     lanes = driver.impact_crossings(parameters, delta_nll=delta_nll, batch_size=batch_size,
-                                    tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count)
-    below = [lane for lane in lanes if lane['status'] == 'below_global_minimum']
-    if below:
-        lowest = min(below, key=lambda lane: lane['delta_nll'])
-        raise BelowGlobalMinimum({k: v for k, v in lowest.items() if k != 'values'}, lowest['values'])
+                                    tolerance=tolerance, max_rounds=max_rounds, lane_count=lane_count,
+                                    discrete_every_fit=search)
+    # The lowest first: without --jax-global-restarts 0 it restarts the global fit. Otherwise these
+    # lanes are listed and, as failed lanes, redone sequentially below.
+    for lane in sorted((lane for lane in lanes if lane['status'] == 'below_global_minimum'),
+                       key=lambda lane: lane['delta_nll']):
+        below_global(driver, {k: v for k, v in lane.items() if k != 'values'}, lane['values'])
     sides = {}
     for lane in lanes:
         sides.setdefault(lane['parameter'], {})[lane['side']] = lane
@@ -385,7 +465,7 @@ def batched_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, batch_size=8
                 for side, lane in sides[name].items()}
         if any(end['status'] not in ACCEPTED for end in ends.values()):
             driver.ensure_conditional(1)
-            result = profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll)
+            result = profile_impact(driver, poi, name, nll0=nll0, delta_nll=delta_nll, search=search)
             result['interval'].update(algorithm=result['interval']['algorithm']+'_after_batched_lane_failure',
                                       batched_lanes=ends)
             output[name] = result

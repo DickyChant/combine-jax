@@ -177,3 +177,50 @@ def test_a_discrete_global_fit_restarts_from_a_conditional_point(multipdf_path):
     assert restart['restart'] and abs(driver.global_value-value) < 1e-4
     assert list(np.asarray(driver.global_indices)) == indices
     assert abs(float(driver.global_point[driver.names.index('r')])-r) < .02
+
+
+def test_without_robust_fit_the_search_keeps_the_global_choice_and_the_edges_search(multipdf_path):
+    # Combine without --robustFit 1: Minos keeps the RooMultiPdf indices, doImpact's two edge fits
+    # search them. The choice switches from 0 to 1 near r = 3.7 (DeltaNLL ~ 20), below the upper end
+    # at DeltaNLL = 21, so the fixed-choice crossing differs from the envelope's.
+    driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[('r',)])
+    driver.global_minimum()
+    assert np.asarray(driver.global_indices).tolist() == [0]
+    first = len(driver.records)
+    fixed = impacts(driver, 'r', ['r'], nll0=0., delta_nll=21., search=False)
+    searched = [r for r in driver.records[first:] if r['kind'] == 'conditional_1']
+    kept = [r for r in driver.records[first:] if r['kind'] == 'conditional_1_fixed_choice']
+    assert kept and all(r['discrete_indices'] == [0] for r in kept)
+    assert len(searched) == 2  # the two edge fits only
+    upper = fixed['r']['interval']['upper']
+    envelope = impacts(driver, 'r', ['r'], nll0=0., delta_nll=21.)['r']['interval']['upper']
+    assert upper['status'] == envelope['status'] == 'crossing'
+    _, at_fixed = driver.profile({'r': upper['value']}, search=False)
+    assert abs(at_fixed['value']-driver.global_value-21.) < 2e-3 and at_fixed['discrete_indices'] == [0]
+    assert upper['value'] < envelope['value']-1e-3  # the other choice is lower past the switch
+    # The batched lanes do the same: fixed-choice rounds, then one searching edge fit.
+    batched = batched_impacts(driver, 'r', ['r'], nll0=0., delta_nll=21., search=False)
+    assert any(k.startswith('impact_lanes_') and k.endswith('_edges') for k in driver.executables)
+    lane = batched['r']['interval']['upper']
+    np.testing.assert_allclose(lane['value'], upper['value'], atol=5e-3)
+    assert lane['discrete_indices'] == [1]
+    # Near the minimum no choice switches: both searches give the same ends.
+    names = ['r', 'lumi', 'background_norm']
+    np.testing.assert_allclose([ends(batched_impacts(driver, 'r', names, nll0=0., search=False), 'r')[n] for n in names],
+                               [ends(batched_impacts(driver, 'r', names, nll0=0.), 'r')[n] for n in names], atol=2e-3)
+
+
+def test_default_impacts_leave_out_the_alternative_shape_parameters(multipdf_path):
+    from combine_jax.methods.multidim import floating_parameters, skipped_parameters
+    driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[])
+    driver.global_minimum()
+    shapes = {'multi_slope', 'multi_c1', 'multi_c2'}
+    names = floating_parameters(driver, 'r')
+    assert names[0] == 'r' and not shapes & set(names) and {'lumi', 'background_norm'} <= set(names)
+    skipped = skipped_parameters(driver)
+    assert {s['parameter'] for s in skipped} == shapes and all('RooMultiPdf' in s['reason'] for s in skipped)
+    # The default list runs; naming such a parameter still stops with the reason.
+    assert batched_impacts(driver, 'r', names, nll0=0.).keys() == set(names)
+    for run in (impacts, batched_impacts):
+        with pytest.raises(NotImplementedError, match='discrete component shape parameter'):
+            run(driver, 'r', ['multi_slope'], nll0=0.)

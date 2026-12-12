@@ -131,3 +131,18 @@ def test_fast_bernstein_stored_matrix_and_implicit_coefficient(root,degree):
     values=model['sf'](model['old'].initial,model['arrays']['s'])
     actual=jax.jit(make_binned_function(compact))(values,jax.device_put(dict(compact.arrays)))
     np.testing.assert_allclose(actual,model['native'](model['old'].initial),rtol=0,atol=1e-9)
+
+
+@pytest.mark.parametrize('degree,lowest,restricted',[(0,1,False),(1,1,False),(3,1,False),(2,0,False),(3,1,True)])
+def test_polynomial_implicit_constant_and_exact_integrals(root,degree,lowest,restricted):
+    # The harness's absolute finite-difference steps need O(0.1) coefficients: a rescaled mass axis.
+    # The ranges keep the density positive at the harness's random points.
+    root=load_caching_nll();x=root.RooRealVar('px','',1.2,1.,1.8)
+    coefficients=[root.RooRealVar(f'pc{i}','',(.6 if i==0 and lowest==0 else 0.)+.05/(i+1),-.05,.3+(.6 if i==0 and lowest==0 else 0.)) for i in range(degree)]
+    shape=root.RooPolynomial('polynomial','',x,root.RooArgList(*coefficients),lowest)
+    if restricted:x.setRange(1.1,1.7)
+    model=bind_model(root,shape,[x],{'px':np.linspace(x.getMin(),x.getMax(),9)[1:-1]});check_model(model)
+    compact=pack_binned_channels(model['nodes'],model['rows'],model['scalar'],compact_data=True)
+    values=model['sf'](model['old'].initial,model['arrays']['s'])
+    actual=jax.jit(make_binned_function(compact))(values,jax.device_put(dict(compact.arrays)))
+    np.testing.assert_allclose(actual,model['native'](model['old'].initial),rtol=0,atol=1e-9)

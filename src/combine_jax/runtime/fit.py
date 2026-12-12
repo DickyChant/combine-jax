@@ -29,6 +29,19 @@ def verify(backend, *, threads=None):
     return devices
 
 
+def resolve_backend(path):
+    """--backend auto: gpu when JAX's default devices are GPUs, else cpu, written to ``path``.
+
+    Run without JAX_PLATFORMS, JAX tries every platform it has and falls back
+    to the CPU. The device check then applies the resolved backend's rules."""
+    import jax
+    devices = jax.devices()
+    backend = 'gpu' if devices[0].platform == 'gpu' else 'cpu'
+    Path(path).write_text(json.dumps(dict(backend=backend, devices=[dict(platform=d.platform, kind=d.device_kind)
+                                                                    for d in devices]))+'\n')
+    return backend
+
+
 def main(request_path, preparation_path, output):
     started = time.perf_counter()
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
@@ -51,7 +64,7 @@ def main(request_path, preparation_path, output):
     report = dict(provenance(), status='running', config=config, preparation=preparation,
         devices=[dict(platform=d.platform,kind=d.device_kind) for d in devices],
         versions={name:version(name) for name in ('jax','jaxlib','numpy','scipy')},
-        profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=8.)
+        profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'])
     if config['backend'] == 'gpu':
         report['versions']['jax-cuda12-plugin'] = version('jax-cuda12-plugin')
     monitor = Resources(config['backend']=='gpu', output,
@@ -100,5 +113,7 @@ def main(request_path, preparation_path, output):
 if __name__ == '__main__':
     if sys.argv[1] == '--verify':
         verify(sys.argv[2])
+    elif sys.argv[1] == '--resolve-backend':
+        resolve_backend(sys.argv[2])
     else:
         main(*sys.argv[1:])

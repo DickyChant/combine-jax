@@ -60,7 +60,7 @@ def test_native_runtime_definitions(parse):
         MINIMIZER_skipDiscreteIterations=1)
     assert config['discrete_definitions']['MINIMIZER_multiMin_maskChannels'] == 2
     assert config['runtime_definitions'] == {}
-    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'reject'
+    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'profile'
     for bad in ('MINIMIZER_MaxCalls=0', 'MINIMIZER_MaxCalls=many', 'OPTIMIZE_BOUNDS=2', 'FAST_VERTICAL_MORPH=2'):
         with pytest.raises(ValueError, match='Unsupported MultiDimFit runtime definition'):
             parse(words+['--X-rtd', bad])
@@ -164,7 +164,10 @@ def test_hessian_column_batches_give_the_same_covariance(counting_path, monkeypa
 
 def test_hessian_batch_option(parse):
     base = ['--algo', 'batch-impacts', '-D', 'toys/toy_asimov']
-    assert parse(base)['hessian_batch'] == 16 and parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
+    assert parse(base+['--backend', 'gpu'])['hessian_batch'] == 16
+    assert parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
+    # --backend auto (the default): set once the controller knows the device.
+    assert parse(base)['hessian_batch'] is None and parse(base)['backend'] == 'auto'
     assert parse(base+['--jax-hessian-batch', '4'])['hessian_batch'] == 4
     with pytest.raises(ValueError, match='--jax-hessian-batch must be positive'):
         parse(base+['--jax-hessian-batch', '0'])
@@ -215,3 +218,24 @@ def test_failed_covariance_reports_its_diagnosis(counting_path, monkeypatch):
     assert np.all(np.abs(covariance[0, 1:]) <= 1e-9*np.sqrt(covariance[0, 0]*np.diag(covariance)[1:]))
     np.testing.assert_allclose(covariance[1:, 1:], c[1:, 1:]-np.outer(c[1:, 0], c[0, 1:])/c[0, 0],
                                rtol=1e-6, atol=1e-9*np.max(np.abs(c)))
+
+
+def test_observed_data_need_an_explicit_opt_in(parse):
+    # Without -t or -D Combine fits data_obs: combine-jax needs --jax-analysis unblinded for that.
+    with pytest.raises(ValueError, match='--jax-analysis unblinded'):
+        parse(['--algo', 'singles'])
+    config = parse(['--algo', 'singles', '--jax-analysis', 'unblinded'])
+    assert config['dataset'] == dict(name='data_obs', kind='observed', analysis='unblinded',
+                                     observed_data_accessed=True, authorization='explicit --jax-analysis unblinded')
+    assert config['run'] == 'selected' and config['toys'] is None
+    assert parse(['-D', 'data_obs', '--jax-analysis', 'unblinded'])['dataset']['observed_data_accessed']
+    assert parse(['--jax-analysis', 'hig23006'])['dataset']['name'] == 'data_obs'
+    with pytest.raises(ValueError, match='prohibited for this blind analysis.*--jax-analysis unblinded'):
+        parse(['-D', 'data_obs'])
+    with pytest.raises(ValueError, match='at most one of -t -1'):
+        parse(['-t', '-1', '-D', 'toys/toy_asimov'])
+    # The opt-in leaves the blind-analysis refusal as it is.
+    from combine_jax.datasets import dataset_selection
+    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
+        dataset_selection('data_obs', analysis='blind', kind='observed')
+    assert not dataset_selection('toy', analysis='unblinded', kind='asimov')['observed_data_accessed']

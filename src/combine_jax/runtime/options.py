@@ -1,4 +1,5 @@
 """Strict Combine-style configuration for the expected-only public entrypoint."""
+import argparse
 import math
 
 from ..progress_display import add_progress_options, progress_every
@@ -14,7 +15,22 @@ def host_memory_limit_gib(value):
 
 def add_host_memory_option(parser):
     parser.add_argument('--host-memory-limit-gib', type=host_memory_limit_gib, default=11.,
-        help='Host RSS guard in GiB (default: 11); independent of the 8 GiB compiler guard')
+        help='Host RSS guard in GiB (default: 11); independent of the compiler guard '
+             '(--jax-static-memory-limit-gib)')
+
+
+def static_memory_limit_gib(value):
+    value = float(value)
+    if not math.isfinite(value) or not 0 < value <= 16:
+        raise argparse.ArgumentTypeError('must be positive and at most 16 GiB')
+    return value
+
+
+def add_static_memory_option(parser):
+    parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
+                        type=static_memory_limit_gib, default=8.,
+                        help='XLA compiler memory guard per executable in GiB (default 8, at most 16, on '
+                             'either backend; the host RSS guard still applies)')
 
 
 def assignments(text):
@@ -51,19 +67,27 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import add_input, add_minimizer, add_pois, add_runtime_definitions, non_native
+    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+                               add_runtime_definitions, non_native)
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
                         help='-1 only: accepted and written as iToy -1. The pre-fit expected limits never read '
                              'the data, so the Asimov data set changes nothing')
+    parser.add_argument('--expectSignal', type=float,
+                        help='With -t -1 and a POI named r: recorded, as Combine generates that Asimov at r = X. '
+                             'The expected limits of --run blind and --run expected --noFitAsimov use the pre-fit '
+                             'background-only Asimov (AsymptoticLimits::asimovDataset), so X changes nothing; the '
+                             'limit on the r = X Asimov is the observed row, not implemented')
     parser.add_argument('--mass', '-m', type=float, default=125.)
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
-    parser.add_argument('--run', choices=('blind','expected'), default='blind')
+    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='blind',
+                        help='blind (default) or expected with --noFitAsimov: the pre-fit expected limits. both '
+                             'and observed stop: observed limits are not implemented')
     parser.add_argument('--noFitAsimov', action='store_true')
     parser.add_argument('--rMax', type=float)
     parser.add_argument('--cl', '-C', type=float, default=.95)
@@ -77,12 +101,12 @@ def add_limits_command(commands):
                             'its fit methods only')
     extra = non_native(parser)
     add_host_memory_option(extra)
+    add_static_memory_option(extra)
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
-    extra.add_argument('--backend', choices=('cpu','gpu'), default='gpu', help='Execution device')
-    extra.add_argument('--discrete-policy', choices=('reject','fixed','profile'), default='reject',
-                       help='RooMultiPdf handling: reject, keep nominal choices, or profile')
+    add_backend(extra)
+    add_discrete_policy(extra)
     extra.add_argument('--jax-minimizer', dest='minimizer', choices=('bfgs', 'migrad'), default='bfgs',
                        help="bfgs (default) or migrad: Migrad's steps from Migrad's seed in the continuous fits, as "
                             "MultiDimFit's default; discrete fits take BFGS steps. With --cminDefaultMinimizerStrategy "
@@ -103,13 +127,18 @@ def add_limits_command(commands):
 
 def request(args):
     from .combine_args import (edm_validation, freeze_patterns, minimizer_request, resolve_input,
-                               resolve_strategy, split_runtime_definitions)
+                               resolve_strategy, split_runtime_definitions, threads_backend)
     resolve_input(args)
-    resolve_strategy(args, 0)
+    threads_backend(args)
+    resolve_strategy(args, 1)  # Combine's default
     minimizer = minimizer_request(args)
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
     runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(
         args.runtime_definitions, args.discrete_policy, 'AsymptoticLimits')
+    if args.run in ('both', 'observed'):
+        raise ValueError(f'--run {args.run}: observed AsymptoticLimits are not implemented (the observed limit '
+                         'and its post-fit expected bands need fits to the data); use --run blind or --run '
+                         'expected --noFitAsimov')
     if args.run == 'expected' and not args.noFitAsimov:
         raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:
@@ -120,6 +149,9 @@ def request(args):
         raise ValueError('Output name must not contain a path')
     if args.rMax is not None and (not math.isfinite(args.rMax) or args.rMax <= 0):
         raise ValueError('rMax must be positive and finite')
+    expect_signal = args.expectSignal if args.toys is not None and args.poi == 'r' else None
+    if expect_signal is not None and not math.isfinite(expect_signal):
+        raise ValueError('--expectSignal must be finite')
     return dict(workspace=str(args.workspace.resolve()),
         datacard=str(args.datacard.resolve()) if args.datacard else None,
         poi=args.poi, mass=args.mass, parameters=assignments(args.setParameters),
@@ -127,11 +159,12 @@ def request(args):
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=[s for s in args.freezeNuisanceGroups.split(',') if s],
         r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
+        expect_signal=expect_signal,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
         edm_validation=edm_validation(args), minimizer=args.minimizer, seed_method=args.seed_method,
         cpu_threads=getattr(args, 'threads', None),
-        template_convention='v10_density', float64=True, static_guard_gib=8.,
+        template_convention='v10_density', float64=True, static_guard_gib=args.static_memory_limit_gib,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         seed=args.seed, confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
         r_rel_accuracy=args.rRelAcc, progress_every=progress_every(args),

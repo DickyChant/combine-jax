@@ -142,7 +142,11 @@ def make_model_function(model, *, binned_gradient='ad', row_chunk_size=1024):
         buffers={key:{n:arrays[key+'__'+n] for n in fields} for key,fields in names.items()}
         buffers['offset']=arrays['offset']
         return function(theta,buffers)
-    return nll
+    # Jitted: a fit evaluates the NLL at several sites (start, line search, EDM
+    # checks, discrete passes), and a jitted callee is traced and lowered once
+    # for all of them (once per argument signature) instead of at every site.
+    import jax
+    return jax.jit(nll)
 
 
 LIKELIHOOD_KINDS=('counting_likelihood','template_likelihood','binned_likelihood')
@@ -200,10 +204,11 @@ def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
         profiles=tf(values,b['templates'])[1] if tf is not None else jnp.empty((0,),dtype=jnp.float64)
         return cf(values,profiles,b['constraints'])
 
-    blocks=[('counting',counting)]
-    if tf is not None:blocks.append(('templates',templates))
-    if bf is not None:blocks.append(('binned',binned))
-    blocks.append(('constraints',constraints))
+    import jax  # each block and the term vector traced once (``make_model_function``)
+    blocks=[('counting',jax.jit(counting))]
+    if tf is not None:blocks.append(('templates',jax.jit(templates)))
+    if bf is not None:blocks.append(('binned',jax.jit(binned)))
+    blocks.append(('constraints',jax.jit(constraints)))
 
     def terms(theta,arrays):
         b=buffers(arrays);values=sf(theta,b['scalars'])
@@ -213,7 +218,7 @@ def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
         if bf is not None:parts.append(bf(values,b['binned']))
         parts.append(cf(values,profiles,b['constraints']))
         return jnp.concatenate([jnp.reshape(p,(-1,)) for p in parts])
-    return terms,tuple(blocks)
+    return jax.jit(terms),tuple(blocks)
 
 
 def evaluate_model_numpy(model,theta):

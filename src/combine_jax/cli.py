@@ -52,6 +52,8 @@ def main():
     args = parser.parse_args(argv)
     if args.command in ('fit', 'scan', 'limit', 'limits', 'multidim'):
         from .runtime.cpu_threads import configure_cpu_threads
+        from .runtime.combine_args import threads_backend
+        threads_backend(args)
         threading = configure_cpu_threads(getattr(args, 'device', getattr(args, 'backend', 'cpu')), args.threads)
         args.threads = threading['requested']
     if args.command in ('import','fit','scan'):

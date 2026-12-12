@@ -80,7 +80,7 @@ def test_cws_options_parse_on_both_methods(name, monkeypatch):
     assert config['runtime_definitions'] == {'REMOVE_CONSTANT_ZERO_POINT': 1}
     assert config['discrete_definitions'] == DISCRETE
     assert config['native_definitions'] == {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
-    assert config['discrete_policy'] == 'reject'
+    assert config['discrete_policy'] == 'profile'
     json.dumps(config)  # the request is written as JSON
     if name == 'limits':
         assert config['run'] == 'blind' and config['signal_strength'] == 0.
@@ -119,7 +119,7 @@ def test_minimizer_tolerance_reaches_the_request(name):
     ('limits', '--X-rtd UNKNOWN_CHANGE=1', 'Unsupported AsymptoticLimits runtime definition'),
     ('impact', '--X-rtd MINIMIZER_multiMin_maskChannels=1', 'Unsupported MultiDimFit runtime definition'),
     ('limits', '--X-rtd MINIMIZER_skipDiscreteIterations --discrete-policy profile', 'skipDiscreteIterations'),
-    ('impact', '--floatOtherPOIs 0', '--floatOtherPOIs 0'), ('grid', '--floatOtherPOIs 2', '--floatOtherPOIs'),
+    ('grid', '--floatOtherPOIs 2', '--floatOtherPOIs'),
     ('singles', '--saveInactivePOI 2', '--saveInactivePOI'),
     ('limits', '--freezeParameters rgx{prop(}', '--freezeParameters'),
     ('grid', '--freezeParameters kl,rgx{prop_bin', '--freezeParameters'),
@@ -141,6 +141,18 @@ def test_runtime_definitions_are_shared_and_record_tmcso():
     config = request('limits', '--X-rtd MINIMIZER_skipDiscreteIterations --X-rtd OPTIMIZE_BOUNDS=0')
     assert config['discrete_policy'] == 'fixed' and 'optimize_bounds' not in config
     assert config['native_definitions']['OPTIMIZE_BOUNDS'] == 0
+
+
+@pytest.mark.parametrize('name', ['limits', 'grid'])
+def test_discrete_policy_defaults_to_profile_as_combine(name):
+    # Combine profiles every RooMultiPdf index that is not frozen; fixed and reject stay selectable.
+    assert request(name)['discrete_policy'] == 'profile'
+    for policy in ('fixed', 'reject'):
+        assert request(name, '--discrete-policy '+policy)['discrete_policy'] == policy
+    # Combine's switch for fixed choices selects fixed; with an explicit profile it contradicts it.
+    assert request(name, '--X-rtd MINIMIZER_skipDiscreteIterations')['discrete_policy'] == 'fixed'
+    with pytest.raises(ValueError, match='skipDiscreteIterations'):
+        request(name, '--X-rtd MINIMIZER_skipDiscreteIterations --discrete-policy profile')
 
 
 @pytest.mark.parametrize('text, parsed', [
@@ -177,11 +189,15 @@ def test_freeze_targets_as_combine():
     assert freeze_targets('rgx{.*}', variables, nuisances) == nuisances  # nuisance parameters only
     assert freeze_targets('rgx{kl}', variables, nuisances) == []  # matching none freezes none
     assert freeze_targets('var{k.}', variables, nuisances) == ['kl']  # any variable
-    with pytest.raises(ValueError, match='RooCategory pdf_index'):
-        freeze_targets('var{pdf_.*}', variables, nuisances, ['pdf_index'])
+    # RooCategory indices freeze by name or var{}; rgx{} reads the nuisance parameters only, as Combine.
+    categories = ['pdf_index', 'pdfindex_cat1']
+    assert freeze_targets('var{pdf_.*}', variables, nuisances, categories) == ['pdf_index']
+    assert freeze_targets('pdfindex_cat1', variables, nuisances, categories) == ['pdfindex_cat1']
+    assert freeze_targets('rgx{pdf.*}', variables, nuisances, categories) == []
+    assert freeze_targets('allConstrainedNuisances', variables, nuisances, categories) == nuisances
     assert freeze_targets('lumi*', variables, nuisances) == ['lumi', 'lumi_13TeV']  # plain names: fnmatch
     with pytest.raises(ValueError, match='matches no variable: missing'):
-        freeze_targets('missing', variables, nuisances)
+        freeze_targets('missing', variables, nuisances, categories)
 
 
 def test_set_parameters_rgx_as_combine():
@@ -217,6 +233,16 @@ def test_float_other_pois_and_save_inactive_poi_defaults_as_combine(name, given,
     assert (config['float_other_pois'], config['save_inactive_poi']) == expected
     batch = parse('-M MultiDimFit ws.root --algo batch-impacts -t -1 --redefineSignalPOIs r --setParameters r=1')
     assert batch['float_other_pois'] and batch['save_inactive_poi']
+
+
+@pytest.mark.parametrize('command, fixed', [
+    ('--algo impact -P lumi', []), ('--algo impact -P lumi --floatOtherPOIs 0', ['r']),
+    ('--algo batch-impacts -P lumi,bkg --floatOtherPOIs 0', ['r']),
+    # Without -P batch-impacts takes the POI, and singles has it in -P: nothing is fixed.
+    ('--algo batch-impacts --floatOtherPOIs 0', []), ('--algo singles --floatOtherPOIs 0', [])])
+def test_float_other_pois_0_fixes_the_pois_not_in_p(command, fixed):
+    config = parse(f'-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 {command}')
+    assert config['fixed_pois'] == fixed
 
 
 def edm_tolerances(monkeypatch, counting_path, **tolerance):
@@ -314,6 +340,66 @@ def impact_controller(tmp_path, monkeypatch, *extra):
         return handle['limit'].arrays(library='np')
 
 
+@pytest.mark.parametrize('found', ['cpu', 'gpu'])
+def test_backend_auto_is_resolved_before_the_device_check(tmp_path, monkeypatch, found):
+    from combine_jax.runtime import controller
+    prefix = tmp_path/'runtime'
+    prefix.mkdir()
+    (prefix/'runtime.json').write_text(json.dumps(dict(files={}, native_version='10.3.3',
+        native_library_sha256='test', native_cmssw='/unused', lcg_view='/unused')))
+    monkeypatch.setenv('JAX_PLATFORMS', 'cpu')
+    seen = {}
+
+    def stage(command, environment, log, *, rss_limit_mib):
+        seen[log.stem] = command, environment
+        if log.stem == 'backend_probe':
+            (log.parent/'backend.json').write_text(json.dumps(dict(backend=found)))
+        if log.stem == 'native_asimov':
+            raise RuntimeError('stop after the device check')
+        return dict(wall_seconds=0.)
+    monkeypatch.setattr(controller, 'stage', stage)
+    (tmp_path/'workspace.root').write_bytes(b'stand-in')
+    parser = argparse.ArgumentParser()
+    multidim_options.add_multidim_command(parser.add_subparsers(dest='command'))
+    words = ['multidim', str(tmp_path/'workspace.root'), '--redefineSignalPOIs', 'r', '-t', '-1',
+             '--setParameters', 'r=1', '--algo', 'impact', '-P', 'lumi', '--runtime', str(prefix)]
+    args = parser.parse_args(words+['--workdir', str(tmp_path/'work'), '--output', str(tmp_path/'impact.root')])
+    with pytest.raises(RuntimeError, match='stop after the device check'):
+        controller.run_limits(args, method='MultiDimFit')
+    # JAX picks the device itself in the probe; the device check and every later stage get the result.
+    probe, environment = seen['backend_probe']
+    assert '--resolve-backend' in probe and 'JAX_PLATFORMS' not in environment
+    command, environment = seen['device_check']
+    assert command[-2:] == ['--verify', found]
+    assert environment['JAX_PLATFORMS'] == ('cuda,cpu' if found == 'gpu' else 'cpu')
+    request = json.loads((tmp_path/'work'/'request.json').read_text())
+    width = 16 if found == 'gpu' else 1
+    assert (request['backend'], request['backend_requested']) == (found, 'auto')
+    assert request['hessian_batch'] == request['impact_batch'] == width
+    receipt = json.loads((tmp_path/'impact.json').read_text())
+    assert receipt['request']['backend'] == found
+    # An explicit backend runs no probe and keeps its own checks.
+    seen.clear()
+    args = parser.parse_args(words+['--backend', 'gpu', '--workdir', str(tmp_path/'work2'),
+                                    '--output', str(tmp_path/'impact2.root')])
+    with pytest.raises(RuntimeError, match='stop after the device check'):
+        controller.run_limits(args, method='MultiDimFit')
+    assert 'backend_probe' not in seen and seen['device_check'][0][-2:] == ['--verify', 'gpu']
+
+
+def test_resolve_backend_reads_jax_devices(tmp_path, monkeypatch):
+    import jax
+    from combine_jax.runtime.fit import resolve_backend
+    assert resolve_backend(tmp_path/'cpu.json') == 'cpu'
+    assert json.loads((tmp_path/'cpu.json').read_text())['backend'] == 'cpu'
+    monkeypatch.setattr(jax, 'devices', lambda: [SimpleNamespace(platform='gpu', device_kind='NVIDIA H100')])
+    assert resolve_backend(tmp_path/'gpu.json') == 'gpu'
+    # --threads is CPU only: it selects cpu under auto.
+    command = '-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 --threads 2'
+    assert parse(command)['backend'] == 'cpu'
+    assert parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r')['backend'] == 'auto'
+
+
 def test_impact_tree_writes_the_inactive_poi_and_itoy(tmp_path, monkeypatch):
     tree = impact_controller(tmp_path, monkeypatch)
     assert 'r' in tree and list(tree['lumi']) == [0., -1., 1.] and set(tree['iToy']) == {-1}
@@ -333,3 +419,29 @@ def test_limit_tree_itoy(tmp_path):
         write_limit_tree(tmp_path/f'{toy}.root', rows, toy=toy)
         with uproot.open(tmp_path/f'{toy}.root') as handle:
             assert np.all(handle['limit'].arrays(library='np')['iToy'] == toy)
+
+
+def test_save_specified_and_expect_signal_options():
+    base = '-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameterRanges r=0,2 '
+    config = parse(base+'--algo grid --setParameters r=1 --saveSpecifiedNuis all --saveSpecifiedIndex a,b')
+    assert config['save_specified_nuisances'] == 'all' and config['save_specified_index'] == ['a', 'b']
+    for algo in ('singles', 'impact -P lumi', 'batch-impacts'):
+        for option in ('--saveSpecifiedNuis lumi', '--saveSpecifiedIndex a'):
+            with pytest.raises(ValueError, match='implemented for --algo none and grid'):
+                parse(f'{base}--setParameters r=1 --algo {algo} {option}')
+    # --expectSignal: r's Asimov value with -t -1, over --setParameters, as Combine.cc.
+    config = parse(base+'--expectSignal 1.5')
+    assert config['expect_signal'] == 1.5 and config['signal_strength'] == 1.5
+    assert parse(base+'--expectSignal 1.5 --setParameters r=0.3')['signal_strength'] == 1.5
+    # Without -t, or without a POI named r, Combine ignores it; the other POIs still need values.
+    selected = parse('-M MultiDimFit ws.root -D toys/toy_asimov --redefineSignalPOIs r --expectSignal 1')
+    assert selected['expect_signal'] is None
+    with pytest.raises(ValueError, match='Explicit nominal'):
+        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
+    with pytest.raises(ValueError, match='Explicit nominal'):
+        parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    # AsymptoticLimits: recorded; the pre-fit expected limits use the background-only Asimov regardless.
+    limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind -t -1 --expectSignal 1')
+    assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.
+    limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind --expectSignal 1')
+    assert limits['expect_signal'] is None

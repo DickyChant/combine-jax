@@ -9,7 +9,7 @@ description = "CMS Combine's fits, scans, impacts and limits in JAX, in float64 
 license = "Apache-2.0"
 requires-python = ">=3.11"
 # pip install alone gives a complete installation ("pip mode"): native Combine from the
-# higgs-combine-tool wheel (Combine v11.0.0 with the createHistogram fix of
+# higgs-combine-tool wheel (Combine v11.1.0 with the createHistogram fix of
 # cms-analysis/HiggsAnalysis-CombinedLimit#1345, published as a DickyChant/combine_pypi release,
 # not on PyPI) on pip ROOT, and JAX. A CMSSW runtime from scripts/setup_runtime.py (--runtime)
 # still runs native Combine v10.3.3 instead.
@@ -20,7 +20,7 @@ dependencies = [
     "iminuit",
     "uproot>=5,<6",
     "root==0.1a12",
-    "higgs-combine-tool @ https://github.com/DickyChant/combine_pypi/releases/download/v11.0.0.post2/higgs_combine_tool-11.0.0.post2-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+    "higgs-combine-tool @ https://github.com/DickyChant/combine_pypi/releases/download/v11.1.0.post1/higgs_combine_tool-11.1.0.post1-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
 ]
 
 [project.optional-dependencies]

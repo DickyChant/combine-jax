@@ -26,10 +26,16 @@ def test_public_cli_blinding_and_combine_options():
     assert config['host_memory_limit_gib']==11.
     assert request(parse('--host-memory-limit-gib','30'))['host_memory_limit_gib']==30.
     assert request(parse('--backend','cpu','--threads','2'))['cpu_threads']==2
+    # The compiler guard goes up to 16 GiB on either backend, as for MultiDimFit.
+    for backend in ('cpu', 'gpu'):
+        assert request(parse('--backend',backend,'--jax-static-memory-limit-gib','16'))['static_guard_gib']==16.
+    with pytest.raises(SystemExit):
+        parse('--jax-static-memory-limit-gib','17')
     with pytest.raises(ValueError,match='pre-fit only'):
         request(parse('--run','expected'))
-    with pytest.raises(SystemExit):
-        parse('--run','observed')
+    for run in ('observed', 'both'):
+        with pytest.raises(ValueError, match='observed AsymptoticLimits are not implemented'):
+            request(parse('--run', run))
     with pytest.raises(ValueError,match='exactly one POI'):
         request(parse('--poi','r,r2'))
 
@@ -143,3 +149,14 @@ def test_memory_guard_preserves_parent_and_child_attribution(tmp_path):
     assert any(row['parent_pid'] in {p['pid'] for p in rows} for row in rows)
     assert evidence['detailed_process_sample'] and evidence['returncode'] != 0
     assert all('pss_mib' in row or 'smaps_error' in row for row in evidence['detailed_process_sample'])
+
+
+def test_limit_profiler_takes_the_16_gib_guard(counting_path):
+    from combine_jax.root_io import open_workspace
+    from combine_jax.tensor.limit_profile import LimitProfiler
+    from combine_jax.tensor.model import from_workspace
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace)
+    LimitProfiler(model, 'r', compiler_memory_limit_gib=16., defer_compile=True)
+    with pytest.raises(ValueError, match='must not exceed 16 GiB'):
+        LimitProfiler(model, 'r', compiler_memory_limit_gib=17., defer_compile=True)

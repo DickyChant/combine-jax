@@ -63,13 +63,20 @@ def main(request_path, generation_path, directory):
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    # The CMSSW runtime's importer venv has 11.0.0; pip mode imports with its native wheel (PIP_NATIVE).
+    # The CMSSW runtime's importer venv has 11.0.0 or 11.1.0.post1; pip mode imports with its native wheel
+    # (PIP_NATIVE).
     if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in ('11.0.0', *PIP_NATIVE):
         raise RuntimeError('Importer must use pip Combine 11.0.0, '+', '.join(PIP_NATIVE)+' / ROOT 6.40.00')
     cbshape, bounds = native_conventions(generation['root_version'])
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
     with open_workspace(generation['workspace']) as workspace:
+        if selected:
+            # The data policy again, now with the workspace's parameter names.
+            from ..datasets import dataset_selection
+            dataset_selection(config['dataset']['name'], analysis=config['dataset']['analysis'],
+                              kind=config['dataset']['kind'],
+                              parameter_names=[str(v.GetName()) for v in workspace.allVars()])
         name = generation['dataset']['name']
         identity = workspace_dataset_identity(workspace, name)
         data = workspace.data(name)
@@ -85,6 +92,9 @@ def main(request_path, generation_path, directory):
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':
         raise NotImplementedError('RooMultiPdf requires explicit --discrete-policy profile or fixed')
+    if config.get('save_workspace') and any(c.get('profiled') for c in choices.values()):
+        raise NotImplementedError('--saveWorkspace does not yet record profiled RooMultiPdf choices: freeze the '
+                                  'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(

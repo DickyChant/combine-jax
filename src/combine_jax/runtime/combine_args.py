@@ -5,11 +5,10 @@ Combine takes the workspace or datacard as a positional argument or with
 spellings (--workspace, --poi) stay accepted as aliases, so existing callers
 such as the inference jax backend keep working.
 
---cminDefaultMinimizerStrategy picks the convergence check. MultiDimFit
-defaults to 1, as Combine, and to 0 with --discrete-policy profile, whose
-BFGS steps would call for a Hessian after almost every fit; AsymptoticLimits
-defaults to 0. Both implement 0, 1 and 2, discrete fits included (their checks
-cover the active parameters of the full continuous fits). The other CascadeMinimizer options,
+--cminDefaultMinimizerStrategy picks the convergence check. Both methods
+default to 1, as Combine, and implement 0, 1 and 2, discrete fits included
+(their checks cover the active parameters of the full continuous fits). The
+other CascadeMinimizer options,
 --X-rtd and the rgx{} syntax of --setParameters and --freezeParameters are read
 here for both methods, with the values combine-jax implements; other values stop.
 """
@@ -64,12 +63,11 @@ def resolve_input(args):
 def add_strategy(parser):
     parser.add_argument('--cminDefaultMinimizerStrategy', type=int, choices=(0, 1, 2), default=None,
                         help='0: stop on the optimizer\'s estimated EDM, with no Hessian, as Minuit2 strategy 0. '
-                             '1 (MultiDimFit\'s default, as Combine): as Minuit2 strategy 1, check a converged fit '
+                             '1 (the default, as Combine): as Minuit2 strategy 1, check a converged fit '
                              'against the exact Hessian while Migrad\'s covariance estimate is uncertain '
                              '(Dcovar > 0.05). 2: check every converged fit against the exact Hessian, as Minuit2 '
-                             'strategy 2 at the end of each fit. MultiDimFit with --discrete-policy profile and '
-                             'AsymptoticLimits default to 0. Discrete fits check their full continuous fits over the '
-                             'active parameters; the short candidate fits that rank RooMultiPdf choices stay at 0')
+                             'strategy 2 at the end of each fit. Discrete fits check their full continuous fits over '
+                             'the active parameters; the short candidate fits that rank RooMultiPdf choices stay at 0')
 
 
 def resolve_strategy(args, default):
@@ -177,6 +175,25 @@ RUNTIME_DEFINITIONS_HELP = (
     'native stage only')
 
 
+def add_backend(parser):
+    parser.add_argument('--backend', choices=('auto', 'cpu', 'gpu'), default='auto',
+                        help='Execution device: auto (default) takes the GPU when JAX sees one, else the CPU, '
+                             'and records which; gpu requires exactly one full GPU. --threads selects cpu')
+
+
+def threads_backend(args):
+    """--threads is CPU only: with --backend auto it selects cpu."""
+    if getattr(args, 'backend', None) == 'auto' and getattr(args, 'threads', None) is not None:
+        args.backend = 'cpu'
+
+
+def add_discrete_policy(parser):
+    parser.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'),
+                        help='RooMultiPdf indices: profile (default, as Combine: every index not frozen is '
+                             'profiled), fixed (keep the workspace choices; the default with --X-rtd '
+                             'MINIMIZER_skipDiscreteIterations), or reject (stop on any RooMultiPdf)')
+
+
 def add_runtime_definitions(parser, note=''):
     parser.add_argument('--X-rtd', action='append', default=[], dest='runtime_definitions',
                         help=RUNTIME_DEFINITIONS_HELP+note)
@@ -188,8 +205,9 @@ def split_runtime_definitions(texts, discrete_policy, method='MultiDimFit'):
     Returns (runtime, discrete, native, optimize_bounds, discrete_policy).
     A NAME without a value is 1, as in Combine. MINIMIZER_skipDiscreteIterations
     is Combine's way to keep the RooMultiPdf choices fixed, so it selects
-    --discrete-policy fixed. TMCSO_*=0 joins the native group: the native stage
-    sets both to 0 anyway.
+    --discrete-policy fixed. A policy not given (None) is Combine's default,
+    profile. TMCSO_*=0 joins the native group: the native stage sets both to 0
+    anyway.
     """
     runtime, discrete, native, optimize_bounds = {}, {}, {}, True
     for definition in texts:
@@ -214,7 +232,7 @@ def split_runtime_definitions(texts, discrete_policy, method='MultiDimFit'):
             native[name] = int(value or NATIVE_DEFINITIONS[name])
         else:
             raise ValueError(f'Unsupported {method} runtime definition: '+definition)
-    return runtime, discrete, native, optimize_bounds, discrete_policy
+    return runtime, discrete, native, optimize_bounds, discrete_policy or 'profile'
 
 
 def regex(text, option):

@@ -26,8 +26,10 @@ import time
 # vertical-morphing template caches, by the bin width. With it they follow v10.3.3. 11.0.0.post2
 # adds Python-only fixes for ROOT 6.40's null-pointer comparisons: text2workspace.py no longer stops
 # on formula rateParams that name a later parameter, nor combineTool.py -M Impacts on parameters
-# without a constraint pdf. Its native library is post1's.
-PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40'}
+# without a constraint pdf. Its native library is post1's. 11.1.0.post1 is Combine v11.1.0 with the same
+# three fixes; it also reads workspaces written by Combine v11.1.0, whose RooBernsteinFast<N> layout the
+# 11.0 library reads with empty object names.
+PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40', '11.1.0.post1': '6.40'}
 
 
 def digest(path):
@@ -48,26 +50,52 @@ def regex(text, prefix='rgx'):
 def freeze_targets(pattern, variables, nuisances, categories=()):
     """The names one --freezeParameters entry freezes, as Combine.cc's parseRegex.
 
-    rgx{regex}: the ModelConfig nuisance parameters it matches in full (after
-    --redefineSignalPOIs). var{regex}: the workspace RooRealVars it matches in
-    full; a RooCategory match stops, as freezing an index is not implemented.
-    An expression matching nothing freezes nothing, as in Combine. Any other
-    entry is an fnmatch pattern over the RooRealVars that must match one
-    (Combine reads it literally and only warns when it is missing).
+    allConstrainedNuisances: the ModelConfig nuisance parameters (after
+    --redefineSignalPOIs). rgx{regex}: those it matches in full. var{regex}:
+    the workspace RooRealVars and RooCategory indices it matches in full. An
+    expression matching nothing freezes nothing, as in Combine. Any other entry
+    is an fnmatch pattern over the RooRealVars and RooCategory indices that
+    must match one (Combine reads it literally and only warns when it is missing).
     """
+    if pattern == 'allConstrainedNuisances':
+        return list(nuisances)
     expression = regex(pattern)
     if expression:
         return [name for name in nuisances if expression.fullmatch(name)]
+    names = list(variables)+list(categories)
     expression = regex(pattern, 'var')
     if expression:
-        indices = [name for name in categories if expression.fullmatch(name)]
-        if indices:
-            raise ValueError(pattern+' matches RooCategory '+indices[0]+'; freezing an index is not implemented')
-        return [name for name in variables if expression.fullmatch(name)]
-    found = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
+        return [name for name in names if expression.fullmatch(name)]
+    found = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
     if not found:
         raise ValueError('Freeze pattern matches no variable: '+pattern)
     return found
+
+
+def freeze_parameters(ws, config, nuisances, pois):
+    """Set constant what --freezeParameters, --freezeNuisanceGroups and --freezeWithAttributes name.
+
+    RooRealVars and RooCategory indices, as Combine's utils::setAllConstant: a
+    frozen RooMultiPdf index keeps its value (--setParameters or the
+    workspace's) and is not profiled. Returns the frozen names.
+    """
+    variables = {v.GetName(): v for v in ws.allVars()}
+    categories = [c.GetName() for c in ws.allCats()]
+    frozen = set()
+    for pattern in config['freeze']:
+        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
+    for group in config['freeze_groups']:
+        members = ws.set('group_'+group)
+        if not members:
+            raise ValueError('Unknown nuisance group '+group)
+        frozen.update(v.GetName() for v in members)
+    for attribute in config.get('freeze_attributes', []):
+        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
+    if set(pois) & frozen:
+        raise ValueError('Cannot freeze a requested POI')
+    for name in frozen:
+        (variables[name] if name in variables else ws.cat(name)).setConstant(True)
+    return frozen
 
 
 def assignment_targets(name, variables, categories):
@@ -85,6 +113,58 @@ def assignment_targets(name, variables, categories):
     if name in categories:
         return [], [name]
     raise ValueError('Unknown assigned parameter '+name)
+
+
+def fix_pois(ws, names):
+    """--floatOtherPOIs 0: these POIs stay constant at their current values in every fit; returns them."""
+    values = {}
+    for name in names:
+        variable = ws.var(name)
+        variable.setConstant(True)
+        values[name] = float(variable.getVal())
+    return values
+
+
+def saved_outputs(ws, config, nuisances, pois):
+    """--saveSpecifiedNuis and --saveSpecifiedIndex as MultiDimFit::initOnce, with start values.
+
+    'all' (or allConstrainedNuisances, Combine's --freezeParameters keyword for
+    the same set) names every ModelConfig nuisance parameter in ``nuisances``
+    (frozen ones are not: Combine removes them); otherwise each comma-separated
+    entry is a group (its group_<name> set) or a nuisance parameter, and a POI
+    is skipped. Returns ({nuisance: value}, {category: index}); the fit stage
+    writes the values of those its model does not fit.
+    """
+    text = config.get('save_specified_nuisances') or ''
+    if text in ('all', 'allConstrainedNuisances'):
+        names = list(nuisances)
+    else:
+        names = []
+        for token in filter(None, text.split(',')):
+            group = ws.set('group_'+token)
+            names += [v.GetName() for v in group] if group else [token]
+    values = {}
+    for name in names:
+        if name in pois or name in values:
+            continue
+        if name not in nuisances:
+            raise ValueError('Nuisance parameter '+name+' not in model.')
+        values[name] = float(ws.var(name).getVal())
+    indices = {}
+    for name in config.get('save_specified_index') or ():
+        category = ws.cat(name)
+        if not category:
+            raise ValueError(name+' not a RooCategory.')
+        indices[name] = int(category.getIndex())
+    return values, indices
+
+
+def apply_expect_signal(ws, value):
+    """--expectSignal X with -t -1: Combine.cc generates the Asimov at r = X, over --setParameters."""
+    r = ws.var('r')
+    if not r.getMin() <= value <= r.getMax():
+        raise ValueError('--expectSignal outside the range of r')
+    r.setVal(value)
 
 
 def discrete_snapshot(workspace):
@@ -133,7 +213,7 @@ def generate(request_path, directory):
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
         if (config['dataset']['kind'] == 'observed'
-                and config['dataset']['analysis'] not in ('hig23006', 'hig21012', 'synthetic')):
+                and config['dataset']['analysis'] not in ('hig23006', 'hig21012', 'synthetic', 'unblinded')):
             raise ValueError('Observed data are not authorized for this analysis')
     elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
         raise ValueError('Native generation is blinded, pre-fit background-only')
@@ -231,21 +311,10 @@ def generate(request_path, directory):
             if not variable.getMin() <= value <= variable.getMax():
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
-    frozen = set()
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    for pattern in config['freeze']:
-        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
-    for group in config['freeze_groups']:
-        members = ws.set('group_'+group)
-        if not members:
-            raise ValueError('Unknown nuisance group '+group)
-        frozen.update(v.GetName() for v in members)
-    for attribute in config.get('freeze_attributes', []):
-        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
-    if set(requested_pois) & frozen:
-        raise ValueError('Cannot freeze a requested POI')
-    for name in frozen:
-        variables[name].setConstant(True)
+    frozen = freeze_parameters(ws, config, nuisances, requested_pois)
+    if multidim and config.get('expect_signal') is not None:
+        apply_expect_signal(ws, config['expect_signal'])
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
@@ -305,6 +374,9 @@ def generate(request_path, directory):
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
     poi.setVal(signal_strength); poi.setConstant(False)
+    fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
+    saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
+                                                   requested_pois)
     nll0 = None
     removed_bounds = {}
     if multidim:
@@ -350,7 +422,8 @@ def generate(request_path, directory):
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen),
+        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
+        saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
         root_version=R.gROOT.GetVersion(), combine_version=version,

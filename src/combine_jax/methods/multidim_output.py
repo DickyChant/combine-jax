@@ -24,25 +24,28 @@ def impact_file_name(parameter, *, poi, name='Test', mass=125., seed=123456):
 
 
 def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
-    """``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0."""
+    """``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0. A row's
+    ``indices`` (--saveSpecifiedIndex) are int branches after the parameters."""
     import numpy as np
     import uproot
     if not rows or rows[0]['quantile'] != -1 or rows[0]['deltaNLL'] != 0:
         raise ValueError('First row must be the global best fit')
     names = tuple(rows[0]['parameters'])
+    categories = tuple(rows[0].get('indices', {}))
     fields = dict(limit='float64', limitErr='float64', mh='float64',
         syst='int32', iToy='int32', iSeed='int32', iChannel='int32',
         t_cpu='float32', t_real='float32', quantileExpected='float32',
         deltaNLL='float32', nll0='float64', nll='float64')
-    if set(names) & set(fields):
+    if (set(names) | set(categories)) & set(fields) or set(names) & set(categories):
         raise ValueError('Parameter name collides with standard Combine output branch')
     fields.update({name: 'float32' for name in names})
+    fields.update({name: 'int32' for name in categories})
     count = len(rows)
     arrays = {n: np.zeros(count, dtype=d) for n, d in fields.items()}
     for i, row in enumerate(rows):
-        if set(row['parameters']) != set(names):
+        if set(row['parameters']) != set(names) or set(row.get('indices', {})) != set(categories):
             raise ValueError('Inconsistent output parameters')
-        for name, value in row['parameters'].items():
+        for name, value in {**row['parameters'], **row.get('indices', {})}.items():
             arrays[name][i] = value
         for name in ('deltaNLL', 'nll0', 'nll'):
             arrays[name][i] = row[name]

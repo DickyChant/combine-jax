@@ -229,6 +229,9 @@ class MultiDimProfiler(ProfileCompiler):
         self.info = model_parameter_info(model)
         self.names = self.info.metadata['names']
         self.discrete = 'discrete_profile' in model.metadata
+        # The RooCategory of each entry of the profiled index vectors (``global_indices``, records).
+        self.categories = ([c['name'] for c in model.metadata['discrete_profile']['categories']]
+                           if self.discrete else [])
         if edm_validation not in ('estimated', 'minuit', 'exact_hessian'):
             raise ValueError('Unknown EDM validation policy')
         global_edm_validation = global_edm_validation or edm_validation
@@ -247,6 +250,9 @@ class MultiDimProfiler(ProfileCompiler):
                                      if not n.startswith('parameter_info__')})
         self.initial = jax.device_put(self.info.arrays['initial'])
         self.global_point = self.global_value = self.global_indices = None
+        # Values of parameters the model holds constant that outputs still name, such as POIs
+        # fixed by --floatOtherPOIs 0; the runtime sets them.
+        self.constants = {}
         # Gradients pull back through all instances of a shape operator at once,
         # and exact AD Hessians (strategy 1 and 2 EDM checks, the global
         # covariance) reuse the gradient's linearization for every column. The
@@ -254,10 +260,9 @@ class MultiDimProfiler(ProfileCompiler):
         # memory-saving pair, sequential shape pullbacks with Hessian
         # intermediates recomputed per column (``_economize``): on HIG-21-012
         # a gradient takes 32 ms instead of 2.4 ms and a Hessian 69 s instead of
-        # 2 s, the same to 1e-11. Discrete fits are built once, here, so a
-        # discrete model keeps sequential pullbacks throughout.
-        self._functions = {policy: make_model_function(model, binned_gradient=policy) for policy in
-                           (('structural_sequential',) if self.discrete else ('structural', 'structural_sequential'))}
+        # 2 s, the same to 1e-11. Discrete fits are built here for both pairs.
+        self._functions = {policy: make_model_function(model, binned_gradient=policy)
+                           for policy in ('structural', 'structural_sequential')}
         self.gradient_policy = next(iter(self._functions))
         self.curvature_linearization = 'reuse'
         function = self._function = self._functions[self.gradient_policy]
@@ -296,14 +301,13 @@ class MultiDimProfiler(ProfileCompiler):
         groups = [tuple(group) for group in conditional_parameters]
         for group in groups:
             self._check_parameters(group)
-        # The seed executable compiles at its first use (``_seed``), halving its
-        # batch width when the static memory guard trips.
         representatives = {len(group): group for group in groups}
         representatives[0] = ()
         self.discrete_driver = None
         if self.discrete:
             from .discrete import make_discrete_channels_function
-            small = make_discrete_channels_function(model)
+            channel_functions = {policy: make_discrete_channels_function(model, gradient=policy)
+                                 for policy in self._functions}
             # Independent shapes use the sequential native ordering; shared
             # shapes (e.g. HIG-23-006) need the native masking replay driver.
             self.discrete_driver = model.metadata['discrete_profile'].get('driver', 'independent')
@@ -314,35 +318,46 @@ class MultiDimProfiler(ProfileCompiler):
             else:
                 raise ValueError('Unknown imported discrete profile driver: '+repr(self.discrete_driver))
 
-            def discrete_fit(options):
-                return factory(model, _full_function=function, _channel_function=small,
+            def discrete_fit(policy, options):
+                return factory(model, _full_function=self._functions[policy],
+                               _channel_function=channel_functions[policy],
                                discrete_tolerance=discrete_tolerance, **options)
             short = fit_coordinates(self.info, fixed={n: float(v) for n, v, used in
                 zip(self.names, self.info.arrays['initial'], self.union, strict=True) if not used})
             self.arrays.update(jax.device_put({'discrete_fit__'+n: short[n] for n in COORDINATE_FIELDS}))
-            # Built now, for both Hessian linearizations (``_economize``), so that
-            # the returned closures hold no reference to the host model. The
+            # Built now, for every memory policy (``_economize``), so that the
+            # returned closures hold no reference to the host model. The
             # strategy 1 and 2 checks see only the active parameters (``active_free``).
-            self._discrete_fits = {(validation, linearization): discrete_fit(dict(
+            self._discrete_fits = {(validation, policy, linearization): discrete_fit(policy, dict(
                 self._fit_options, edm_validation=validation, curvature_linearization=linearization))
-                for validation in {edm_validation, global_edm_validation} for linearization in ('reuse', 'recompute')}
-            self._discrete_conditional_fit = self._discrete_fits[edm_validation, 'reuse']
+                for validation in {edm_validation, global_edm_validation} for policy in self._functions
+                for linearization in ('reuse', 'recompute')}
         for count, group in representatives.items():
-            coordinates = self._coordinate_template({n: float(self.info.arrays['initial'][self.names.index(n)])
-                                                      for n in group})
-            validation = global_edm_validation if not count else edm_validation
-            key = 'global' if count == 0 else 'conditional_'+str(count)
-            self._coordinates[key] = jax.device_put(coordinates)
-            if self.discrete:
-                self._pending_compile[key] = (self._discrete_builder(validation), self._coordinates[key],
-                                              _executable_kind(validation))
-            else:
-                self._pending_compile[key] = (self._scan_builder(validation), self._coordinates[key],
-                                              _executable_kind(validation))
+            self._register(count, group, global_edm_validation if not count else edm_validation)
+        # The seed (Migrad's g2) of the global fit, and of the conditional fits at the
+        # global choice of every RooMultiPdf, compiles with the fits; a compressed seed
+        # is planned at its first point (``seed.py``).
+        if (not self.discrete or len(representatives) > 1) and (seed_method == 'direct' or self._seed_terms is None):
+            from .seed import direct_seed_function, halve_seed_batch
+            self._pending_compile['seed_scale'] = (lambda: direct_seed_function(self),
+                (self.initial, self._seed_inputs), lambda: halve_seed_batch(self))
         jax.block_until_ready(self.arrays)
         self.timings['prepare_seconds'] = time.perf_counter()-started
         if not defer_compile:
             self.compile()
+
+    def _register(self, count, group, validation):
+        """Queue the fit executable with ``group`` (``count`` parameters) fixed, the global fit
+        for none; with RooMultiPdf indices also the conditional fit at the global choices."""
+        import jax
+        key = 'global' if count == 0 else 'conditional_'+str(count)
+        self._coordinates[key] = jax.device_put(self._coordinate_template(
+            {n: float(self.info.arrays['initial'][self.names.index(n)]) for n in group}))
+        kind = _executable_kind(validation)
+        builder = self._discrete_builder if self.discrete else self._scan_builder
+        self._pending_compile[key] = (builder(validation), self._coordinates[key], kind)
+        if self.discrete and count:
+            self._pending_compile[key+'_fixed_choice'] = (self._scan_builder(validation), self._coordinates[key], kind)
 
     def _check_parameters(self, names):
         if not names or len(set(names)) != len(names):
@@ -395,7 +410,7 @@ class MultiDimProfiler(ProfileCompiler):
         built = {}
 
         def current():
-            key = edm_validation, self.curvature_linearization
+            key = edm_validation, self.gradient_policy, self.curvature_linearization
             if key not in built:
                 built[key] = jax.jit(discrete_scan(self._discrete_fits[key]))
             return built[key]
@@ -419,16 +434,11 @@ class MultiDimProfiler(ProfileCompiler):
         return False
 
     def compile(self):
-        for name in tuple(self._pending_compile):
-            build, argument, kind = self._pending_compile.pop(name)
-            while True:
-                try:
-                    self.executables[name] = self._compile(build(), (argument, self.arrays),
-                                                          name, self._compiler_memory_limit_gib)
-                    break
-                except MemoryError:
-                    if not self._economize(kind):
-                        raise
+        """Compile the queued executables (``_compile_all``); a guard trip economizes (``_economize``)."""
+        pending, self._pending_compile = self._pending_compile, {}
+        entries = {name: (build, argument, kind if callable(kind) else (lambda kind=kind: self._economize(kind)))
+                   for name, (build, argument, kind) in pending.items()}
+        self.executables.update(self._compile_all(entries, self._compiler_memory_limit_gib))
 
     def _fit(self, key, coordinates, fixed, arrays):
         import jax
@@ -445,9 +455,11 @@ class MultiDimProfiler(ProfileCompiler):
         fields += tuple(n for n in ('inverse_uncertainty', 'hessian_made_posdef') if n in result)
         record = {n: v.item() for n, v in jax.device_get({n: result[n][0] for n in fields}).items()}
         record.update(kind=key, fixed=dict(fixed), execution_seconds=elapsed)
-        if self.discrete:
+        if self.discrete and 'discrete_indices' in result:
             record.update({n: jax.device_get(result[n][0]).tolist() for n in
                 ('discrete_indices', 'candidate_failures', 'continuous_fits', 'short_fits')})
+        elif self.discrete:  # a fit at the global choice of every RooMultiPdf
+            record['discrete_indices'] = jax.device_get(arrays['binned__discrete_indices']).tolist()
         self.records.append(record)
         if self.fit_progress:
             self.fit_progress(dict(record))
@@ -500,7 +512,14 @@ class MultiDimProfiler(ProfileCompiler):
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
 
-    def profile(self, fixed):
+    def profile(self, fixed, *, search=True):
+        """The conditional fit with ``fixed`` parameters held, from the global point.
+
+        With RooMultiPdf indices, ``search`` runs the discrete search in the fit (Combine's
+        minimizer with its discrete loop, as in --robustFit 1 and at impact edges); without it
+        the fit keeps the global choice of every index, as Combine's Minos does, and starts from
+        Migrad's seed there.
+        """
         import jax
         import jax.numpy as jnp
         self._check_parameters(tuple(fixed))
@@ -514,21 +533,39 @@ class MultiDimProfiler(ProfileCompiler):
         c = jax.device_put(self._coordinate_template(fixed))
         indices = jnp.asarray([self.names.index(n) for n in fixed], dtype=jnp.int32)
         reference = self.global_point.at[indices].set(jnp.asarray(list(fixed.values())))[None, :]
-        if self.discrete:
+        if self.discrete and search:
             arrays = {**self.arrays, 'binned__discrete_indices': self.global_indices}
             free = c['free_indices'][0]
             c = {**c, 'reference': reference,
                  'lower': (c['physical_lower']-reference[:, free])/c['scale'],
                  'upper': (c['physical_upper']-reference[:, free])/c['scale']}
         else:
-            arrays = self.arrays
+            arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices} if self.discrete
+                      else self.arrays)
             c = seeded(c, reference, self._conditional_seed(arrays))
+            if self.discrete:
+                key = self._fixed_choice_executable(key, c, arrays)
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
 
+    def _fixed_choice_executable(self, key, coordinates, arrays):
+        """The continuous conditional fit of a RooMultiPdf model at fixed indices, compiled on first use."""
+        name = key+'_fixed_choice'
+        if name not in self.executables:
+            validation = self._fit_options['edm_validation']
+            build = self._scan_builder(validation)
+            while True:
+                try:
+                    self.executables[name] = self._compile(build(), (coordinates, arrays), name,
+                                                           self._compiler_memory_limit_gib)
+                    break
+                except MemoryError:
+                    if not self._economize(_executable_kind(validation)):
+                        raise
+        return name
+
     def ensure_conditional(self, count):
         """Compile the executable for ``count`` fixed parameters if it is missing."""
-        import jax
         key = 'conditional_'+str(count)
         if key in self.executables:
             return
@@ -536,11 +573,7 @@ class MultiDimProfiler(ProfileCompiler):
         group = [n for n, lo, hi in zip(self.names, a['lower'], a['upper'], strict=True) if lo != hi][:count]
         if len(group) != count:
             raise ValueError('Fewer floating parameters than the fixed-parameter count')
-        self._coordinates[key] = jax.device_put(self._coordinate_template(
-            {n: float(a['initial'][self.names.index(n)]) for n in group}))
-        validation = self._fit_options['edm_validation']
-        builder = self._discrete_builder if self.discrete else self._scan_builder
-        self._pending_compile[key] = (builder(validation), self._coordinates[key], _executable_kind(validation))
+        self._register(count, group, self._fit_options['edm_validation'])
         self.compile()
 
     def _require_global(self):
@@ -653,7 +686,7 @@ class MultiDimProfiler(ProfileCompiler):
         return self._curvature
 
     def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12,
-                         lane_count=None):
+                         lane_count=None, discrete_every_fit=True):
         """Both profile-interval ends of every parameter, as lanes of one device call.
 
         Returns one dict per (parameter, side), lower first: the fixed value,
@@ -712,12 +745,13 @@ class MultiDimProfiler(ProfileCompiler):
             padded = specs+[specs[-1]]*(target-count)
             padded += [specs[-1]]*(-len(padded) % width)
             lanes = jax.device_put({n: np.stack([s[n] for s in padded]) for n in LANE_FIELDS})
-            key = f'impact_lanes_{len(padded)}x{width}'
+            key = f'impact_lanes_{len(padded)}x{width}'+('' if discrete_every_fit or not self.discrete else '_edges')
             if key in self.executables:
                 break
             run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
-                                    max_rounds=max_rounds, discrete_fit=(self._discrete_fits[
-                                        self._fit_options['edm_validation'], self.curvature_linearization]
+                                    max_rounds=max_rounds, discrete_every_fit=discrete_every_fit,
+                                    discrete_fit=(self._discrete_fits[self._fit_options['edm_validation'],
+                                                                      self.gradient_policy, self.curvature_linearization]
                                         if self.discrete else None),
                                     **self._fit_options)
             try:
