@@ -14,7 +14,7 @@ def padded_size(count,policy='pow2'):
     return -(-int(count)//step)*step
 
 
-def prepare_shape_data(channels,*,compact=True):
+def prepare_shape_data(channels,*,compact=True,padding='pow2'):
     """Drop zero weights and pad with duplicate coordinates carrying zero weight.
 
     No template, observable range, normalization grid or profile input is changed.
@@ -32,7 +32,7 @@ def prepare_shape_data(channels,*,compact=True):
         if any(n not in coordinates or np.shape(coordinates[n])!=weights.shape or not np.all(np.isfinite(coordinates[n])) for n in names):
             raise UnsupportedModelError(f'{ch["name"]}: invalid data coordinates')
         selected=np.flatnonzero(weights>0) if compact else np.arange(len(weights))
-        count=len(selected);size=padded_size(count) if compact else count
+        count=len(selected);size=padded_size(count,padding) if compact else count
         indices=np.full(size,int(selected[0]) if count else 0,dtype=np.int32);indices[:count]=selected
         mask=np.arange(size)<count
         packed_weights=np.zeros(size);packed_weights[:count]=weights[selected]
@@ -49,12 +49,13 @@ def prepare_shape_data(channels,*,compact=True):
 def validate_shape_data(metadata,arrays):
     if 'data_layouts' not in metadata:return  # Earlier serialized artifacts remain valid.
     compact=metadata['compact_shape_data'];layouts=metadata['data_layouts']
+    padding=metadata.get('row_padding','pow2')  # Artifacts before row_padding used powers of two.
     if type(compact) is not bool or [q['name'] for q in layouts]!=metadata['names']:
         raise ValueError('Invalid shape data layout names/policy')
     for q in layouts:
         if q['masked']:continue
         n,p,k,size=(q[v] for v in ('original_rows','positive_rows','retained_rows','packed_rows'))
-        if any(type(v) is not int or v<0 for v in (n,p,k,size)) or p>n or k!=(p if compact else n) or size!=(padded_size(k) if compact else k):
+        if any(type(v) is not int or v<0 for v in (n,p,k,size)) or p>n or k!=(p if compact else n) or size!=(padded_size(k,padding) if compact else k):
             raise ValueError('Invalid shape data row counts')
         indices,mask=arrays[q['source_indices']],arrays[q['source_mask']]
         if indices.dtype!=np.int32 or indices.shape!=(size,) or np.any(indices<0) or np.any(indices>=n):

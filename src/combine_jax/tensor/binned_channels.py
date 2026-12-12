@@ -190,8 +190,10 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True,separable=Tr
     """
     from ..cbshape import reject_untranslated_cache_routes
     reject_untranslated_cache_routes(nodes, [c['pdf'] for c in channels if not c.get('masked',False)])
-    row_padding='pow2'
-    channels,data_layouts,data_arrays=prepare_shape_data(channels,compact=compact_data)
+    # Rows and grids pad to a multiple of 1/16 of the next power of two (at most
+    # 1/8 extra above 16): shapes stay few for batching without doubling work.
+    row_padding='sixteenths'
+    channels,data_layouts,data_arrays=prepare_shape_data(channels,compact=compact_data,padding=row_padding)
     lookup,dynamic,constant=scalar_bindings(scalars)
     scalar_initial=np.array([constant.get(n,0.) for n in scalars.metadata['output_names']])
     add_contexts={}
@@ -698,7 +700,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True,separable=Tr
             dict(component='densities',schedule=schedule),dict(component='nll',schedule=nll_schedule)],
         histograms=histograms.metadata,queries=queries.metadata,program=schedule,nll_program=nll_schedule,
         scalar_names=scalars.metadata['output_names'],names=[r['name'] for r in channel_records],folded_queries=folded,folded_channels=folded_channels,
-        analytic_grid_queries=grid_queries,compact_shape_data=bool(compact_data),data_layouts=data_layouts,
+        analytic_grid_queries=grid_queries,compact_shape_data=bool(compact_data),data_layouts=data_layouts,row_padding=row_padding,
         active_pdf_classes=sorted({nodes[n][0] for n in active_pdfs}),discrete_categories=discrete,
         scope='All supplied binned channels, with explicit normalization requests, fixed folding and batched density/NLL reductions.'),arrays)
     validate_binned_channels(result)
