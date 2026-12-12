@@ -4,8 +4,14 @@ import numpy as np
 from ..graph import UnsupportedModelError
 
 
-def padded_size(count):
-    return 1 << (int(count)-1).bit_length() if count else 0
+def padded_size(count,policy='pow2'):
+    """Rows after padding: the next power of two, or with 'sixteenths' the next multiple of 1/16 of it (above 16)."""
+    if not count:return 0
+    size=1<<(int(count)-1).bit_length()
+    if policy=='pow2' or size<=16:return size
+    if policy!='sixteenths':raise ValueError(f'Unknown row padding policy {policy}')
+    step=size>>4
+    return -(-int(count)//step)*step
 
 
 def prepare_shape_data(channels,*,compact=True):

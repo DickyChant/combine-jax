@@ -16,8 +16,8 @@ def density_index_buffers(bundle):
     names = {'fast_outputs'}
     for batch in bundle.metadata['program']:
         names.add(batch['buffers']['outputs'])
-        if 'children' in batch['buffers']:
-            names.add(batch['buffers']['children'])
+        names.update(name for field, name in batch['buffers'].items()
+                     if field == 'children' or field.startswith('children_'))
     for batch in bundle.metadata['nll_program']:
         names.add(batch['buffers']['densities'])
     # fast_inputs index query storage; NLL outputs index channels; coefs/rates

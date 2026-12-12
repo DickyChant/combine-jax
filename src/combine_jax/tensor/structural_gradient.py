@@ -33,15 +33,25 @@ def make_structural_pullback(evaluate, densities, histogram_queries, program, nl
         return result
 
     def shape_pullback(op, values, scalars, b, value_bar, scalar_bar, spec):
-        local = local_fields(b, ('children', 'coefs'))
-        children = gather(values, b['children']).reshape(-1) if 'children' in b else jnp.empty(0, dtype=jnp.float64)
+        # Every density input field ('children', 'children_x', ...) is gathered
+        # into one local vector; the operator reads it through local indices.
+        fields = tuple(sorted(k for k in b if k == 'children' or k.startswith('children_')))
+        local = local_fields(b, ('coefs',))
+        offsets, offset = [], 0
+        for field in fields:
+            local[field] = offset + jnp.arange(b[field].size, dtype=jnp.int32).reshape(b[field].shape)
+            offsets.append(offset)
+            offset += b[field].size
+        children = (jnp.concatenate([gather(values, b[f]).reshape(-1) for f in fields]) if fields
+                    else jnp.empty(0, dtype=jnp.float64))
         coefs = scalars[b['coefs']].reshape(-1) if 'coefs' in b else jnp.empty(0, dtype=jnp.float64)
         def term(child_values, coefficients):
             return operation(op, child_values, coefficients, local, jnp, spec=spec)
         _, pullback = jax.vjp(term, children, coefs)
         children_bar, coefs_bar = pullback(gather(value_bar, b['outputs']))
-        if 'children' in b:
-            value_bar = accumulate(value_bar, b['children'], children_bar.reshape(b['children'].shape))
+        for field, start in zip(fields, offsets):
+            value_bar = accumulate(value_bar, b[field],
+                                   children_bar[start:start+b[field].size].reshape(b[field].shape))
         if 'coefs' in b:
             scalar_bar = accumulate(scalar_bar, b['coefs'], coefs_bar.reshape(b['coefs'].shape))
         return value_bar, scalar_bar
