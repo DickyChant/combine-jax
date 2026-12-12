@@ -334,13 +334,12 @@ class MultiDimProfiler(ProfileCompiler):
                 for linearization in ('reuse', 'recompute')}
         for count, group in representatives.items():
             self._register(count, group, global_edm_validation if not count else edm_validation)
-        # The seed (Migrad's g2) of the global fit, and of the conditional fits at the
-        # global choice of every RooMultiPdf, compiles with the fits; a compressed seed
-        # is planned at its first point (``seed.py``).
-        if (not self.discrete or len(representatives) > 1) and (seed_method == 'direct' or self._seed_terms is None):
-            from .seed import direct_seed_function, halve_seed_batch
-            self._pending_compile['seed_scale'] = (lambda: direct_seed_function(self),
-                (self.initial, self._seed_inputs), lambda: halve_seed_batch(self))
+        # The global fit takes Migrad's seed (g2) at its start, so the direct seed
+        # compiles with the fits; a compressed seed is planned at its first point
+        # (``seed.py``). Discrete fits take no seed: only conditional fits at the
+        # global choices do, and those compile at their first use (``_fixed_choice_executable``).
+        if not self.discrete and seed_method == 'direct':
+            self._pending_compile['seed_scale'] = self._seed_entry()
         jax.block_until_ready(self.arrays)
         self.timings['prepare_seconds'] = time.perf_counter()-started
         if not defer_compile:
@@ -356,8 +355,11 @@ class MultiDimProfiler(ProfileCompiler):
         kind = _executable_kind(validation)
         builder = self._discrete_builder if self.discrete else self._scan_builder
         self._pending_compile[key] = (builder(validation), self._coordinates[key], kind)
-        if self.discrete and count:
-            self._pending_compile[key+'_fixed_choice'] = (self._scan_builder(validation), self._coordinates[key], kind)
+
+    def _seed_entry(self):
+        """The direct seed as a queued executable: halved past the static guard (``seed.py``)."""
+        from .seed import direct_seed_function, halve_seed_batch
+        return (lambda: direct_seed_function(self), (self.initial, self._seed_inputs), lambda: halve_seed_batch(self))
 
     def _check_parameters(self, names):
         if not names or len(set(names)) != len(names):
@@ -542,26 +544,25 @@ class MultiDimProfiler(ProfileCompiler):
         else:
             arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices} if self.discrete
                       else self.arrays)
-            c = seeded(c, reference, self._conditional_seed(arrays))
             if self.discrete:
-                key = self._fixed_choice_executable(key, c, arrays)
+                key = self._fixed_choice_executable(key)
+            c = seeded(c, reference, self._conditional_seed(arrays))
         result, record = self._fit(key, c, fixed, arrays)
         return result['values'][0], record
 
-    def _fixed_choice_executable(self, key, coordinates, arrays):
-        """The continuous conditional fit of a RooMultiPdf model at fixed indices, compiled on first use."""
+    def _fixed_choice_executable(self, key):
+        """The continuous conditional fit of a RooMultiPdf model at fixed indices, compiled
+        at first use together with the seed it starts from (``_compile_all``)."""
         name = key+'_fixed_choice'
         if name not in self.executables:
             validation = self._fit_options['edm_validation']
-            build = self._scan_builder(validation)
-            while True:
-                try:
-                    self.executables[name] = self._compile(build(), (coordinates, arrays), name,
-                                                           self._compiler_memory_limit_gib)
-                    break
-                except MemoryError:
-                    if not self._economize(_executable_kind(validation)):
-                        raise
+            kind = _executable_kind(validation)
+            entries = {name: (self._scan_builder(validation), self._coordinates[key],
+                              lambda: self._economize(kind))}
+            if self.seed_method == 'direct' or self._seed_terms is None:
+                entries.setdefault('seed_scale', self._seed_entry())
+            self.executables.update(self._compile_all(
+                {n: e for n, e in entries.items() if n not in self.executables}, self._compiler_memory_limit_gib))
         return name
 
     def ensure_conditional(self, count):
