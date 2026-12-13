@@ -10,6 +10,17 @@ def extract_category(root):
                 "states": tuple((str(t.first), int(t.second)) for t in root)}
 
 
+def index_category(root):
+    """The RooMultiPdf's index category: ROOT 6.40's class has indexCategory(); Combine's own class
+    (ROOT < 6.37, e.g. CMSSW's 6.36) keeps it protected, the only category among its servers."""
+    if hasattr(root, "indexCategory"):
+        return root.indexCategory().arg()
+    found = [server for server in root.servers() if server.InheritsFrom("RooAbsCategory")]
+    if len(found) != 1:
+        raise UnsupportedModelError(f"MultiPdf {root.GetName()} must have one index category")
+    return found[0]
+
+
 def extract_multipdf(root, *, profile=frozenset()):
     """profile: the categories Combine profiles, those of the workspace set discreteParams (Combine.cc)."""
     index = int(root.getCurrentIndex())
@@ -22,11 +33,11 @@ def extract_multipdf(root, *, profile=frozenset()):
     if not math.isfinite(correction):
         raise UnsupportedModelError("Nonfinite MultiPdf correction")
     selected = str(root.getCurrentPdf().GetName())
-    category = str(root.indexCategory().arg().GetName())
+    category_node = index_category(root)
+    category = str(category_node.GetName())
     attrs = {"selected": selected, "category": category, "index": index,
              "alternatives": tuple(str(root.getPdf(i).GetName()) for i in range(count)),
              "correction": correction}
-    category_node = root.indexCategory().arg()
     if category in profile and not category_node.isConstant():
         corrections = []
         try:

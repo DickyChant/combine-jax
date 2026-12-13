@@ -29,3 +29,12 @@ def test_a_cmssw_release_loads_on_its_root(tmp_path, monkeypatch, version, root)
     with pytest.raises(RuntimeError, match='differs from the runtime reference'):
         load_library(fake_root(root, loaded), version, 'cmssw', digest(library)[::-1])
     assert loaded == [str(library)]
+
+
+def test_a_cmssw_area_declares_its_combine_release(tmp_path):
+    from combine_jax.runtime.native_library import cmssw_combine_version
+    assert cmssw_combine_version(tmp_path) is None
+    source = tmp_path/'src'/'HiggsAnalysis'/'CombinedLimit'/'bin'/'combine.cpp'
+    source.parent.mkdir(parents=True)
+    source.write_text('#include "x.h"\nstd::string combineTagString = "v11.1.0";\n')
+    assert cmssw_combine_version(tmp_path) == '11.1.0'

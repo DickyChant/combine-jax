@@ -300,11 +300,10 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     from optparse import OptionParser
     from pathlib import Path
     import hashlib
-    from importlib.metadata import version
     from HiggsAnalysis.CombinedLimit.DatacardParser import parseCard,addDatacardParserOptions
     from ..graph import walk
     from ..likelihood import from_workspace as oracle_export
-    from ..root_io import load_root
+    from ..root_io import combine_version,load_root
     parser=OptionParser();addDatacardParserOptions(parser)
     options,_=parser.parse_args([])
     datacard=Path(datacard) if datacard is not None else None
@@ -348,7 +347,7 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     channels=pack_counting_channels(nodes,counting_rows,scalars)
     provenance=dict(card=str(datacard) if datacard is not None else None,
             card_sha256=hashlib.sha256(datacard.read_bytes()).hexdigest() if datacard is not None else None,
-            combine_version=version('higgs-combine-tool'),root_version=str(root.gROOT.GetVersion()),
+            combine_version=combine_version(),root_version=str(root.gROOT.GetVersion()),
             workspace_name=str(workspace.GetName()),all_card_channels_imported=True if card is not None else None,
             channel_source='workspace_modelconfig' if card is None else 'workspace_and_datacard',
             template_convention=template_convention,

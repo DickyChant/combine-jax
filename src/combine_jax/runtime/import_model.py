@@ -1,5 +1,4 @@
 """Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected)."""
-from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -63,7 +62,7 @@ def main(request_path, generation_path, directory):
     import jax
     if not jax.config.x64_enabled or any(d.platform != 'cpu' for d in jax.devices()):
         raise RuntimeError('Importer requires float64 CPU JAX')
-    from ..root_io import load_caching_nll, open_workspace
+    from ..root_io import combine_version, load_caching_nll, open_workspace
     from ..tensor.model import from_workspace
     from ..dataset_identity import workspace_dataset_identity
     from ..methods.workspace import digest
@@ -79,9 +78,12 @@ def main(request_path, generation_path, directory):
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in IMPORTER:
-        raise RuntimeError('Importer must use pip Combine '+', '.join(IMPORTER)+' / ROOT 6.40.00')
-    check_importer(version('higgs-combine-tool'), generation['combine_version'])
+    importer = combine_version()
+    # Pip ROOT 6.40 with its Combine, or, in a CMSSW environment, the native stack itself.
+    if ((root.gROOT.GetVersion() != '6.40.00' or importer not in IMPORTER)
+            and (importer, root.gROOT.GetVersion()) != (generation['combine_version'], generation['root_version'])):
+        raise RuntimeError('Importer must use pip Combine '+', '.join(IMPORTER)+' / ROOT 6.40.00, or the native stack')
+    check_importer(importer, generation['combine_version'])
     cbshape, bounds = native_conventions(generation['root_version'])
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
@@ -133,7 +135,7 @@ def main(request_path, generation_path, directory):
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
         dataset=dict(name=name, identity=identity), generation=generation,
-        import_root_version=root.gROOT.GetVersion(), import_combine_version=version('higgs-combine-tool'),
+        import_root_version=root.gROOT.GetVersion(), import_combine_version=importer,
         template_convention='v10_density', channels=len(model.metadata['channel_names']),
         parameters=len(model.metadata['parameter_names']), array_bytes=sum(a.nbytes for a in model.arrays.values()),
         import_seconds=time.perf_counter()-start,

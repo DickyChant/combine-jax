@@ -184,3 +184,17 @@ def test_baseline_diagnostics_restore_discrete_choices(multipdf_path):
     np.testing.assert_allclose(diagnostic['points'][0]['seed_nll'],minimum,rtol=0,atol=1e-10)
     np.testing.assert_array_equal(profiler._global_indices,global_indices)
     np.testing.assert_array_equal(profiler.arrays['binned__discrete_indices'],later)
+
+
+def test_the_multipdf_index_is_found_without_the_root_640_accessor():
+    from types import SimpleNamespace
+    from combine_jax.discrete import index_category
+    def node(category):
+        return SimpleNamespace(InheritsFrom=lambda name: category and name == 'RooAbsCategory')
+    index = node(True)
+    # Combine's RooMultiPdf on ROOT 6.36: the category is protected, the only category among its servers.
+    combine = SimpleNamespace(servers=lambda: [node(False), index, node(False)], GetName=lambda: 'multipdf')
+    assert index_category(combine) is index
+    # ROOT 6.40's RooMultiPdf.
+    root640 = SimpleNamespace(indexCategory=lambda: SimpleNamespace(arg=lambda: index))
+    assert index_category(root640) is index

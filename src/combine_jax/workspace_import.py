@@ -1,5 +1,4 @@
 """Public workspace-to-tensor import with explicit data and fit configuration."""
-from importlib.metadata import version
 from pathlib import Path
 import time
 
@@ -52,7 +51,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
     if output.exists():raise FileExistsError('Preserve existing imported model')
     kind=dataset_kind or ('observed' if data=='data_obs' else 'asimov')
     selection=dataset_selection(data,analysis=analysis,kind=kind)
-    from .root_io import load_caching_nll,REFERENCE_FLAGS
+    from .root_io import combine_version,load_caching_nll,REFERENCE_FLAGS
     from .tensor.model import from_workspace
     start=time.perf_counter();root=load_caching_nll()
     flags={**REFERENCE_FLAGS,**(runtime_defines or {})}
@@ -130,7 +129,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
             template_convention=template_convention,
             cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
             density_storage=density_storage,
-            root_version=str(root.gROOT.GetVersion()),combine_version=version('higgs-combine-tool'),
+            root_version=str(root.gROOT.GetVersion()),combine_version=combine_version(),
             validation='Import only; native NLL, gradient and method gates are separate')
         model.metadata['workflow_import']=receipt
         model.save(output)

@@ -7,6 +7,7 @@ whose SHA256 the runtime recorded.
 import hashlib
 import os
 from pathlib import Path
+import re
 
 
 # Pip mode's native Combine: the higgs-combine-tool wheel version and its ROOT. 11.0.0.post1
@@ -36,6 +37,13 @@ def digest(path):
         for block in iter(lambda: stream.read(8*1024**2), b''):
             result.update(block)
     return result.hexdigest()
+
+
+def cmssw_combine_version(base):
+    """The Combine release built in the CMSSW area ``base``: its bin/combine.cpp tag (v11 and later), else None."""
+    source = Path(base)/'src'/'HiggsAnalysis'/'CombinedLimit'/'bin'/'combine.cpp'
+    match = re.search(r'combineTagString\s*=\s*"v([^"]+)"', source.read_text()) if source.is_file() else None
+    return match.group(1) if match else None
 
 
 def load_library(R, version, mode, sha256):

@@ -1,8 +1,8 @@
 """Native import boundary for scalar tensor batches; not a full PDF importer yet."""
 from pathlib import Path
 import hashlib
-from importlib.metadata import version
 
+from ..root_io import combine_version
 from .bundle import TensorBundle
 from .scalar import SCALAR_CLASSES, dependency_flags, import_scalars
 
@@ -38,7 +38,7 @@ def from_workspace(workspace, datacard):
     bundle = import_scalars(nodes, exported.parameters, roots,
         fixed_value=lambda n:float(raw[n].getVal()), observables=observables, profiles=profiles,
         provenance=dict(card=str(datacard), card_sha256=hashlib.sha256(datacard.read_bytes()).hexdigest(),
-            combine_version=version('higgs-combine-tool'), root_version=str(__import__('ROOT').gROOT.GetVersion()),
+            combine_version=combine_version(), root_version=str(__import__('ROOT').gROOT.GetVersion()),
             scalar_extraction='Existing certified registry; fixed scalars evaluated natively at import',
             channels=[c.name for c in exported.channels],
             pending_channel_pdf_roots=[c.pdf for c in exported.channels],
