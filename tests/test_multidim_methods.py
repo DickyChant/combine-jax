@@ -95,15 +95,17 @@ def test_profile_intervals_and_impact_rows_follow_native_up():
     assert robust['upper']['value'] == pytest.approx(1.+np.sqrt(2*DELTA68), abs=1e-5)
 
 
-def test_multidim_cli_requires_explicit_asimov():
+def test_multidim_cli_dataset_selection():
     import argparse
     from combine_jax.runtime.multidim_options import add_multidim_command, request
     parser = argparse.ArgumentParser()
     add_multidim_command(parser.add_subparsers(dest='command'))
     base = ['multidim', '-d', 'model.root', '--poi', 'r', '--algo', 'grid',
             '--gridPoints', '3', '--setParameterRanges', 'r=-2,2']
-    with pytest.raises(ValueError, match='Without -t -1 or -D, MultiDimFit fits the observed data_obs'):
-        request(parser.parse_args(base))
+    # Without -t -1 or -D, Combine fits the observed data_obs.
+    config = request(parser.parse_args(base))
+    assert config['dataset'] == dict(name='data_obs', kind='observed', observed_data_accessed=True)
+    assert config['run'] == 'selected' and not config['no_fit_asimov']
     with pytest.raises(ValueError, match='at most one of -t -1'):
         request(parser.parse_args(base+['-t', '-1', '-D', 'toys/toy_asimov']))
     with pytest.raises(ValueError, match='Explicit nominal'):

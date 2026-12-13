@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, with `--jax-analysis unblinded`, the observed `data_obs` (no `-t`); `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
+| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
@@ -54,7 +54,6 @@ when JAX sees one, else the CPU; the JSON report records which),
 combineTool's file names, so `combineTool.py -M Impacts ... -o impacts.json` collects
 them (see below). `--jax-impact-top N` ranks the parameters by Hesse impact and
 fits the leaders until the N largest impacts are settled (see below).
-`--jax-analysis` sets the data policy for `-D` (see below).
 `--impact-method auto|profile|batched|hesse` and `--impact-batch` choose how impacts are
 computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
@@ -223,12 +222,10 @@ explicit generation value for every POI, or an existing dataset selected with
 `-D`, as in Combine: a workspace dataset, or an object in the input file such as
 the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
-freeze options apply, so a post-fit snapshot is the starting point. A selected
-dataset counts as observed unless its name contains `asimov`; observed data (`-D`, or
-`data_obs` when neither `-t` nor `-D` is given, as Combine fits it) run only with the explicit
-opt-in `--jax-analysis unblinded` (any workspace that is not a blind analysis's: the
-blind-analysis refusal still applies, also at import with the workspace's parameters), or
-`hig23006`, `hig21012` or `synthetic`; the default `blind` policy refuses them. `--setParameters` also sets RooCategory indices, such as the
+freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
+takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
+is the user's choice of dataset; the report records whether observed data were read (a
+selected dataset counts as observed unless its name contains `asimov`). `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash
@@ -559,7 +556,7 @@ snapshot and run:
 
 ```bash
 combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
-  --analysis hig23006 --data toys/toy_asimov --discrete fixed -o model
+  --data toys/toy_asimov --discrete fixed -o model
 combine-jax fit model --device cpu --threads 2 -o fit.json
 combine-jax scan model --device cpu --threads 2 --poi kl --points -15 1 10 26 -o scan.json
 ```
@@ -600,9 +597,8 @@ starting value. Generic workspaces can use `--snapshot`, `--poi`, `--set`,
 instead of a preset. Changing the POI or folded couplings requires a new import.
 In `fit`/`scan`, `--set` changes starting values; `--freeze` fixes named parameters.
 
-For HIG's authorized observed study, import into a separate directory with
-`--analysis hig23006 --data data_obs`. Each report records that selection and
-dataset identity. HHVV/other blind-analysis policies refuse observed inputs.
+For an observed study, import into a separate directory with `--data data_obs`.
+Each report records that selection and the dataset identity.
 The native HIG gradient gate remains open; these commands do not certify it or
 claim a native-identical minimizer trajectory. Failed fits leave a report and
 return nonzero; a failed global minimum prevents conditional scan fits.
@@ -646,7 +642,7 @@ Shared-shape RooMultiPdf studies can opt into native-order batched profiling:
 
 ```bash
 combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
-  --analysis hig23006 --data toys/toy_asimov --discrete profile \
+  --data toys/toy_asimov --discrete profile \
   --discrete-profile-mode native-batched -o profiled_model
 combine-jax scan profiled_model --device gpu --poi kl --points -15 1 10 26 \
   --candidate-batch-size 4 -o profiled_scan.json

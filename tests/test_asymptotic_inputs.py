@@ -129,28 +129,6 @@ def test_workspace_preparation_refuses_lcg_packages_only(tmp_path, monkeypatch):
         prepare_expected_workspace(tmp_path/'w.root', Path('card.txt'), tmp_path)
 
 
-def test_hhvv_conditional_rejects_unverified_data_before_any_fit(counting_path, tmp_path, monkeypatch):
-    from combine_jax.root_io import open_workspace
-    from combine_jax.methods.workspace import prepare_expected_workspace, digest
-    from combine_jax.tensor import model as importer
-    source = tmp_path/'tagged.root'
-    # Synthetic fixture tagged with the HHVV POI name to exercise the guard.
-    with open_workspace(counting_path) as workspace:
-        workspace.factory('r_hhvv[1,0,10]')
-        workspace.writeToFile(str(source))
-    def forbidden(*args, **kwargs):
-        pytest.fail('Unverified HHVV data reached the likelihood importer')
-    monkeypatch.setattr(importer, 'from_workspace', forbidden)
-    with pytest.raises(ValueError, match='verified Asimov input report'):
-        prepare_expected_workspace(source,Path('tests/cards/counting.txt'),tmp_path/'missing',run='expected')
-    proof = tmp_path/'proof.json'
-    proof.write_text(json.dumps(dict(workspace_sha256=digest(source),
-        generation_kind='combine_prefit_asimov', dataset=dict(name='data_obs',identity={'sha256':'wrong'}))))
-    with pytest.raises(ValueError, match='identity mismatch'):
-        prepare_expected_workspace(source,Path('tests/cards/counting.txt'),tmp_path/'tampered',
-                                   run='expected',asimov_report=proof)
-
-
 def test_workspace_cli_and_root_free_benchmark_match_native(counting_path,tmp_path,root):
     output, prepared = tmp_path/'limit.json', tmp_path/'prepared'
     command = [sys.executable,'-m','combine_jax.cli','limit','--workspace',str(counting_path),

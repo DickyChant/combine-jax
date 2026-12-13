@@ -33,7 +33,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--dataset', help='Require this exact dataset in the imported model')
-    parser.add_argument('--analysis', choices=('hig23006','hhvv','blind','synthetic'))
     parser.add_argument('--dataset-kind', choices=('asimov','observed'))
     parser.add_argument('--points', type=Path, help='NPZ with points and parameter_names, in model order')
     parser.add_argument('--backend', choices=('cpu', 'gpu'), required=True)
@@ -187,10 +186,9 @@ def main():
         report['dataset']=imported_dataset
         if args.dataset is not None and imported_dataset.get('name')!=args.dataset:
             raise ValueError('Requested and imported datasets differ')
-        if args.analysis is not None or args.dataset_kind is not None:
+        if args.dataset_kind is not None:
             from combine_jax.datasets import dataset_selection
-            report['dataset_selection']=dataset_selection(imported_dataset.get('name'),
-                analysis=args.analysis,kind=args.dataset_kind,parameter_names=model.metadata['parameter_names'])
+            report['dataset_selection']=dataset_selection(imported_dataset.get('name'),kind=args.dataset_kind)
         info = model_parameter_info(model)
         names = model.metadata['parameter_names']
         points = np.array([info.arrays['initial']])

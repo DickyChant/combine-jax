@@ -13,12 +13,11 @@ def digest(path):
 
 
 def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
-                               no_fit_asimov=False, data='data_obs', asimov_report=None,
+                               no_fit_asimov=False, data='data_obs',
                                r_max=None, parameters=None, freeze=(), mass=125., template_convention='v10_density'):
     """Generate native Asimov rows/globals; conditional nuisance fits use JAX.
 
-    No original ROOT file is written. HHVV posterior-expected input requires a
-    hash-bound Asimov generation report, never just a renamed observed dataset.
+    No original ROOT file is written.
     """
     if run not in ('blind', 'expected'):
         raise ValueError('Only blind/expected limits are supported')
@@ -87,18 +86,6 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
         from .template_asimov import variable_bin_channels, correct_asimov
         affected = variable_bin_channels(workspace) if template_convention == 'v10_density' else {}
         if not prefit:
-            if workspace.var('r_hhvv'):
-                if asimov_report is None:
-                    raise ValueError('HHVV --run expected requires a verified Asimov input report, or --noFitAsimov/--run blind')
-                proof = json.loads(Path(asimov_report).read_text())
-                if (proof.get('workspace_sha256') != report['workspace_sha256']
-                        or proof.get('dataset', {}).get('name') != data
-                        or not str(proof.get('generation_kind', '')).startswith('combine_')
-                        or 'asimov' not in str(proof.get('generation_kind', ''))):
-                    raise ValueError('Input is not a verified Asimov workspace/dataset')
-                if workspace_dataset_identity(workspace, data) != proof['dataset']['identity']:
-                    raise ValueError('Asimov input identity mismatch')
-                report['input_asimov_report_sha256'] = digest(asimov_report)
             if not workspace.data(data):
                 raise ValueError(f'Workspace has no input dataset {data}')
             if affected:

@@ -20,7 +20,7 @@ def hig_kl_options():
         template_convention='v10_density',cbshape_convention='root630',profile_bounds_policy='clip')
 
 
-def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspace_name='w',
+def import_workspace(path, output, *, data, dataset_kind=None, workspace_name='w',
                      snapshot=None, poi=None, parameters=None, freeze=(), ranges=None,
                      freeze_attributes=(), mass=None, runtime_defines=None, discrete='fixed',
                      template_convention='v10_density',cbshape_convention='native',
@@ -50,7 +50,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
     path=Path(path);output=Path(output)
     if output.exists():raise FileExistsError('Preserve existing imported model')
     kind=dataset_kind or ('observed' if data=='data_obs' else 'asimov')
-    selection=dataset_selection(data,analysis=analysis,kind=kind)
+    selection=dataset_selection(data,kind=kind)
     from .root_io import combine_version,load_caching_nll,REFERENCE_FLAGS
     from .tensor.model import from_workspace
     start=time.perf_counter();root=load_caching_nll()
@@ -62,8 +62,6 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
     try:
         w=handle.Get(workspace_name)
         if not w:raise ValueError('Workspace not found: '+workspace_name)
-        selection=dataset_selection(data,analysis=analysis,kind=kind,
-            parameter_names=[str(v.GetName()) for v in w.allVars()])
         if snapshot:
             if not w.getSnapshot(snapshot):raise ValueError('Snapshot not found: '+snapshot)
             w.loadSnapshot(snapshot)
@@ -104,7 +102,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
             if w.data(imported_name):raise ValueError('Reserved dataset alias already exists')
             if getattr(w,'import')(selected,root.RooFit.Rename(imported_name),root.RooFit.Silence()):
                 raise RuntimeError('Cannot import external dataset into memory')
-        model=from_workspace(w,data=imported_name,analysis=analysis,dataset_kind=kind,
+        model=from_workspace(w,data=imported_name,dataset_kind=kind,
             discrete_policy=discrete,template_convention=template_convention,
             cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
             discrete_profile_mode=discrete_profile_mode,compact_density_storage=compact_density)

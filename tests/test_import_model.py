@@ -26,7 +26,7 @@ def import_stage(tmp_path, workspace, config=None, generation=None, **change):
         dataset = dict(name='data_obs', entries=data.numEntries(), sum_weights=data.sumEntries())
         discrete = discrete_snapshot(w)
     config = config or dict(method='MultiDimFit', poi='r', pois=['r'], run='selected', datacard=None,
-                            snapshot=None, dataset=dict(name='data_obs', kind='observed', analysis='synthetic'),
+                            snapshot=None, dataset=dict(name='data_obs', kind='observed'),
                             discrete_policy='profile', discrete_profile_mode='independent', optimize_bounds=True)
     config.update(change)
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -116,11 +116,8 @@ def test_saved_outputs_resolve_as_multidimfit_initonce(multipdf_path):  # noqa: 
             apply_expect_signal(w, 1e9)
 
 
-def test_the_importer_applies_the_data_policy_with_the_workspace_parameters(counting_path, tmp_path):
-    # The request checks the policy by name; the importer checks it again with the workspace's parameters.
-    blind = dict(name='data_obs', kind='observed', analysis='blind')
-    code, output, _ = import_stage(tmp_path/'blind', counting_path, dataset=blind)
-    assert code and 'prohibited for this blind analysis' in output
-    unblinded = dict(name='data_obs', kind='observed', analysis='unblinded')
-    code, output, preparation = import_stage(tmp_path/'unblinded', counting_path, dataset=unblinded)
+def test_the_importer_fits_observed_data_as_combine(counting_path, tmp_path):
+    # As Combine, the importer takes the dataset it is given; no data policy stops observed data.
+    observed = dict(name='data_obs', kind='observed')
+    code, output, preparation = import_stage(tmp_path/'observed', counting_path, dataset=observed)
     assert code == 0, output[-2000:]

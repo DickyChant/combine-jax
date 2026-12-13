@@ -18,7 +18,7 @@ def test_observed_data_native_values_gradient_hessian(kind):
     case=next(x for x in reference['cases'] if x['fixture']['kind']==kind)
     w,description=workspace(root,kind)
     assert description==case['fixture']
-    model=from_workspace(w,data='data_obs',analysis='synthetic',dataset_kind='observed')
+    model=from_workspace(w,data='data_obs',dataset_kind='observed')
     names=model.metadata['parameter_names']
     assert set(names)=={'mu','theta'}
     assert model.metadata['provenance']['dataset_selection']['observed_data_accessed']

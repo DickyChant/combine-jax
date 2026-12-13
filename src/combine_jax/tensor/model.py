@@ -269,7 +269,7 @@ def profiled_categories(workspace):
     return frozenset(str(c.GetName()) for c in registered) if registered else frozenset()
 
 
-def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',analysis=None,dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
+def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
     """Complete supported workspace+card import; other shapes fail by name.
 
     Existing extraction is reused once at the boundary, including exact native
@@ -295,7 +295,7 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
                 compact_shape_data=compact_shape_data,compact_density_storage=compact_density_storage,
                 template_convention=template_convention,discrete_policy=discrete_policy,
                 cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
-                analysis=analysis,dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode)
+                dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode)
         return attach_fit_policy(model,state,ranges)
     from optparse import OptionParser
     from pathlib import Path
@@ -311,10 +311,9 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     if datacard is not None:
         with datacard.open() as stream:card=parseCard(stream,options)
     selection = None
-    if analysis is not None or dataset_kind is not None:
+    if dataset_kind is not None:
         from ..datasets import dataset_selection
-        selection = dataset_selection(data, analysis=analysis, kind=dataset_kind,
-                                      parameter_names=[str(v.GetName()) for v in workspace.allVars()])
+        selection = dataset_selection(data, kind=dataset_kind)
     from ..translators import default_registry
     exported=oracle_export(workspace,data=data,analytic_barlow_beeston=analytic_barlow_beeston,
         registry=default_registry(template_convention=template_convention,profile_multipdf=profiled_categories(workspace)

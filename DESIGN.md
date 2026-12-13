@@ -1470,16 +1470,15 @@ The global denominator, crossing formulae and stopping tolerances are unchanged.
 This detects a dominated local basin; it does not guarantee a global minimum
 when the alternate seed itself has a higher unprofiled NLL.
 
-## Explicit dataset selection and scoped observed authorization
+## Explicit dataset selection
 
-`combine_jax.datasets.dataset_selection(dataset, analysis=..., kind=...)` is a
-ROOT-independent policy shared by private native drivers and numerical entry
-points. Reports retain the requested name, observed/Asimov kind and analysis.
-`data_obs` cannot be relabelled Asimov. SQ authorizes observed HIG-23-006 only;
-HHVV (also detected by `r_hhvv`) and explicitly blind analyses reject observed
-selection. Synthetic fixtures may exercise both kinds. This is a permission
-check, not numerical validation or proof that an arbitrary renamed dataset is
-Asimov; existing identity/generation checks remain necessary.
+`combine_jax.datasets.dataset_selection(dataset, kind=...)` records the
+requested name and whether it is observed or Asimov data; `data_obs` cannot be
+labelled Asimov. As Combine, combine-jax fits the dataset it is given (`-t -1`,
+`-D`, or `data_obs` by default): which data may be fitted is the user's choice,
+not a policy of the tool, so no analysis names or permissions are coded here.
+The record is provenance, not proof that a renamed dataset is Asimov; the
+identity and generation checks remain.
 
 The HIG native driver exposes `--dataset toys/toy_asimov|data_obs`, defaulting
 to its original Asimov selection, and binds the input snapshot by checksum.
@@ -1490,10 +1489,9 @@ v10.3.3, whereas the publication README used `102x-comb2021`. Numerical observed
 NLL/gradient/Hessian fixtures and full observed NLL gates are tracked separately;
 policy tests and synthetic native fit prechecks do not establish those gates.
 
-The neutral tensor importer accepts `data=...`, `analysis=...`,
-`dataset_kind=...` and records the explicit policy beside the canonical dataset
-identity. Numerical benchmarks accept `--dataset`, `--analysis`, and
-`--dataset-kind`; they require the requested name to match the imported model
+The neutral tensor importer accepts `data=...` and `dataset_kind=...` and records
+the selection beside the canonical dataset identity. Numerical benchmarks accept
+`--dataset` and `--dataset-kind`; they require the requested name to match the imported model
 and include its identity in every report. HIG import/native/point/gate tools
 retain their Asimov default and require `--dataset data_obs` for the observed
 path. Asimov and observed point proofs are not interchangeable.

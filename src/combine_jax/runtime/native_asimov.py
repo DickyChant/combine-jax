@@ -301,9 +301,6 @@ def generate(request_path, directory):
     if selected:
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
-        if (config['dataset']['kind'] == 'observed'
-                and config['dataset']['analysis'] not in ('hig23006', 'hig21012', 'synthetic', 'unblinded')):
-            raise ValueError('Observed data are not authorized for this analysis')
     elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
         raise ValueError('Native generation is blinded, pre-fit background-only')
     if not multidim and config['signal_strength'] != 0.:

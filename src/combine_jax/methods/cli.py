@@ -21,7 +21,6 @@ def add_limit_command(commands):
                         help='Workspace default: blind. Prepared model default: its recorded Asimov mode.')
     parser.add_argument('--noFitAsimov', action='store_true')
     parser.add_argument('--data')
-    parser.add_argument('--asimov-report', type=Path, help='Required proof for HHVV conditional expected input')
     parser.add_argument('--rMax', type=float)
     parser.add_argument('--cl', type=float, default=.95)
     parser.add_argument('--rAbsAcc', type=float, default=.0005)
@@ -44,7 +43,7 @@ def run_limit(args):
         raise FileExistsError('Preserve existing limit evidence')
     if args.workspace and not args.datacard:
         raise ValueError('--workspace requires --datacard for the neutral importer')
-    if args.model and any((args.datacard, args.data, args.asimov_report, args.setParameters,
+    if args.model and any((args.datacard, args.data, args.setParameters,
                            args.freezeParameters, args.mass is not None, args.workdir,args.template_convention)):
         raise ValueError('Workspace preparation options cannot change a prepared --model; prepare a new model')
     if args.backend == 'gpu' and (args.workspace or not os.environ.get('_CONDOR_SCRATCH_DIR')):
@@ -78,7 +77,7 @@ def run_limit(args):
             parameters = dict(part.split('=', 1) for part in args.setParameters.split(',') if part)
             model, preparation = prepare_expected_workspace(args.workspace, args.datacard,
                 args.workdir or args.output.with_suffix('.work'), poi=args.poi, run=args.run or 'blind',
-                no_fit_asimov=args.noFitAsimov, data=args.data or 'data_obs', asimov_report=args.asimov_report,
+                no_fit_asimov=args.noFitAsimov, data=args.data or 'data_obs',
                 r_max=args.rMax, parameters=parameters,
                 freeze=[p for p in args.freezeParameters.split(',') if p], mass=125. if args.mass is None else args.mass,
                 template_convention=args.template_convention or 'v10_density')

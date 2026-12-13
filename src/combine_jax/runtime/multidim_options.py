@@ -14,7 +14,6 @@ IMPACT_METHODS = ('profile', 'batched', 'hesse')
 # Global refits allowed after conditional fits that went below the global fit (--jax-global-restarts).
 MAX_GLOBAL_RESTARTS = 3
 DISCRETE_MODES = ('independent', 'native-batched')
-ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic', 'unblinded')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
 IMPACT_ALGOS = ('impact', 'batch-impacts')
 # MultiDimFit::runSpecific writes fit_mdf for these algorithms only (MultiDimFit.cc:306, 308).
@@ -57,7 +56,7 @@ def add_multidim_command(commands):
     parser.add_argument('--freezeNuisanceGroups', default='')
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
                         help='-1: fit the Asimov dataset generated from the starting values. Without -t '
-                             'and -D, the observed data_obs, as Combine (needs --jax-analysis unblinded)')
+                             'and -D, the observed data_obs, as Combine')
     parser.add_argument('--dataset', '-D',
                         help='Fit this dataset instead of generating one: a workspace dataset, or an object '
                              'path in the input file such as toys/toy_asimov. At most one of -t -1 and -D')
@@ -154,11 +153,6 @@ def add_multidim_command(commands):
     extra.add_argument('--jax-impact-chunk', dest='impact_top_chunk', type=int,
                        help='Parameters per --jax-impact-top call (default N + 1, the POI and the N '
                             'Hesse leaders first); batched calls share one executable')
-    extra.add_argument('--jax-analysis', choices=ANALYSES, default='blind',
-                       help='Data policy: observed (non-Asimov) data, -D or data_obs without -t, are allowed '
-                            'with unblinded (the explicit opt-in, for any workspace not of a blind analysis), '
-                            'hig23006, hig21012 (published) or synthetic; blind (default) allows Asimov '
-                            'datasets only')
     extra.add_argument('--impact-batch', type=int,
                        help='Lanes vmapped together by --impact-method batched: default 1 on cpu, where '
                             'wider lanes ran slower, and 16 on gpu; halved if the memory guard trips')
@@ -211,21 +205,14 @@ def request(args):
         raise ValueError('Give at most one of -t -1 (generated Asimov) and -D/--dataset')
     dataset = args.dataset
     if args.toys is None and dataset is None:
-        if args.jax_analysis == 'blind':
-            raise ValueError('Without -t -1 or -D, MultiDimFit fits the observed data_obs, as Combine: pass '
-                             '--jax-analysis unblinded to allow observed data, or -t -1 for the Asimov dataset')
-        dataset = 'data_obs'
+        dataset = 'data_obs'  # Combine's default: the observed data
     selection = None
     if dataset is not None:
         from ..datasets import dataset_selection
-        try:
-            selection = dataset_selection(dataset, analysis=args.jax_analysis, kind=dataset_kind(dataset))
-        except ValueError as error:
-            if args.jax_analysis != 'blind':
-                raise
-            raise ValueError(f'{error}: -D {dataset} is observed data; --jax-analysis unblinded allows it') from None
+        selection = dataset_selection(dataset, kind=dataset_kind(dataset))
         if args.saveWorkspace:
-            raise ValueError('--saveWorkspace is not yet supported with -D')
+            raise ValueError('--saveWorkspace is not yet supported on a workspace dataset '
+                             '(-D, or data_obs without -t -1)')
     discrete_mode = args.jax_discrete_mode.replace('-', '_')
     if discrete_mode != 'independent' and args.discrete_policy != 'profile':
         raise ValueError('--jax-discrete-mode '+args.jax_discrete_mode+' requires --discrete-policy profile')

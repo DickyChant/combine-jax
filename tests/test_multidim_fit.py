@@ -53,7 +53,7 @@ def stages(tmp_path, source, *words):
     from combine_jax.runtime.multidim_options import add_multidim_command, request
     parser = argparse.ArgumentParser()
     add_multidim_command(parser.add_subparsers(dest='command'))
-    config = request(parser.parse_args(['multidim', str(source), '-D', 'data_obs', '--jax-analysis', 'synthetic',
+    config = request(parser.parse_args(['multidim', str(source), '-D', 'data_obs',
                                         '--backend', 'cpu', *words]))
     config = json.loads(json.dumps(config))  # as the controller writes it
     tmp_path.mkdir(parents=True, exist_ok=True)

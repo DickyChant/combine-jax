@@ -30,23 +30,15 @@ def test_selected_dataset_and_snapshot(parse):
                     '--freezeWithAttributes', 'all'])
     # The POI starts from the snapshot: no --setParameters value is needed.
     assert config['run'] == 'selected' and not config['no_fit_asimov'] and config['signal_strength'] is None
-    assert config['dataset'] == dict(name='toys/toy_asimov', kind='asimov', analysis='blind',
-                                     observed_data_accessed=False, authorization='blinded Asimov')
+    assert config['dataset'] == dict(name='toys/toy_asimov', kind='asimov', observed_data_accessed=False)
     assert config['snapshot'] == 'MultiDimFit' and config['freeze_attributes'] == ['all']
     # batch-impacts without -P: the POI and every floating parameter, resolved after import.
     assert config['impact_parameters'] is None and config['impact_top'] is None
     generated = parse(['--algo', 'grid', '-t', '-1', '--setParameters', 'kl=1', '--setParameterRanges', 'kl=0,2'])
     assert generated['run'] == 'expected' and generated['dataset'] is None and generated['snapshot'] is None
-    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
-        parse(['--algo', 'singles', '-D', 'data_obs'])
-    observed = parse(['--algo', 'singles', '-D', 'data_obs', '--jax-analysis', 'hig23006'])
+    observed = parse(['--algo', 'singles', '-D', 'data_obs'])
     assert observed['dataset']['kind'] == 'observed' and observed['dataset']['observed_data_accessed']
-    published = parse(['-D', 'data_obs', '--jax-analysis', 'hig21012'])
-    assert published['dataset']['authorization'] == 'SQ published HIG-21-012'
-    from combine_jax.datasets import dataset_selection
-    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
-        dataset_selection('data_obs', analysis='hig21012', kind='observed', parameter_names=('r_hhvv',))
-    with pytest.raises(ValueError, match='not yet supported with -D'):
+    with pytest.raises(ValueError, match='not yet supported on a workspace dataset'):
         parse(['--algo', 'singles', '-D', 'toys/toy_asimov', '--saveWorkspace'])
 
 
@@ -220,22 +212,11 @@ def test_failed_covariance_reports_its_diagnosis(counting_path, monkeypatch):
                                rtol=1e-6, atol=1e-9*np.max(np.abs(c)))
 
 
-def test_observed_data_need_an_explicit_opt_in(parse):
-    # Without -t or -D Combine fits data_obs: combine-jax needs --jax-analysis unblinded for that.
-    with pytest.raises(ValueError, match='--jax-analysis unblinded'):
-        parse(['--algo', 'singles'])
-    config = parse(['--algo', 'singles', '--jax-analysis', 'unblinded'])
-    assert config['dataset'] == dict(name='data_obs', kind='observed', analysis='unblinded',
-                                     observed_data_accessed=True, authorization='explicit --jax-analysis unblinded')
+def test_without_t_or_d_the_fit_takes_data_obs_as_combine(parse):
+    # Combine's default dataset is the observed data_obs; combine-jax takes it the same way.
+    config = parse(['--algo', 'singles'])
+    assert config['dataset'] == dict(name='data_obs', kind='observed', observed_data_accessed=True)
     assert config['run'] == 'selected' and config['toys'] is None
-    assert parse(['-D', 'data_obs', '--jax-analysis', 'unblinded'])['dataset']['observed_data_accessed']
-    assert parse(['--jax-analysis', 'hig23006'])['dataset']['name'] == 'data_obs'
-    with pytest.raises(ValueError, match='prohibited for this blind analysis.*--jax-analysis unblinded'):
-        parse(['-D', 'data_obs'])
+    assert parse(['-D', 'data_obs'])['dataset'] == config['dataset']
     with pytest.raises(ValueError, match='at most one of -t -1'):
         parse(['-t', '-1', '-D', 'toys/toy_asimov'])
-    # The opt-in leaves the blind-analysis refusal as it is.
-    from combine_jax.datasets import dataset_selection
-    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
-        dataset_selection('data_obs', analysis='blind', kind='observed')
-    assert not dataset_selection('toy', analysis='unblinded', kind='asimov')['observed_data_accessed']
