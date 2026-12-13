@@ -12,6 +12,7 @@ from combine_jax.root_io import load_root, open_workspace
 from combine_jax.runtime.multidim_fit import HESSE_FAILED_STATUS, minuit_hesse, save_fit_result
 from combine_jax.runtime.multidim_options import request
 from combine_jax.runtime.native_fit_result import NAME, digest, fit_result
+from test_bin_statistics import template_path  # noqa: F401  (fixture)
 from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 from test_save_workspace import DATASET, generated, parse
 
@@ -94,25 +95,22 @@ def native_generation(R, source, tmp_path, optimized, frozen=()):
     return generation
 
 
-def fit_mdf_and_combine(R, tmp_path, source, model, optimized, frozen=(), robust=None):
-    """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset.
-
-    ``robust`` None: --algo none; 0 or 1: --algo singles on r with that --robustFit."""
+def fit_mdf_and_combine(R, tmp_path, source, model, optimized, frozen=(), algo='none', robust=0):
+    """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset, with
+    --algo ``algo`` (none or singles) and --robustFit ``robust``. With --saveFitResult Combine's initial
+    fit runs Minos, or the robust search, on the POI r (MultiDimFit.cc:201-203): both hold its interval."""
     from combine_jax.methods.multidim import DELTA68, impacts
     from combine_jax.tensor.multidim_profile import MultiDimProfiler
     generation = native_generation(R, source, tmp_path, optimized, frozen)
     reference = combine_fit_mdf(R, tmp_path, str(tmp_path/'generated.root'),
                                 *(('--freezeParameters', ','.join(frozen)) if frozen else ()),
-                                *(('--robustFit', str(robust)) if robust is not None else ()),
-                                algo='none' if robust is None else 'singles')
-    driver = MultiDimProfiler(model, conditional_parameters=[] if robust is None else [('r',)])
+                                '--robustFit', str(robust), algo=algo)
+    driver = MultiDimProfiler(model, conditional_parameters=[('r',)])
     driver.global_minimum()
-    intervals = None
-    if robust is not None:
-        # The singles interval, with Combine's error definitions (Minos's 0.5, the robust search's delta68).
-        result = impacts(driver, 'r', ['r'], nll0=0., delta_nll=DELTA68 if robust else .5, search=bool(robust))
-        intervals = {'r': result['r']['interval']}
-    summary = save_fit_result(driver, tmp_path/'fit_result.npz', intervals, robust=bool(robust))
+    # Combine's error definitions on these RooSimultaneousOpt cards: Minos's 0.5, the robust search's delta68.
+    result = impacts(driver, 'r', ['r'], nll0=0., delta_nll=DELTA68 if robust else .5, search=bool(robust))
+    summary = save_fit_result(driver, tmp_path/'fit_result.npz', {'r': result['r']['interval']},
+                              robust=bool(robust))
     with np.load(summary['npz']) as matrices:
         report = fit_result(R, generation, summary, matrices, tmp_path/'multidimfitJax.root')
     assert report['reopen_verified'] and report['floating_parameters'] == summary['floating_parameters']
@@ -131,14 +129,24 @@ def assert_as_combine(ours, reference, tolerance=5e-3):
     # Combine's minimizer is remade at the best fit before Hesse: its initial values are the fitted ones.
     np.testing.assert_array_equal(ours['initial'], ours['values'])
     assert np.all(np.abs(ours['initial'][order]-reference['initial']) < .02*reference['errors'])
-    # Its NLL is offset to zero there: minNll 0. Both EDMs below Migrad's 0.002 x tolerance 0.1 x up 0.5.
-    assert ours['min_nll'] == 0. and abs(reference['min_nll']) < 1e-6
+    # Its NLL is offset to zero there: minNll 0, up to what Hesse's own Migrad still gains (on the autoMCStats
+    # card, with the analytic minimization off, 2e-5), below Migrad's EDM goal 0.002 x tolerance 0.1 x up 0.5.
+    # Both EDMs below it too.
+    assert ours['min_nll'] == 0. and abs(reference['min_nll']) < 1e-4
     assert 0 <= ours['edm'] < 1e-4 and 0 <= reference['edm'] < 1e-4
     scale = np.outer(reference['errors'], reference['errors'])
     assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < tolerance
     np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=tolerance)
     np.testing.assert_allclose(ours['global_correlations'][order], reference['global_correlations'], atol=tolerance)
     np.testing.assert_allclose(ours['errors'], np.sqrt(np.diag(ours['covariance'])), rtol=1e-12)
+    # The POI's interval, from Minos or the robust search, on the final values only: range err68 within
+    # 0.01 of its error; the asymmetric errors, taken from each fit's own best fit, within 0.02 as the values.
+    assert set(ours['err68']) == set(ours['asymmetric']) == set(reference['err68']) == set(reference['asymmetric'])
+    for name in reference['err68']:
+        sigma = reference['errors'][reference['names'].index(name)]
+        np.testing.assert_allclose(ours['err68'][name], reference['err68'][name], atol=.01*sigma)
+        np.testing.assert_allclose(ours['asymmetric'][name], reference['asymmetric'][name], atol=.02*sigma)
+    assert not ours['initial_intervals']
 
 
 def test_fit_mdf_matches_combine(counting_path, tmp_path):
@@ -147,9 +155,11 @@ def test_fit_mdf_matches_combine(counting_path, tmp_path):
     with open_workspace(counting_path) as workspace:
         model = from_workspace(workspace, fit_policy='combine_v11_default')
     summary, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED)
-    # Quality 3; the optimizeBounds nuisances without a range, r with its own, as in Combine's.
+    # Quality 3; the optimizeBounds nuisances without a range, r with its own, as in Combine's; with
+    # --algo none too, r's Minos interval.
     assert summary['covariance_quality'] == 3
     assert_as_combine(ours, reference)
+    assert set(reference['err68']) == {'r'}
     # The constant parameters of the NLL: the global observables.
     assert ours['constant'] == reference['constant'] and set(reference['constant']) == {'lumi_In', 'bkg_In'}
 
@@ -160,14 +170,10 @@ def test_singles_fit_mdf_holds_the_poi_interval_as_combine(counting_path, tmp_pa
     R = load_root()
     with open_workspace(counting_path) as workspace:
         model = from_workspace(workspace, fit_policy='combine_v11_default')
-    _, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED, robust=robust)
+    _, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED, algo='singles',
+                                             robust=robust)
     assert_as_combine(ours, reference)
-    # r's asymmetric errors and err68 range, from Minos or the robust search, on the final values only.
-    assert set(ours['err68']) == set(ours['asymmetric']) == set(reference['err68']) == {'r'}
-    sigma = reference['errors'][reference['names'].index('r')]
-    np.testing.assert_allclose(ours['err68']['r'], reference['err68']['r'], atol=.01*sigma)
-    np.testing.assert_allclose(ours['asymmetric']['r'], reference['asymmetric']['r'], atol=.01*sigma)
-    assert not ours['initial_intervals']
+    assert set(reference['err68']) == {'r'}
 
 
 def test_an_interval_side_not_found_follows_combines_rules(tmp_path):
@@ -194,6 +200,21 @@ def test_fit_mdf_lists_a_frozen_parameter_as_combine(counting_path, tmp_path):
     # Both fits stop within Migrad's EDM tolerance, 0.01 of an error apart: their Hessians differ by 7e-3.
     assert_as_combine(ours, reference, tolerance=1e-2)
     assert ours['constant'] == reference['constant'] and reference['constant']['lumi'] == (0., -7., 7.)
+
+
+def test_fit_mdf_floats_the_analytic_barlow_beeston_parameters_as_combine(template_path, tmp_path):  # noqa: F811
+    # Combine's Hesse turns the analytic minimization off (CascadeMinimizer::hesse): the autoMCStats
+    # parameters it solves float in fit_mdf, at their solution, with Hesse errors from the full likelihood.
+    from combine_jax.tensor.model import from_workspace, make_profile_values
+    R = load_root()
+    with open_workspace(template_path) as workspace:
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+        optimized = sorted(v.GetName() for v in workspace.allVars() if v.getAttribute('optimizeBounds'))
+    analytic = make_profile_values(model)[0]
+    summary, ours, reference = fit_mdf_and_combine(R, tmp_path, template_path, model, optimized)
+    assert analytic and set(analytic) <= set(ours['names']) and sorted(ours['names']) == sorted(reference['names'])
+    assert summary['floating_parameters'] == len(reference['names'])
+    assert_as_combine(ours, reference)
 
 
 def test_discrete_fit_mdf_floats_the_chosen_alternative(multipdf_path, tmp_path):  # noqa: F811
@@ -266,9 +287,14 @@ class SaddleDriver:
         self.records = [dict(kind='global', hessian_edm=1e-7)]
         self.curvature_record = dict(covariance_status='nonpositive_curvature')
         self.categories, self.global_indices = [], None
+        self.profile_names = ()
 
     def global_covariance(self):
         raise RuntimeError('Global Hessian is not a valid covariance: nonpositive_curvature')
+
+    from combine_jax.tensor.multidim_profile import MultiDimProfiler
+    hesse_hessian = MultiDimProfiler.hesse_hessian
+    del MultiDimProfiler
 
 
 def test_a_hessian_that_is_no_covariance_gives_minuits_quality(counting_path, tmp_path):
@@ -381,6 +407,18 @@ def test_the_native_script_finds_the_shared_value_check(tmp_path):
     result = subprocess.run([sys.executable, native_fit_result.__file__], cwd=tmp_path, capture_output=True,
                             text=True, env={k: v for k, v in os.environ.items() if k != 'PYTHONPATH'})
     assert 'missing 4 required positional arguments' in result.stderr, result.stderr[-2000:]
+
+
+def test_the_fit_stage_passes_the_none_intervals(counting_path, tmp_path):
+    # --algo none with --saveFitResult: Minos on every POI of the list, as MultiDimFit.cc:201-203; the
+    # tree keeps the best-fit row only.
+    from test_multidim_fit import stages
+    _, fit = stages(tmp_path, counting_path, '--redefineSignalPOIs', 'r', '--algo', 'none', '--saveFitResult')
+    interval = fit['poi_intervals']['r']
+    assert fit['status'] == 'complete' and len(fit['rows']) == 1
+    assert fit['fit_result']['minos'] == dict(r=[interval['lower']['value'], interval['upper']['value']])
+    _, fit = stages(tmp_path/'plain', counting_path, '--redefineSignalPOIs', 'r', '--algo', 'none')
+    assert 'poi_intervals' not in fit
 
 
 def test_the_fit_stage_passes_the_singles_interval(counting_path, tmp_path):

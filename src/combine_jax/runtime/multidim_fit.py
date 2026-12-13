@@ -69,7 +69,9 @@ def save_fit_result(driver, path, intervals=None, robust=False):
     """--saveFitResult: the global fit and Minuit's Hesse of its exact Hessian, for RooFitResult fit_mdf.
 
     The floating parameters are those of the global Hessian: with profiled RooMultiPdf indices, the
-    parameters of the chosen alternatives. The model's other parameters, such as the shape parameters
+    parameters of the chosen alternatives. The analytic Barlow-Beeston parameters of autoMCStats float
+    too, at their solution, as Combine's Hesse runs with the analytic minimization off
+    (``MultiDimProfiler.hesse_hessian``). The model's other parameters, such as the shape parameters
     of the alternatives not chosen (flat at the global fit), are constant parameters, with the chosen
     RooMultiPdf indices (``category_names``, ``category_indices``). The covariance,
     its quality and the global correlations are ``minuit_hesse``'s; a Hessian that is no covariance
@@ -81,13 +83,9 @@ def save_fit_result(driver, path, intervals=None, robust=False):
     """
     import jax
     import numpy as np
-    try:
-        driver.global_covariance()
-    except RuntimeError:
-        if driver.global_hessian is None:
-            raise
-    active = np.asarray(jax.device_get(driver.global_hessian['active']))
-    covariance, quality, correlations = minuit_hesse(jax.device_get(driver.global_hessian['hessian']))
+    hesse = driver.hesse_hessian()
+    active = hesse['active']
+    covariance, quality, correlations = minuit_hesse(jax.device_get(hesse['hessian']))
     point = np.asarray(jax.device_get(driver.global_point))
     constant = np.setdiff1d(np.arange(len(driver.names)), active)
     record = next(r for r in reversed(driver.records) if r.get('kind') == 'global')
@@ -100,12 +98,13 @@ def save_fit_result(driver, path, intervals=None, robust=False):
                 for side in ('lower', 'upper')]
         if robust or None not in ends:
             minos[name] = [interval['center'] if end is None else end for end in ends]
-    np.savez(path, names=np.array([driver.names[i] for i in active]), values=point[active], covariance=covariance,
+    np.savez(path, names=np.array([driver.names[i] for i in active]+list(driver.profile_names)),
+             values=np.concatenate((point[active], hesse['profiles'])), covariance=covariance,
              global_correlations=correlations,
              constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant],
              category_names=np.array(driver.categories, dtype=str),
              category_indices=np.asarray(jax.device_get(driver.global_indices) if driver.categories else [], dtype=int))
-    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)),
+    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)+len(hesse['profiles'])),
                 covariance_quality=quality, status=0 if quality else HESSE_FAILED_STATUS,
                 nll=float(driver.global_value), edm=float(edm),
                 curvature_status=(driver.curvature_record or {}).get('covariance_status'), minos=minos)
@@ -210,8 +209,11 @@ def main(request_path, preparation_path, output):
         method = config.get('impact_method', 'profile')
         # The POIs -P names for grid and none (all by default); the others float or are constant.
         scanned = config.get('scan_pois') or config['pois']
+        # MultiDimFit.cc:201-203: with --saveFitResult the initial fit runs Minos, or the --robustFit
+        # search, on each POI of the list; fit_mdf holds the intervals. singles computes them anyway.
+        minos_pois = list(scanned) if config['algo'] == 'none' and config.get('save_fit_result') else []
         groups = ([tuple(scanned)] if config['algo'] == 'grid'
-                  else [(n,) for n in config['impact_parameters'] or ()])
+                  else [(n,) for n in [*(config['impact_parameters'] or ()), *minos_pois]])
         if config['algo'] != 'grid' and method != 'profile':
             # Batched lanes and Hesse need no conditional executable; a failed
             # lane compiles one on demand for its sequential retry.
@@ -241,6 +243,10 @@ def main(request_path, preparation_path, output):
         driver.global_minimum()
         nll0 = preparation['generation']['native_initial_offset_nll']
 
+        def interval_delta():
+            # Combine's Minos crossing, or the --robustFit threshold.
+            return DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
+
         def run_method():
             if config['algo'] in ('none', 'grid'):
                 # --algo none has no points: the best-fit row only, as Combine writes it.
@@ -252,8 +258,12 @@ def main(request_path, preparation_path, output):
                                       categories=list(generation.get('saved_indices') or ()),
                                       other_floating=len(config['pois'])-len(scanned)
                                       if config.get('float_other_pois') else 0)
+                if minos_pois:
+                    report['poi_intervals'] = {p: impacts(driver, p, [p], nll0=nll0, delta_nll=interval_delta(),
+                                                          search=config['robust_fit'])[p]['interval']
+                                               for p in minos_pois}
                 return
-            delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
+            delta = interval_delta()
             poi = config['poi']
             parameters = config['impact_parameters']
             if parameters is None:
@@ -308,9 +318,9 @@ def main(request_path, preparation_path, output):
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
                              report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
         if config.get('save_fit_result'):
-            # With singles, the POI's interval, as Combine's Minos or --robustFit search sets it in fit_mdf.
+            # The POIs' intervals, as Combine's Minos or --robustFit search sets them in fit_mdf.
             intervals = ({n: r['interval'] for n, r in report['impact_results'].items()}
-                         if config['algo'] == 'singles' else None)
+                         if config['algo'] == 'singles' else report.get('poi_intervals'))
             report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'), intervals,
                                                    robust=config['robust_fit'])
             save()

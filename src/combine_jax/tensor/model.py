@@ -129,19 +129,20 @@ def make_model_function(model, *, binned_gradient='ad', row_chunk_size=1024):
         tf=make_template_function(components['templates']) if 'templates' in components else None
         bf=make_binned_function(components['binned'],gradient=binned_gradient,
                                 row_chunk_size=row_chunk_size) if 'binned' in components else None
-        def function(theta,buffers):
+        def function(theta,buffers,given=None):
             values=sf(theta,buffers['scalars'])
             profiles=jnp.empty((0,),dtype=jnp.float64)
             result=jnp.sum(chf(values,buffers['channels']))+buffers['offset']
             if tf is not None:
-                template_nll,profiles,_=tf(values,buffers['templates']);result=result+jnp.sum(template_nll)
+                template_nll,profiles,_=tf(values,buffers['templates'],given);result=result+jnp.sum(template_nll)
             if bf is not None:result=result+jnp.sum(bf(values,buffers['binned']))
             return result+jnp.sum(cf(values,profiles,buffers['constraints']))
     names={key:tuple(component.arrays) for key,component in components.items()}
-    def nll(theta,arrays):
+    def nll(theta,arrays,profiles=None):
+        # ``profiles``: the analytic Barlow-Beeston parameters (make_profile_values' names) given, not solved.
         buffers={key:{n:arrays[key+'__'+n] for n in fields} for key,fields in names.items()}
         buffers['offset']=arrays['offset']
-        return function(theta,buffers)
+        return function(theta,buffers) if profiles is None else function(theta,buffers,profiles)
     # Jitted: a fit evaluates the NLL at several sites (start, line search, EDM
     # checks, discrete passes), and a jitted callee is traced and lowered once
     # for all of them (once per argument signature) instead of at every site.

@@ -321,13 +321,17 @@ algorithms the option is accepted and writes nothing. The covariance is Minuit2'
 to the exact (automatic-differentiation) Hessian at the global minimum, where Combine's Hesse
 takes finite differences: quality 3; 2 when Minuit's positive-definite fix (MnPosDef) changed
 the matrix; 0, with zero covariance and status 302, when a second derivative is not positive,
-as Combine writes a failed Hesse. The run is kept in every case. `constPars` holds the
+as Combine writes a failed Hesse. The run is kept in every case. The autoMCStats parameters
+that Combine solves analytically float too, at their solution, with the covariance of the full
+likelihood: Combine's Hesse step turns the analytic minimization off. `constPars` holds the
 likelihood's constant parameters, frozen parameters and fixed POIs with their stored ranges,
 and the RooMultiPdf indices at the chosen values; the nuisances fitted without their ranges
 (`optimizeBounds`) have none, as in Combine's. The initial values are the fitted ones and the
 minimum NLL is 0, as in Combine's, whose Hesse step reruns Migrad at the best fit and offsets
-the NLL there. With `singles`, the POI carries Minos's asymmetric errors and the `err68`
-range. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives
+the NLL there. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
+`err68` range: with `--saveFitResult` Combine's initial fit runs Minos, or the `--robustFit`
+search, on them (MultiDimFit.cc:201-203), so `--algo none` computes the POIs' intervals as
+`singles` does and writes only the best-fit row. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives
 not chosen are written as constant parameters; Combine lists those of the alternative it
 started from as floating (its Hesse then fails after an index switch) and the chosen
 alternative's nowhere.

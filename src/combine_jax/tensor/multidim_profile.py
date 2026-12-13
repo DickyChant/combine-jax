@@ -615,7 +615,6 @@ class MultiDimProfiler(ProfileCompiler):
         import jax
         import jax.numpy as jnp
         import numpy as np
-        from .batched_impacts import make_global_curvature
         from .fitting import COVARIANCE_STATUS
         from .parameter_info import fit_coordinates
         self._require_global()
@@ -642,26 +641,9 @@ class MultiDimProfiler(ProfileCompiler):
             rows = np.array([position[int(j)] for j in active_free])
             embedded = jnp.diag(jnp.asarray(coordinates['scale'])**2)
             return embedded.at[rows[:, None], rows[None, :]].set(covariance)
-        width = min(self.hessian_batch_size, max(len(active_free), 1))
-        while True:
-            key = 'curvature' if len(active_free) == len(free) else f'curvature_{len(active_free)}'
-            key += f'_columns{width}' if width > 1 else ''
-            if key in self.executables:
-                break
-            try:
-                self.executables[key] = self._compile(
-                    jax.jit(make_global_curvature(self._function, column_batch_size=width,
-                                                  linearization=self.curvature_linearization)),
-                    arguments, key, self._compiler_memory_limit_gib)
-                break
-            except MemoryError:
-                # Economize memory before narrowing the columns.
-                if self._economize('hessian'):
-                    continue
-                if width == 1:
-                    raise
-                width //= 2
-        self.hessian_batch_size = width
+        key, width = self._curvature_executable(
+            lambda: self._function, arguments, len(active_free),
+            'curvature' if len(active_free) == len(free) else f'curvature_{len(active_free)}')
         start = time.perf_counter()
         result = jax.block_until_ready(self.executables[key](*arguments))
         elapsed = time.perf_counter()-start
@@ -700,6 +682,68 @@ class MultiDimProfiler(ProfileCompiler):
             raise RuntimeError(message)
         self._curvature = dict(free=free, covariance=embed(result['covariance'], active_free), saddle_free=False)
         return self._curvature
+
+    def _curvature_executable(self, function, arguments, columns, name):
+        """Compile ``make_global_curvature(function())`` for ``arguments`` within the static guard: the
+        memory-saving pair first (``_economize``, which changes ``function()``), then fewer Hessian
+        columns at a time. Returns the executable's key and its column batch."""
+        import jax
+        from .batched_impacts import make_global_curvature
+        width = min(self.hessian_batch_size, max(columns, 1))
+        while True:
+            key = name+(f'_columns{width}' if width > 1 else '')
+            if key in self.executables:
+                break
+            try:
+                self.executables[key] = self._compile(
+                    jax.jit(make_global_curvature(function(), column_batch_size=width,
+                                                  linearization=self.curvature_linearization)),
+                    arguments, key, self._compiler_memory_limit_gib)
+                break
+            except MemoryError:
+                if self._economize('hessian'):
+                    continue
+                if width == 1:
+                    raise
+                width //= 2
+        self.hessian_batch_size = width
+        return key, width
+
+    def hesse_hessian(self):
+        """The exact Hessian of Combine's Hesse at the global minimum: ``dict(active, profiles, hessian)``.
+
+        CascadeMinimizer::hesse turns the analytic Barlow-Beeston minimization off and runs Migrad again
+        before Hesse (CascadeMinimizer.cc:308-318): its matrix covers the global free parameters
+        (``active``, those of ``global_hessian``) and the analytic parameters ``profile_names`` at their
+        solution there (``profiles``), the joint minimum. Without such parameters it is
+        ``global_hessian``'s matrix, also when that is no covariance.
+        """
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        if self.global_hessian is None:
+            try:
+                self.global_covariance()
+            except RuntimeError:
+                if self.global_hessian is None:
+                    raise
+        active = np.asarray(jax.device_get(self.global_hessian['active']))
+        if not self.profile_names:
+            return dict(active=active, profiles=np.zeros(0), hessian=self.global_hessian['hessian'])
+        profiles = self._profile_values(self.global_point, self.arrays)
+        size = len(self.names)
+
+        def joint():
+            function = self._function
+            return lambda point, arrays: function(point[:size], arrays, point[size:])
+        arrays = ({**self.arrays, 'binned__discrete_indices': self.global_indices} if self.discrete
+                  else self.arrays)
+        free = np.concatenate((active, size+np.arange(len(self.profile_names))))
+        arguments = (jnp.concatenate((self.global_point, profiles)), jax.device_put(free), arrays)
+        key, _ = self._curvature_executable(joint, arguments, len(free),
+                                            f'hesse_curvature_{len(active)}_{len(self.profile_names)}')
+        result = jax.block_until_ready(self.executables[key](*arguments))
+        return dict(active=active, profiles=np.asarray(jax.device_get(profiles)), hessian=result['hessian'])
 
     def impact_crossings(self, parameters, *, delta_nll, batch_size=8, tolerance=5e-4, max_rounds=12,
                          lane_count=None, discrete_every_fit=True):
