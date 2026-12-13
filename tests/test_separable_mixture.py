@@ -16,8 +16,10 @@ from combine_jax.tensor.binned_channels import (pack_binned_channels, make_binne
 from test_tensor_likelihood_terms import scalar_export
 
 
-def build(root, *, conditional=False):
-    """Two observables; signal G(x)G(y), background E(x) x MultiPdf(y), optionally a conditional third process."""
+def build(root, *, conditional=False, fractions=False, third=False):
+    """Two observables; signal G(x)G(y), background E(x) x MultiPdf(y), optionally a conditional third process.
+    ``fractions``: the background a nested non-extended sum f E(x) MultiPdf(y) + (1-f) E2(x) G2(y);
+    ``third``: a third observable z, G(z) and E(z)."""
     x = root.RooRealVar('sep_x', '', 100., 180.)
     y = root.RooRealVar('sep_y', '', 70., 190.)
     keep = [x, y]
@@ -27,15 +29,31 @@ def build(root, *, conditional=False):
         return v
     gx = root.RooGaussian('sep_gx', '', x, var('sep_mx', 125., 115., 135.), var('sep_wx', 2., 1., 4.))
     gy = root.RooGaussian('sep_gy', '', y, var('sep_my', 120., 100., 140.), var('sep_wy', 12., 6., 20.))
-    signal = root.RooProdPdf('sep_signal', '', root.RooArgList(gx, gy))
     ex = root.RooExponential('sep_ex', '', x, var('sep_lx', -.03, -.1, -.001))
+    signal_factors, background_factors = [gx, gy], [ex]
+    if third:
+        z = root.RooRealVar('sep_z', '', 0., 10.)
+        gz = root.RooGaussian('sep_gz', '', z, var('sep_mz', 5., 3., 7.), var('sep_wz', 1.5, .8, 3.))
+        ez = root.RooExponential('sep_ez', '', z, var('sep_lz', -.2, -.5, -.05))
+        signal_factors.append(gz)
+        background_factors.append(ez)
+        keep += [z, gz, ez]
+    signal = root.RooProdPdf('sep_signal', '', root.RooArgList(*signal_factors))
     ey = root.RooExponential('sep_ey', '', y, var('sep_ly', -.02, -.08, -.001))
     py = root.RooPower('sep_py', '', y, var('sep_power', -2., -5., -.5))
     index = root.RooCategory('sep_index', '')
     index.defineType('exponential')
     index.defineType('power')
     choice = root.RooMultiPdf('sep_choice', '', index, root.RooArgList(ey, py))
-    background = root.RooProdPdf('sep_background', '', root.RooArgList(ex, choice))
+    background = root.RooProdPdf('sep_background', '', root.RooArgList(*background_factors, choice))
+    if fractions:
+        ex2 = root.RooExponential('sep_ex2', '', x, var('sep_lx2', -.01, -.05, -.001))
+        gy2 = root.RooGaussian('sep_gy2', '', y, var('sep_my2', 150., 130., 170.), var('sep_wy2', 20., 10., 30.))
+        second = root.RooProdPdf('sep_second', '', root.RooArgList(ex2, gy2))
+        mixture = root.RooAddPdf('sep_mixture', '', root.RooArgList(background, second),
+                                 root.RooArgList(var('sep_fbkg', .7, .3, .95)))
+        keep += [background, ex2, gy2, second]
+        background = mixture
     pdfs = [signal, background]
     yields = [var('sep_nsig', 20., 1., 100.), var('sep_nbkg', 400., 100., 900.)]
     keep += [gx, gy, ex, ey, py, index, choice, signal, background]
@@ -50,7 +68,7 @@ def build(root, *, conditional=False):
         keep += [mean, cy, conditional_pdf]
     pdf = root.RooAddPdf('sep_sum', '', root.RooArgList(*pdfs), root.RooArgList(*yields))
     keep.append(pdf)
-    return pdf, (x, y), index, keep
+    return pdf, (x, y, z) if third else (x, y), index, keep
 
 
 def coordinates(layout):
@@ -199,3 +217,47 @@ def test_non_separable_component_keeps_the_materialized_mixture():
     f, arrays = functions(model, 'ad')
     theta = np.array([p.value for p in model["info"]])
     np.testing.assert_allclose(jax.jit(f)(theta, arrays), model['native'](theta), atol=1e-8, rtol=0.)
+
+
+@pytest.mark.parametrize('variant', ['fractions', 'three_observables'])
+def test_separable_mixture_variants_match_native_for_every_gradient_and_compact_storage(variant):
+    # The fractions rule (a non-extended sum), a second group of two observables (Y = y, z), the batched
+    # structural pullback and compact density storage, against CachingAddNLL and the materialized mixture.
+    from combine_jax.tensor.density_compaction import compact_density_storage
+    root = load_caching_nll()
+    third = variant == 'three_observables'
+    pdf, axes, index, keep = build(root, fractions=not third, third=third)
+    rng = np.random.default_rng(613)
+    if third:
+        points = np.array(list(product(np.linspace(101., 179., 9), np.linspace(71., 189., 8), np.linspace(.5, 9.5, 6))))
+    else:
+        points, _ = coordinates('grid')
+    weights = .2 + rng.uniform(0., 1.5, len(points))
+    separable = bind(root, pdf, axes, points, weights, separable=True)
+    materialized = bind(root, pdf, axes, points, weights, separable=False)
+    kinds = {op for op, _ in operations(separable)}
+    assert ('separable_mixture_yields' in kinds) if third else ('separable_mixture_fractions' in kinds)
+    compact = dict(separable, binned=compact_density_storage(separable['binned']))
+    info = separable['info']
+    initial = np.array([p.value for p in info])
+    thetas = [initial, np.array([rng.uniform(p.minimum+.2*(p.maximum-p.minimum), p.maximum-.2*(p.maximum-p.minimum))
+                                 for p in info])]
+    for gradient in ('ad', 'structural', 'structural_sequential'):
+        evaluated = {}
+        for name, model in (('separable', separable), ('compact', compact), ('materialized', materialized)):
+            f, arrays = functions(model, gradient)
+            evaluated[name] = (jax.jit(f), jax.jit(jax.grad(f)), arrays)
+        for choice in (0, 1):
+            index.setIndex(choice)
+            for _, _, arrays in evaluated.values():
+                arrays['b']['discrete_indices'] = jax.numpy.array([choice], dtype=jax.numpy.int32)
+            for theta in thetas:
+                native = separable['native'](theta)
+                value, grad, arrays = evaluated['materialized']
+                reference = (value(theta, arrays), grad(theta, arrays))
+                for name in ('separable', 'compact'):
+                    value, grad, arrays = evaluated[name]
+                    np.testing.assert_allclose(value(theta, arrays), native, atol=1e-8, rtol=0.)
+                    np.testing.assert_allclose(value(theta, arrays), reference[0], atol=1e-9, rtol=1e-13)
+                    np.testing.assert_allclose(grad(theta, arrays), reference[1], atol=1e-9, rtol=1e-10)
+    index.setIndex(0)
