@@ -8,23 +8,18 @@ can then start from the combine-jax best fit:
 
     combine -M MultiDimFit -d <output> -w w --snapshotName MultiDimFit -D <dataset> ...
 """
-import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import sys
 
+if __package__:
+    from .native_library import digest, load_library
+else:  # Run by the native stack's Python, beside native_library.py.
+    from native_library import digest, load_library
+
 
 SNAPSHOT = 'MultiDimFit'
-
-
-def digest(path):
-    result = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(8*1024**2), b''):
-            result.update(block)
-    return result.hexdigest()
 
 
 def assign(variable, value, name):
@@ -94,16 +89,7 @@ def main(generation_path, fit_path, output, report_path):
     import ROOT as R
     R.gROOT.SetBatch(True)
     generation = json.loads(Path(generation_path).read_text())
-    if generation.get('native_mode') == 'pip':
-        import cms_combine
-        library = Path(cms_combine.__file__).resolve().parent/'lib'/'libHiggsAnalysisCombinedLimit.so'
-    else:
-        base = Path(os.environ['CMSSW_BASE'])
-        library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
-    if digest(library) != generation['library_sha256']:
-        raise RuntimeError('Native library differs from the one that generated the Asimov')
-    if R.gSystem.Load(str(library)) < 0:
-        raise RuntimeError('Cannot load the configured native Combine library')
+    load_library(R, generation['combine_version'], generation.get('native_mode'), generation['library_sha256'])
     report = save_workspace(R, generation, json.loads(Path(fit_path).read_text()), output)
     report.update(root_version=R.gROOT.GetVersion(), combine_version=generation['combine_version'])
     Path(report_path).write_text(json.dumps(report, indent=2)+'\n')

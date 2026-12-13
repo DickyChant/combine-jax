@@ -1,14 +1,13 @@
 """Standalone native Combine data preparation (CMSSW Python 3.9 compatible).
 
-Native Combine is a CMSSW release (v10.3.3 on ROOT 6.30), or in pip mode the
-higgs-combine-tool wheel installed beside combine-jax (``PIP_NATIVE``).
+Native Combine is a CMSSW release, or in pip mode the higgs-combine-tool wheel
+installed beside combine-jax (``native_library``).
 
 Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 (-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
 freeze handling as Combine, and records the native initial NLL.
 """
 import fnmatch
-import hashlib
 import json
 import math
 import os
@@ -19,25 +18,10 @@ import subprocess
 import sys
 import time
 
-
-# Pip mode's native Combine: the higgs-combine-tool wheel version and its ROOT. 11.0.0.post1
-# is Combine v11.0.0 with the createHistogram fix (cms-analysis/HiggsAnalysis-CombinedLimit#1345):
-# without it ROOT 6.36+ scales the pre-fit Asimov of variable-width RooHistPdf shapes, and the
-# vertical-morphing template caches, by the bin width. With it they follow v10.3.3. 11.0.0.post2
-# adds Python-only fixes for ROOT 6.40's null-pointer comparisons: text2workspace.py no longer stops
-# on formula rateParams that name a later parameter, nor combineTool.py -M Impacts on parameters
-# without a constraint pdf. Its native library is post1's. 11.1.0.post1 is Combine v11.1.0 with the same
-# three fixes; it also reads workspaces written by Combine v11.1.0, whose RooBernsteinFast<N> layout the
-# 11.0 library reads with empty object names.
-PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40', '11.1.0.post1': '6.40'}
-
-
-def digest(path):
-    result = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(8*1024**2), b''):
-            result.update(block)
-    return result.hexdigest()
+if __package__:
+    from .native_library import digest, load_library
+else:  # Run by the native stack's Python, beside native_library.py.
+    from native_library import digest, load_library
 
 
 def regex(text, prefix='rgx'):
@@ -227,30 +211,7 @@ def generate(request_path, directory):
     os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
     import ROOT as R
     version = config['native_version']
-    if config.get('native_mode') == 'pip':
-        # The higgs-combine-tool wheel in this interpreter (pip mode). Its version
-        # is the wheel's own, bound to its shared library below.
-        import cms_combine
-        package = Path(cms_combine.__file__).resolve().parent
-        library = package/'lib'/'libHiggsAnalysisCombinedLimit.so'
-        include = package/'cmssw'/'src'
-        expected = PIP_NATIVE.get(version)
-        if (cms_combine.__version__ != version or expected is None
-                or not R.gROOT.GetVersion().startswith(expected)):
-            raise RuntimeError('Native pip Combine '+'/'.join(PIP_NATIVE)+' required; got '
-                               +cms_combine.__version__+' / ROOT '+R.gROOT.GetVersion())
-    else:
-        base = Path(os.environ['CMSSW_BASE'])
-        library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
-        include = base/'src'
-        # Combine v10 has no --version CLI switch. Bind the installer's explicit
-        # release declaration to the actual shared library, including worker copies.
-        if version != '10.3.3' or not R.gROOT.GetVersion().startswith('6.30'):
-            raise RuntimeError('Native v10.3.3 / ROOT 6.30 required; got '+version+' / '+R.gROOT.GetVersion())
-    if digest(library) != config['native_library_sha256']:
-        raise RuntimeError('Native library differs from the configured runtime reference')
-    if R.gSystem.Load(str(library)) < 0:
-        raise RuntimeError('Cannot load the configured native Combine library')
+    library, include = load_library(R, version, config.get('native_mode'), config['native_library_sha256'])
     R.gInterpreter.AddIncludePath(str(include))
     if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"\n'
                                  '#include "HiggsAnalysis/CombinedLimit/interface/ProfilingTools.h"'):

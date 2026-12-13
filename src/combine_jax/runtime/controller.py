@@ -111,7 +111,7 @@ class CmsswRuntime:
 
 class PipRuntime:
     """``pip install combine-jax``: every stage runs in this interpreter's installation, native Combine
-    from the higgs-combine-tool wheel (``native_asimov.PIP_NATIVE``) with pip ROOT, still each stage in
+    from the higgs-combine-tool wheel (``native_library.PIP_NATIVE``) with pip ROOT, still each stage in
     its own process, the JAX stages without ROOT."""
     mode = 'pip'
     # As run_lcg.sh: one BLAS thread and XLA's single-threaded Eigen unless the caller sets them. pip
@@ -122,7 +122,7 @@ class PipRuntime:
     def __init__(self):
         import sys
         from importlib.metadata import PackageNotFoundError, version
-        from .native_asimov import PIP_NATIVE
+        from .native_library import PIP_NATIVE
         try:
             import cms_combine
         except ImportError:

@@ -11,7 +11,7 @@ import pytest
 
 from combine_jax.runtime import controller
 from combine_jax.runtime.import_model import native_conventions
-from combine_jax.runtime.native_asimov import PIP_NATIVE
+from combine_jax.runtime.native_library import PIP_NATIVE
 
 
 def fake_wheel(tmp_path, monkeypatch, version):

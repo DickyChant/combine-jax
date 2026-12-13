@@ -7,7 +7,7 @@ import resource
 import sys
 import time
 
-from .native_asimov import PIP_NATIVE
+from .native_library import PIP_NATIVE
 
 
 def verify_discrete_penalties(choices,native_discrete):

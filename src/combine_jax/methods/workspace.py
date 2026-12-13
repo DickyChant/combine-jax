@@ -35,7 +35,7 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
     directory.mkdir(parents=True)
     start = time.perf_counter()
     root = load_caching_nll()
-    from ..runtime.native_asimov import PIP_NATIVE
+    from ..runtime.native_library import PIP_NATIVE
     combine_version = version('higgs-combine-tool')
     if root.gROOT.GetVersion() != '6.40.00' or combine_version not in ('11.0.0', *PIP_NATIVE):
         raise RuntimeError('Expected the isolated Combine v11 / ROOT 6.40 reference stack')
