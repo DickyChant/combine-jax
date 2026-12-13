@@ -294,6 +294,15 @@ def density_asimov(R, mc, data, channels):
     return corrected, report
 
 
+def minos_error_level(R, pdf):
+    """The NLL rise at Combine's Minos crossing. FitterAlgoBase::doFit sets 0.5 chi2_1(68%) on the
+    minimizer, which Minos keeps; for a RooSimultaneousOpt pdf (a CachingSimNLL), however,
+    CascadeMinimizer::minos rebuilds the minimizer, which takes the NLL's default level, 0.5."""
+    if pdf.InheritsFrom('RooSimultaneousOpt'):
+        return .5
+    return .5*R.Math.chisquared_quantile_c(1-.68, 1)
+
+
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -499,7 +508,7 @@ def generate(request_path, directory):
         signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
         saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
-        minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
+        minos_delta_nll=minos_error_level(R, mc.GetPdf()),
         root_version=R.gROOT.GetVersion(), combine_version=version,
         version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')
                        +', bound to native library SHA256', library_sha256=digest(library),

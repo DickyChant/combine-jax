@@ -254,8 +254,6 @@ def main(request_path, preparation_path, output):
                                       if config.get('float_other_pois') else 0)
                 return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
-            if delta is None:
-                raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
             poi = config['poi']
             parameters = config['impact_parameters']
             if parameters is None:

@@ -38,3 +38,17 @@ def test_a_cmssw_area_declares_its_combine_release(tmp_path):
     source.parent.mkdir(parents=True)
     source.write_text('#include "x.h"\nstd::string combineTagString = "v11.1.0";\n')
     assert cmssw_combine_version(tmp_path) == '11.1.0'
+
+
+def test_minos_error_level_is_combines_for_either_nll(counting_path):
+    # FitterAlgoBase::doFit sets 0.5 chi2_1(68%); CascadeMinimizer::minos rebuilds the minimizer of a
+    # CachingSimNLL (RooSimultaneousOpt), which then takes the NLL's default level, 0.5.
+    from combine_jax.root_io import load_root, open_workspace
+    from combine_jax.runtime.native_asimov import minos_error_level
+    R = load_root()
+    with open_workspace(counting_path) as workspace:
+        pdf = workspace.obj('ModelConfig').GetPdf()
+        assert pdf.InheritsFrom('RooSimultaneousOpt') and minos_error_level(R, pdf) == .5
+        plain = next(p for p in workspace.allPdfs() if not p.InheritsFrom('RooSimultaneous'))
+        from combine_jax.methods.multidim import DELTA68
+        assert minos_error_level(R, plain) == pytest.approx(DELTA68, rel=1e-12)
