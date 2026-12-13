@@ -33,11 +33,10 @@ def below_global(driver, record, values):
     fit there and returns, so that the point is written as it is, as Combine
     writes it.
     """
-    kept = getattr(driver, 'below_global', None)
-    if kept is None:
+    if driver.below_global is None:
         raise BelowGlobalMinimum(record, values)
     # A batched lane's record has its delta_nll (and the fixed parameter value as 'value').
-    kept.append(dict(record, delta_nll=record.get('delta_nll', record['value']-driver.global_value)))
+    driver.below_global.append(dict(record, delta_nll=record.get('delta_nll', record['value']-driver.global_value)))
 
 
 def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):

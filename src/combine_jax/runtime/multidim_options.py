@@ -11,7 +11,7 @@ from ..progress_display import add_progress_options, progress_every
 
 # methods.multidim.IMPACT_METHODS; not imported here to keep the CLI free of SciPy.
 IMPACT_METHODS = ('profile', 'batched', 'hesse')
-# runtime.multidim_fit.MAX_GLOBAL_RESTARTS; not imported here to keep the CLI free of the fit stage.
+# Global refits allowed after conditional fits that went below the global fit (--jax-global-restarts).
 MAX_GLOBAL_RESTARTS = 3
 DISCRETE_MODES = ('independent', 'native-batched')
 ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic', 'unblinded')

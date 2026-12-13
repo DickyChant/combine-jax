@@ -256,6 +256,9 @@ class MultiDimProfiler(ProfileCompiler):
         # The analytic Barlow-Beeston parameters are solved, not fitted; outputs that name them
         # take their solution at the fit (profile_values).
         self.profile_names, self._profile_values = make_profile_values(model)
+        # None: a conditional fit below the global fit raises BelowGlobalMinimum (a global restart);
+        # a list (--jax-global-restarts 0): it is listed there and written as it is (methods.multidim).
+        self.below_global = None
         # Gradients pull back through all instances of a shape operator at once,
         # and exact AD Hessians (strategy 1 and 2 EDM checks, the global
         # covariance) reuse the gradient's linearization for every column. The

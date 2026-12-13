@@ -8,10 +8,8 @@ import sys
 import time
 
 from .fit import verify
+from .multidim_options import MAX_GLOBAL_RESTARTS
 from .resources import Resources, provenance, save_json, sha
-
-# Global refits allowed after conditional fits that went below the global fit.
-MAX_GLOBAL_RESTARTS = 3
 
 
 def resolve_impact_method(driver, config):
@@ -77,9 +75,8 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
     pois = [n for n in pois if n in driver.names]  # not a POI fixed by --floatOtherPOIs 0
     ids = [driver.names.index(n) for n in pois]
     if max_restarts == 0:
+        # below_global lists such a fit instead of raising, so run() returns once.
         driver.below_global = report['below_global_minimum'] = []
-        report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
-        return run()
     while True:
         report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
         try:
