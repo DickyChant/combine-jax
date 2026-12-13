@@ -218,5 +218,6 @@ def test_without_t_or_d_the_fit_takes_data_obs_as_combine(parse):
     assert config['dataset'] == dict(name='data_obs', kind='observed', observed_data_accessed=True)
     assert config['run'] == 'selected' and config['toys'] is None
     assert parse(['-D', 'data_obs'])['dataset'] == config['dataset']
+    assert config['mass'] == 120.  # -m defaults to 120, as in Combine (combine.cpp)
     with pytest.raises(ValueError, match='at most one of -t -1'):
         parse(['-t', '-1', '-D', 'toys/toy_asimov'])

@@ -24,6 +24,8 @@ def test_public_cli_blinding_and_combine_options():
     assert config['no_fit_asimov'] and config['signal_strength']==0.
     assert config['float64'] and config['static_guard_gib']==8.
     assert config['host_memory_limit_gib']==11.
+    # -m defaults to 120, as in Combine (combine.cpp).
+    assert request(parse())['mass']==120.
     assert request(parse('--host-memory-limit-gib','30'))['host_memory_limit_gib']==30.
     assert request(parse('--backend','cpu','--threads','2'))['cpu_threads']==2
     # The compiler guard goes up to 16 GiB on either backend, as for MultiDimFit.

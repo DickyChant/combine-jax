@@ -89,7 +89,7 @@ def add_limits_command(commands):
                              'The expected limits of --run blind and --run expected --noFitAsimov use the pre-fit '
                              'background-only Asimov (AsymptoticLimits::asimovDataset), so X changes nothing; the '
                              'limit on the r = X Asimov is the observed row, not implemented')
-    parser.add_argument('--mass', '-m', type=float, default=125.)
+    parser.add_argument('--mass', '-m', type=float, default=120., help='Mass (default 120, as Combine)')
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')

@@ -41,7 +41,7 @@ AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine)
 `--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
 Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
-as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
+as Combine names them, for example `higgsCombineTest.MultiDimFit.mH120.root` (`-m` defaults to 120, as in Combine).
 
 Options with no Combine equivalent are listed under **Non-native combine-jax
 options** in `--help`. The common ones are `--backend auto|cpu|gpu` (default auto: the GPU
@@ -200,7 +200,7 @@ validation. `--discrete-policy fixed` instead reports limits conditional on the
 nominal choices and is not a discrete envelope. See DESIGN.md for the exact
 stopping conventions and the distinction between BFGS and native Minuit2.
 
-The default output is `higgsCombineTest.AsymptoticLimits.mH125.root`, containing
+The default output is `higgsCombineTest.AsymptoticLimits.mH120.root`, containing
 a standard TTree named `limit` with five expected quantiles and no observed row.
 `--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
 records input/source hashes, dataset identity, fit convergence, evaluation counts,
@@ -449,7 +449,7 @@ Asimov dataset. Native Combine can then start from that fit:
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --setParameters r=1 \
   --algo singles --saveWorkspace -n Jax
-combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH125.root -w w \
+combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH120.root -w w \
   --snapshotName MultiDimFit -D combine_jax_asimov_nominal ...
 ```
 

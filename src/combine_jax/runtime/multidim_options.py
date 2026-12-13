@@ -49,7 +49,7 @@ def add_multidim_command(commands):
     parser.add_argument('--saveInactivePOI', type=int, choices=(0, 1),
                         help='Write the POIs not in -P in the output tree (1) or not (0). Default as Combine: 1 '
                              'for impact, 0 otherwise; grid and singles have no such POI')
-    parser.add_argument('--mass', '-m', type=float, default=125.)
+    parser.add_argument('--mass', '-m', type=float, default=120., help='Mass (default 120, as Combine)')
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
