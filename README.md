@@ -161,22 +161,22 @@ never share an interpreter. To update this checkout's code while retaining the
 installed dependencies, repeat with `--refresh-code`. Rebundle before submitting.
 The prefix can be relocated on workers; CVMFS must be mounted there too.
 
-## AsymptoticLimits (expected only)
+## AsymptoticLimits (pre-fit expected only, for now)
 
 ```bash
-combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r_hhvv -m 125 \
-  --setParameters MX=4000 --freezeParameters MX \
+combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r -m 125 \
   --run expected --noFitAsimov --backend gpu
 ```
 
-`--backend gpu` requires one allocated full H100 or A100; never run this on a
-login node. Use `--backend cpu` for small checks. CPU import and GPU fitting run
-in separate processes. `--setParameterRanges 'r_hhvv=0,20:MX=1000,6000'` overrides
-workspace ranges; without it they are preserved. `--rMax` changes the initial
+`--backend gpu` runs the fits on a GPU, `--backend cpu` on the CPU (the default,
+`auto`, takes a GPU when JAX sees one). The workspace import and the fits run in
+separate processes. `--setParameterRanges 'r=0,20'` overrides workspace ranges;
+without it they are preserved. `--rMax` changes the initial
 POI range used by the native stepping procedure, which can expand its bracket.
-Only one POI is supported. `--run blind` also selects pre-fit background Asimov.
-`--run expected` without `--noFitAsimov` is rejected: this entrypoint never fits
-real data to construct an Asimov dataset. There is no observed mode. `-t -1` is
+Only one POI is supported. `--run blind` (the default here; Combine's is `both`) also
+selects the pre-fit background Asimov. Observed limits (`--run both|observed`) and
+post-fit expected limits (`--run expected` without `--noFitAsimov`) need fits to the
+data and are not implemented yet; they stop with a message. `-t -1` is
 accepted and changes only the `iToy` branch (-1, as in Combine): these pre-fit
 expected limits never read the data. `--X-rtd` takes the same definitions as
 MultiDimFit (below); `REMOVE_CONSTANT_ZERO_POINT` and `OPTIMIZE_BOUNDS` change nothing

@@ -311,7 +311,8 @@ def generate(request_path, directory):
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
     elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
-        raise ValueError('Native generation is blinded, pre-fit background-only')
+        raise NotImplementedError('AsymptoticLimits takes the pre-fit background-only Asimov: observed and '
+                                  'post-fit expected limits are not implemented yet')
     if not multidim and config['signal_strength'] != 0.:
         raise ValueError('Background-only Asimov is required')
     directory = Path(directory)
