@@ -26,11 +26,20 @@ def static_memory_limit_gib(value):
     return value
 
 
+def check_cpu_memory_guards(config):
+    """On the CPU an executable's memory is host memory: a compiler guard at or above the RSS guard
+    passes executables the RSS monitor kills before the guard can economize them."""
+    if config['backend'] == 'cpu' and config['static_guard_gib'] >= config['host_memory_limit_gib']:
+        raise ValueError(f"--jax-static-memory-limit-gib {config['static_guard_gib']:g} must stay below "
+                         f"--host-memory-limit-gib {config['host_memory_limit_gib']:g} on the CPU: raise the "
+                         'host limit to what the job may use, or lower the compiler guard')
+
+
 def add_static_memory_option(parser):
     parser.add_argument('--jax-static-memory-limit-gib', dest='static_memory_limit_gib',
                         type=static_memory_limit_gib, default=8.,
                         help='XLA compiler memory guard per executable in GiB (default 8, at most 16, on '
-                             'either backend; the host RSS guard still applies)')
+                             'either backend; on the CPU it must stay below --host-memory-limit-gib)')
 
 
 def assignments(text):

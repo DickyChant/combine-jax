@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from .options import request
+from .options import check_cpu_memory_guards, request
 from .resources import process_group_memory, save_json, sha
 
 
@@ -262,6 +262,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
             resolve_backend(config,json.loads((workdir/'backend.json').read_text())['backend'])
             save_json(config_path,config)
             print('Backend auto:',config['backend'],flush=True)
+        # The compiler guard is checked against the RSS guard once the backend is known.
+        check_cpu_memory_guards(config)
         # cuda stays the default platform; progress records need the host CPU platform too.
         environment['JAX_PLATFORMS'] = 'cuda,cpu' if config['backend']=='gpu' else 'cpu'
         if config['backend'] == 'cpu' and config.get('cpu_threads') is not None:

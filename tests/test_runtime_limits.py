@@ -160,3 +160,36 @@ def test_limit_profiler_takes_the_16_gib_guard(counting_path):
     LimitProfiler(model, 'r', compiler_memory_limit_gib=16., defer_compile=True)
     with pytest.raises(ValueError, match='must not exceed 16 GiB'):
         LimitProfiler(model, 'r', compiler_memory_limit_gib=17., defer_compile=True)
+
+
+def test_cpu_compiler_guard_stays_below_the_rss_guard():
+    # On the CPU an executable's memory is host memory: a guard at or above the RSS limit passes executables
+    # the RSS monitor kills before the guard can economize them. The controller checks it once the backend is known.
+    from combine_jax.runtime.options import check_cpu_memory_guards
+    with pytest.raises(ValueError, match='must stay below --host-memory-limit-gib 11 on the CPU'):
+        check_cpu_memory_guards(request(parse('--backend','cpu','--jax-static-memory-limit-gib','12')))
+    check_cpu_memory_guards(request(parse('--backend','cpu','--jax-static-memory-limit-gib','12',
+                                          '--host-memory-limit-gib','30')))
+    check_cpu_memory_guards(request(parse('--backend','gpu','--jax-static-memory-limit-gib','16')))
+
+
+def test_limits_compile_within_the_rss_limit(monkeypatch):
+    # The limit runtime hands its RSS limit to the LimitProfiler's concurrent compilations, as MultiDimFit does.
+    from types import SimpleNamespace
+    from combine_jax.methods import runner
+    from combine_jax.tensor import limit_profile
+
+    class Stop(Exception):
+        pass
+
+    class Profiler:
+        def __init__(self, model, poi, **kwargs):
+            pass
+
+        def compile(self):
+            raise Stop(self.host_memory_limit_gib)
+    monkeypatch.setattr(runner, 'validate_expected_model', lambda *a, **k: {})
+    monkeypatch.setattr(limit_profile, 'LimitProfiler', Profiler)
+    with pytest.raises(Stop) as stopped:
+        runner.run_expected_model(SimpleNamespace(metadata={}), 'r', host_memory_limit_gib=7.)
+    assert stopped.value.args == (7.,)

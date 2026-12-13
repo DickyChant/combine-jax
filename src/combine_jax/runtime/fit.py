@@ -95,6 +95,8 @@ def main(request_path, preparation_path, output):
             discrete_tolerance=config.get('discrete_tolerance',.001),
             edm_validation=config.get('edm_validation','estimated'),minimizer=config.get('minimizer','bfgs'),
             seed_method=config.get('seed_method','direct'),
+            # Concurrent compilations stay within the RSS limit the controller enforces.
+            host_memory_limit_gib=config.get('host_memory_limit_gib',11.),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,
             progress_every=config.get('progress_every',0),progress_path=config.get('progress_path',False))
         rows = audit_crossings(result)
