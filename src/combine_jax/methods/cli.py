@@ -46,8 +46,8 @@ def run_limit(args):
     if args.model and any((args.datacard, args.data, args.setParameters,
                            args.freezeParameters, args.mass is not None, args.workdir,args.template_convention)):
         raise ValueError('Workspace preparation options cannot change a prepared --model; prepare a new model')
-    if args.backend == 'gpu' and (args.workspace or not os.environ.get('_CONDOR_SCRATCH_DIR')):
-        raise ValueError('GPU limits require a prepared --model inside an HTCondor GPU job')
+    if args.backend == 'gpu' and args.workspace:
+        raise ValueError('GPU limits take a prepared --model: the workspace import runs ROOT on the CPU')
     os.environ['JAX_ENABLE_X64'] = 'true'
     os.environ['JAX_PLATFORMS'] = 'cuda' if args.backend == 'gpu' else 'cpu'
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'

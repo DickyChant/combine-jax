@@ -555,7 +555,16 @@ On the CPU import worker, set `HIG_WORKSPACE` to your accessible compiled kl
 snapshot and run:
 
 ```bash
-combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
+HIG_OPTIONS="--snapshot MultiDimFit --poi kl --mass 125.38 \
+  --set r=1,r_gghh=1,r_qqhh=1,r_vhh=1,kt=1,kF=1,CV=1,C2V=1,kc=1,ktau=1,ks=1,kmu=1,kb=1 \
+  --freeze r,r_gghh,r_qqhh,r_vhh,kt,kF,CV,C2V,kc,ktau,ks,kmu,kb,MH --ranges kl=-15,26 \
+  --freeze-attributes all --X-rtd MINIMIZER_MaxCalls=9999999 --X-rtd MINIMIZER_analytic \
+  --X-rtd FAST_VERTICAL_MORPH --X-rtd OPTIMIZE_BOUNDS=0 --X-rtd SIMNLL_GROUPCONSTRAINTS=10 \
+  --X-rtd CACHINGPDF_NOCLONE --X-rtd MINIMIZER_freezeDisassociatedParams \
+  --X-rtd MINIMIZER_multiMin_hideConstants --X-rtd MINIMIZER_multiMin_maskConstraints \
+  --X-rtd MINIMIZER_multiMin_maskChannels=2 \
+  --template-convention v10_density --cbshape-convention root630 --profile-bounds-policy clip"
+combine-jax import "$HIG_WORKSPACE" $HIG_OPTIONS \
   --data toys/toy_asimov --discrete fixed -o model
 combine-jax fit model --device cpu --threads 2 -o fit.json
 combine-jax scan model --device cpu --threads 2 --poi kl --points -15 1 10 26 -o scan.json
@@ -589,12 +598,13 @@ These options do not request scheduler resources or change precision, EDM or
 native-validation tolerances. Full-model timing depends on the worker and model;
 run the same dataset and settings when comparing CPU and GPU execution.
 
-The preset selects snapshot `MultiDimFit`, mass 125.38, kl range [-15,26], other
-couplings at SM, the README's attribute freezes and runtime definitions, and
-explicit v10-density/ROOT-6.30 CB conventions. It preserves the snapshot's kl
-starting value. Generic workspaces can use `--snapshot`, `--poi`, `--set`,
-`--freeze`, `--ranges`, `--mass`, `--freeze-attributes` and repeated `--X-rtd`
-instead of a preset. Changing the POI or folded couplings requires a new import.
+`HIG_OPTIONS` are the published HIG-23-006 command's: snapshot `MultiDimFit`,
+mass 125.38, kl range [-15,26], the other couplings at SM and frozen, its
+attribute freezes and runtime definitions, and the v10-density and ROOT-6.30
+RooCBShape conventions. The snapshot's kl starting value is kept. Any workspace
+takes the same options (`--snapshot`, `--poi`, `--set`, `--freeze`, `--ranges`,
+`--mass`, `--freeze-attributes`, repeated `--X-rtd`). Changing the POI or folded
+couplings requires a new import.
 In `fit`/`scan`, `--set` changes starting values; `--freeze` fixes named parameters.
 
 For an observed study, import into a separate directory with `--data data_obs`.
@@ -641,7 +651,7 @@ identical model/runtime hashes and stage measurements.
 Shared-shape RooMultiPdf studies can opt into native-order batched profiling:
 
 ```bash
-combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
+combine-jax import "$HIG_WORKSPACE" $HIG_OPTIONS \
   --data toys/toy_asimov --discrete profile \
   --discrete-profile-mode native-batched -o profiled_model
 combine-jax scan profiled_model --device gpu --poi kl --points -15 1 10 26 \

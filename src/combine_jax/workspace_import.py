@@ -6,20 +6,6 @@ from .datasets import dataset_selection
 from .runtime.resources import save_json, sha
 
 
-def hig_kl_options():
-    """Published HIG-23-006 fixed-coupling scan settings, without input paths."""
-    fixed='r r_gghh r_qqhh r_vhh kt kF CV C2V kc ktau ks kmu kb'.split()
-    return dict(snapshot='MultiDimFit',poi='kl',mass=125.38,
-        parameters={n:1. for n in fixed},freeze=[*fixed,'MH'],
-        ranges={'kl':[-15.,26.]},freeze_attributes=['all'],
-        runtime_defines={'MINIMIZER_MaxCalls':9999999,'MINIMIZER_analytic':1,
-            'FAST_VERTICAL_MORPH':1,'OPTIMIZE_BOUNDS':0,'SIMNLL_GROUPCONSTRAINTS':10,
-            'CACHINGPDF_NOCLONE':1,'MINIMIZER_freezeDisassociatedParams':1,
-            'MINIMIZER_multiMin_hideConstants':1,'MINIMIZER_multiMin_maskConstraints':1,
-            'MINIMIZER_multiMin_maskChannels':2},
-        template_convention='v10_density',cbshape_convention='root630',profile_bounds_policy='clip')
-
-
 def import_workspace(path, output, *, data, dataset_kind=None, workspace_name='w',
                      snapshot=None, poi=None, parameters=None, freeze=(), ranges=None,
                      freeze_attributes=(), mass=None, runtime_defines=None, discrete='fixed',

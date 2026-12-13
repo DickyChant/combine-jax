@@ -189,15 +189,6 @@ def test_fixed_scan_recovers_a_false_global_minimum_and_preserves_freezes(tmp_pa
         assert row['deltaNLL']==row['raw_nll']-recovered['value']
 
 
-def test_published_preset_contains_no_paths():
-    from combine_jax.workspace_import import hig_kl_options
-    options=hig_kl_options()
-    assert options['mass']==125.38 and options['ranges']=={'kl':[-15.,26.]}
-    assert options['poi']=='kl' and 'kl' not in options['parameters']
-    assert options['runtime_defines']['MINIMIZER_multiMin_maskChannels']==2
-    assert all(x not in json.dumps(options) for x in ('/afs/','/eos/','/tmp/','private_tools'))
-
-
 @pytest.mark.parametrize('assignment,selected',[(None,'multi_slope'),('pdf_index=1','multi_c1')])
 def test_public_import_sets_multipdf_index_like_combine(multipdf_path,tmp_path,assignment,selected):
     from combine_jax.tensor.bundle import TensorBundle

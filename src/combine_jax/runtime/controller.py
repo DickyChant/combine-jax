@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import time
@@ -216,8 +215,6 @@ def select_runtime(args):
 
 def run_limits(args, *, method='AsymptoticLimits'):
     started = time.perf_counter()
-    if socket.gethostname().split('.')[0] == 'lxplus905':
-        raise RuntimeError('Execution on lxplus905 is prohibited')
     multidim = method == 'MultiDimFit'
     if multidim:
         from .multidim_options import request as multidim_request

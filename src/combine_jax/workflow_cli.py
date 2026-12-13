@@ -10,7 +10,6 @@ def add_commands(commands):
     p.add_argument('workspace',type=Path);p.add_argument('-o','--output',type=Path,required=True)
     p.add_argument('--data',required=True)
     p.add_argument('--dataset-kind',choices=('asimov','observed'))
-    p.add_argument('--preset',choices=('hig23006-kl',))
     p.add_argument('--workspace-name',default='w');p.add_argument('--snapshot');p.add_argument('--poi')
     p.add_argument('--set',default='');p.add_argument('--freeze',default='');p.add_argument('--ranges',default='')
     p.add_argument('--freeze-attributes',default='');p.add_argument('--mass',type=float)
@@ -46,8 +45,8 @@ def run(args):
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE']='false'
     os.environ['JAX_PLATFORMS']='cuda' if getattr(args,'device','cpu')=='gpu' else 'cpu'
     if args.command=='import':
-        from .workspace_import import import_workspace,hig_kl_options
-        options=hig_kl_options() if args.preset else {}
+        from .workspace_import import import_workspace
+        options={}
         for name in ('snapshot','poi','mass','template_convention','cbshape_convention','profile_bounds_policy'):
             if getattr(args,name) is not None:options[name]=getattr(args,name)
         options['parameters']={**options.get('parameters',{}),**assignments(getattr(args,'set'))}
