@@ -162,6 +162,7 @@ def test_a_device_exhausted_by_concurrent_autotuning_compiles_again_alone(model,
 
 def test_concurrent_compilations_stay_within_host_memory(monkeypatch):
     from combine_jax.tensor import profile_compiler
+    monkeypatch.setattr(ProfileCompiler, 'compile_workers', None)  # the host decides
     driver = ProfileCompiler()
     monkeypatch.setattr(profile_compiler.os, 'sched_getaffinity', lambda pid: set(range(32)), raising=False)
     monkeypatch.setattr(profile_compiler, '_host_memory', lambda: (2**30, 100*2**30))
@@ -212,3 +213,57 @@ def test_a_seed_and_a_fit_tripping_together_both_take_their_retry(model, functio
     driver = MultiDimProfiler(model, conditional_parameters=[], seed_batch_size=4)
     assert widths == [4, 2] and driver.seed_batch_size == 2
     assert [a for a in attempts if a[0] == 'global'] == [('global', 'structural', 'reuse'), ('global', *SAVING)]
+
+
+def compile_events(monkeypatch):
+    """('lower' | 'compile', name) in order. The concurrent path lowers every queued executable before
+    it compiles any; the sequential one lowers each inside its compilation."""
+    events = []
+    lower, compile = ProfileCompiler._lower, ProfileCompiler._compile
+
+    def logged_lower(self, function, arguments, name):
+        events.append(('lower', name))
+        return lower(self, function, arguments, name)
+
+    def logged_compile(self, function, arguments, name, limit):
+        events.append(('compile', name))
+        return compile(self, function, arguments, name, limit)
+    monkeypatch.setattr(ProfileCompiler, '_lower', logged_lower)
+    monkeypatch.setattr(ProfileCompiler, '_compile', logged_compile)
+    return events
+
+
+def test_limit_profiler_compiles_concurrently_to_the_same_fits(counting_path, monkeypatch):
+    from combine_jax.root_io import open_workspace
+    from combine_jax.tensor.limit_profile import LimitProfiler
+    from combine_jax.tensor.model import from_workspace
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace)
+    events, values = compile_events(monkeypatch), {}
+    for workers in (1, 4):
+        monkeypatch.setattr(ProfileCompiler, 'compile_workers', workers)
+        events.clear()
+        profiler = LimitProfiler(model, 'r', defer_compile=True)
+        profiler.compile()
+        assert len({name for _, name in events}) > 1
+        assert ([kind for kind, _ in events[:2]] == ['lower', 'lower']) == (workers > 1)
+        profiler.global_minimum()
+        values[workers] = [float(profiler(mu)) for mu in (.5, 1.5)]
+    assert values[4] == values[1]
+
+
+def test_a_fixed_choice_fit_and_its_seed_compile_concurrently_to_the_same_fit(multipdf_path, monkeypatch):  # noqa: F811
+    from test_impact_methods_discrete import multipdf_model
+    events, fits = compile_events(monkeypatch), {}
+    for workers in (1, 4):
+        monkeypatch.setattr(ProfileCompiler, 'compile_workers', workers)
+        driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[('lumi',)])
+        driver.global_minimum()
+        events.clear()
+        # The fit at the global choices (no search) compiles with the seed it starts from.
+        values, record = driver.profile({'lumi': .5}, search=False)
+        assert {name for _, name in events} == {'conditional_1_fixed_choice', 'seed_scale'}
+        assert ([kind for kind, _ in events[:2]] == ['lower', 'lower']) == (workers > 1)
+        fits[workers] = (np.asarray(values), record['value'], record['iteration'])
+    np.testing.assert_array_equal(fits[4][0], fits[1][0])
+    assert fits[4][1:] == fits[1][1:]

@@ -26,3 +26,11 @@ def counting_path(tmp_path_factory):
     card = Path(__file__).parent / "cards" / "counting.txt"
     subprocess.run(["text2workspace.py", str(card), "-o", str(path)], check=True, capture_output=True)
     return path
+
+
+@pytest.fixture(autouse=True)
+def sequential_compilation(monkeypatch):
+    """One compilation at a time unless a test sets ProfileCompiler.compile_workers: by default the
+    number of concurrent compilations depends on the host's free memory and CPUs (_compile_workers)."""
+    from combine_jax.tensor.profile_compiler import ProfileCompiler
+    monkeypatch.setattr(ProfileCompiler, 'compile_workers', 1)

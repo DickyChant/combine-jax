@@ -169,3 +169,19 @@ def test_saved_autoMCStats_parameters_are_their_solution_at_each_fit(template_pa
         finally:
             nll.setAnalyticBarlowBeeston(False)
     assert len({row['parameters'][names[0]] for row in rows}) == len(rows)
+
+
+@pytest.mark.parametrize('robust', ['0', '1'])
+def test_robust_fit_decides_which_impact_fits_search(multipdf_path, tmp_path, robust):  # noqa: F811
+    # Through the fit stage: without --robustFit the crossing fits keep the global RooMultiPdf choices (Minos,
+    # CascadeMinimizer.cc:257-291) and only the two edge fits search (MultiDimFit.cc:548-575); with
+    # --robustFit 1 every fit searches (FitterAlgoBase.cc:361-388).
+    _, fit = stages(tmp_path, multipdf_path, '--redefineSignalPOIs', 'r', '--algo', 'impact', '-P', 'lumi',
+                    '--impact-method', 'profile', '--robustFit', robust, '--setParameters', 'r=1')
+    # The default policy profiles the index the card's discrete line lists, in every fit.
+    assert all('discrete_indices' in p for p in fit['profiles'])
+    kinds = [p['kind'] for p in fit['profiles'] if p['kind'] != 'global']
+    if robust == '1':
+        assert set(kinds) == {'conditional_1'} and 'conditional_1_fixed_choice' not in fit['compiler_memory']
+    else:
+        assert kinds.count('conditional_1') == 2 and kinds.count('conditional_1_fixed_choice') > 2
