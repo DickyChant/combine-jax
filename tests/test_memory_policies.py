@@ -196,3 +196,19 @@ def test_discrete_models_take_batched_pullbacks_until_the_guard(multipdf_path, m
                                rtol=0, atol=1e-9)
     np.testing.assert_allclose([again['value'], conditional_again['value']], [record['value'], conditional['value']],
                                rtol=1e-12, atol=0)
+
+
+def test_a_seed_and_a_fit_tripping_together_both_take_their_retry(model, functions, monkeypatch):
+    # Compiled concurrently, the global fit and the seed trip the guard in one round: the fit economizes
+    # and the seed halves in that round, so the seed is not compiled again at the width that tripped.
+    widths = []
+
+    def trips(name, driver):
+        if name == 'seed_scale':
+            widths.append(driver.seed_batch_size)
+            return driver.seed_batch_size > 2
+        return name == 'global' and driver.gradient_policy == 'structural'
+    attempts = guard(monkeypatch, trips, workers=4)
+    driver = MultiDimProfiler(model, conditional_parameters=[], seed_batch_size=4)
+    assert widths == [4, 2] and driver.seed_batch_size == 2
+    assert [a for a in attempts if a[0] == 'global'] == [('global', 'structural', 'reuse'), ('global', *SAVING)]

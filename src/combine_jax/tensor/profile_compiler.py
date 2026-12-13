@@ -169,7 +169,9 @@ class ProfileCompiler:
                 if not isinstance(outcome, MemoryError):
                     compiled[name] = outcome
                     del entries[name]
-                # Another executable's retry this round already changed the policy.
-                elif self._memory_policy() == policy and not entries[name][2]():
+                # Each executable that tripped takes its own retry (a seed halves while a fit
+                # economizes); one with nothing left to change stops the job only if no retry
+                # this round changed the policy.
+                elif not entries[name][2]() and self._memory_policy() == policy:
                     raise outcome
         return compiled
