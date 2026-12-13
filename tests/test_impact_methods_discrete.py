@@ -211,13 +211,12 @@ def test_without_robust_fit_the_search_keeps_the_global_choice_and_the_edges_sea
 
 
 def test_default_impacts_leave_out_the_alternative_shape_parameters(multipdf_path):
-    from combine_jax.methods.multidim import floating_parameters, skipped_parameters
+    from combine_jax.methods.multidim import default_impact_parameters
     driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[])
     driver.global_minimum()
     shapes = {'multi_slope', 'multi_c1', 'multi_c2'}
-    names = floating_parameters(driver, 'r')
+    names, skipped = default_impact_parameters(driver, 'r')
     assert names[0] == 'r' and not shapes & set(names) and {'lumi', 'background_norm'} <= set(names)
-    skipped = skipped_parameters(driver)
     assert {s['parameter'] for s in skipped} == shapes and all('RooMultiPdf' in s['reason'] for s in skipped)
     # The default list runs; naming such a parameter still stops with the reason.
     assert batched_impacts(driver, 'r', names, nll0=0.).keys() == set(names)

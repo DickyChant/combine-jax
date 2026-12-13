@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from combine_jax.methods.multidim import (adaptive_top_impacts, batched_impacts, hesse_ranking, poi_shift,
-                                          floating_parameters)
+                                          default_impact_parameters)
 
 
 def result(poi, shift_low, shift_high, center=1.):
@@ -134,7 +134,7 @@ def test_chunks_share_one_lane_executable_and_match_one_call(nuisance_card):
         model = from_workspace(workspace, fit_policy='combine_v11_default')
     driver = MultiDimProfiler(model, conditional_parameters=[], edm_validation='estimated')
     driver.global_minimum()
-    parameters = floating_parameters(driver, 'r')
+    parameters = default_impact_parameters(driver, 'r')[0]
     _, ranking = hesse_ranking(driver, 'r', parameters, nll0=0.)
 
     def run(names):

@@ -4,7 +4,7 @@ import argparse
 import numpy as np
 import pytest
 
-from combine_jax.methods.multidim import floating_parameters, hesse_impacts, hesse_ranking
+from combine_jax.methods.multidim import default_impact_parameters, hesse_impacts, hesse_ranking
 from combine_jax.root_io import open_workspace
 from combine_jax.tensor.model import from_workspace
 from combine_jax.tensor.multidim_profile import MultiDimProfiler
@@ -113,7 +113,7 @@ def test_optimize_bounds_zero_keeps_the_stored_nuisance_ranges(counting_path):
 def test_hesse_ranking_orders_every_floating_parameter(counting_path):
     driver = MultiDimProfiler(load(counting_path), conditional_parameters=[], edm_validation='estimated')
     driver.global_minimum()
-    names = floating_parameters(driver, 'r')
+    names = default_impact_parameters(driver, 'r')[0]
     assert names[0] == 'r' and len(names) == len(set(names)) > 2
     result, ranking = hesse_ranking(driver, 'r', names, nll0=0.)
     assert result.keys() == set(names) and sorted(r['parameter'] for r in ranking) == sorted(names[1:])
@@ -127,7 +127,7 @@ def test_hesse_ranking_orders_every_floating_parameter(counting_path):
         assert entry['hesse_poi_shift'] == pytest.approx(
             max(abs(rows[k]['parameters']['r']-center) for k in (1, 2)), rel=1e-12)
     with pytest.raises(ValueError, match='not floating'):
-        floating_parameters(driver, 'not_a_parameter')
+        default_impact_parameters(driver, 'not_a_parameter')
 
 
 def test_hessian_column_batches_give_the_same_covariance(counting_path, monkeypatch):

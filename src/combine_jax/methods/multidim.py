@@ -307,31 +307,23 @@ def hesse_impacts(driver, poi, parameters, *, nll0, delta_nll=.5, saddle_free=Fa
     return output
 
 
-# Why batch-impacts without -P leaves a floating parameter out (``skipped_parameters``).
+# Why batch-impacts without -P leaves a floating parameter out (``default_impact_parameters``).
 DISCRETE_SHAPE = ('shape parameter of RooMultiPdf alternatives: a conditional fit cannot fix it while the '
                   'indices are profiled')
 
 
-def floating_parameters(driver, poi):
-    """The POI, then every other parameter left floating in the global fit (combineTool's default set).
-
-    Shape parameters of profiled RooMultiPdf alternatives (``driver.union``)
-    are left out, since a conditional fit cannot fix them
-    (``MultiDimProfiler._check_parameters``); ``skipped_parameters`` lists them.
-    """
+def default_impact_parameters(driver, poi):
+    """batch-impacts without -P: ``(parameters, skipped)``. The parameters are the POI, then every other
+    parameter left floating in the global fit (combineTool's default set). Shape parameters of profiled
+    RooMultiPdf alternatives (``driver.union``) are skipped, with the reason, since a conditional fit
+    cannot fix them (``MultiDimProfiler._check_parameters``)."""
     from ..tensor.parameter_info import fit_coordinates
-    free = [int(i) for i in fit_coordinates(driver.info)['free_indices']]
-    names = [driver.names[i] for i in free if not driver.union[i]]
-    if poi not in names:
+    indices = [int(i) for i in fit_coordinates(driver.info)['free_indices']]
+    free = [driver.names[i] for i in indices if not driver.union[i]]
+    skipped = [dict(parameter=driver.names[i], reason=DISCRETE_SHAPE) for i in indices if driver.union[i]]
+    if poi not in free:
         raise ValueError('The POI is not floating: '+poi)
-    return [poi]+[n for n in names if n != poi]
-
-
-def skipped_parameters(driver):
-    """The floating parameters ``floating_parameters`` leaves out, with the reason."""
-    from ..tensor.parameter_info import fit_coordinates
-    return [dict(parameter=driver.names[int(i)], reason=DISCRETE_SHAPE)
-            for i in fit_coordinates(driver.info)['free_indices'] if driver.union[int(i)]]
+    return [poi]+[n for n in free if n != poi], skipped
 
 
 def hesse_ranking(driver, poi, parameters, *, nll0, delta_nll=.5):

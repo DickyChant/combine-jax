@@ -113,7 +113,7 @@ def main(request_path, preparation_path, output):
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
     from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking, adaptive_top_impacts,
-                                    floating_parameters, skipped_parameters, DELTA68)
+                                    default_impact_parameters, DELTA68)
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
     if preparation['generation']['config'] != config:
@@ -206,8 +206,8 @@ def main(request_path, preparation_path, output):
             poi = config['poi']
             parameters = config['impact_parameters']
             if parameters is None:
-                parameters = floating_parameters(driver, poi)
-                report.update(impact_parameters=parameters, impact_parameters_skipped=skipped_parameters(driver))
+                parameters, skipped = default_impact_parameters(driver, poi)
+                report.update(impact_parameters=parameters, impact_parameters_skipped=skipped)
                 if report['impact_parameters_skipped']:
                     print('batch-impacts skips', len(report['impact_parameters_skipped']),
                           'RooMultiPdf shape parameters; see impact_parameters_skipped', flush=True)
