@@ -62,8 +62,11 @@ def test_root_output_is_standard_expected_ttree_and_unresolved_is_nan(tmp_path):
         assert np.isnan(arrays['limit'][0])
         np.testing.assert_array_equal(arrays['quantileExpected'],np.array(QUANTILES,np.float32))
         assert all(arrays['iSeed']==4) and all(arrays['mh']==125)
-    with pytest.raises(FileExistsError):
-        write_limit_tree(output,rows)
+    # As Combine, writing again replaces the file.
+    write_limit_tree(output,rows,mass=120,seed=5,wall_seconds=1.)
+    with output.open('rb') as stream, uproot.open(stream) as handle:
+        arrays = handle['limit'].arrays(library='np')
+        assert all(arrays['iSeed']==5) and all(arrays['mh']==120)
 
 
 def test_workspace_only_import_matches_card_checked_import(counting_path):

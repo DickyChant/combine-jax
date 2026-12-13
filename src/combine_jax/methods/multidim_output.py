@@ -58,8 +58,6 @@ def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0
     arrays['syst'][:] = 1
     arrays['t_real'][:] = wall_seconds
     path = Path(path)
-    if path.exists():
-        raise FileExistsError(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name+'.tmp')
     with uproot.recreate(temporary) as handle:

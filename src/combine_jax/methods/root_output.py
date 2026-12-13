@@ -39,8 +39,6 @@ def write_limit_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
     if tuple(row['quantile'] for row in rows) != QUANTILES:
         raise ValueError('Exactly the five expected quantiles are required')
     path = Path(path)
-    if path.exists():
-        raise FileExistsError(path)
     fields = dict(limit='float64', limitErr='float64', mh='float64',
         syst='int32', iToy='int32', iSeed='int32', iChannel='int32',
         t_cpu='float32', t_real='float32', quantileExpected='float32')

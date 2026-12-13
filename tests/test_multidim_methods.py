@@ -288,3 +288,16 @@ def test_flat_global_direction_can_use_explicit_estimated_policy(counting_path, 
     _, result = driver.profile({'r': 2., 'bkg': .2})
     assert result['status'] == 0 and result['edm_curvature_validated']
     assert result['value'] == pytest.approx(.5)
+
+
+def test_a_rerun_replaces_the_multidim_tree(tmp_path):
+    # As Combine, writing the output again replaces it.
+    import uproot
+    from combine_jax.methods.multidim_output import write_multidim_tree
+    rows = [dict(parameters={'r': 1.}, deltaNLL=0., quantile=-1., nll0=0., nll=0.)]
+    path = tmp_path/'higgsCombineTest.MultiDimFit.mH120.root'
+    write_multidim_tree(path, rows, mass=120, seed=1)
+    write_multidim_tree(path, [dict(rows[0], parameters={'r': 2.})], mass=120, seed=2)
+    with uproot.open(path) as handle:
+        tree = handle['limit'].arrays(library='np')
+    assert list(tree['r']) == [2.] and list(tree['iSeed']) == [2]

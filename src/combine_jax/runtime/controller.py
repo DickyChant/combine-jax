@@ -241,9 +241,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
     seed_name = f'{args.seed}.' if args.seed != 123456 else ''
     output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
+    # As Combine, a rerun replaces the output (written to a temporary file, then renamed) and its sidecar.
     sidecar = output.with_suffix('.json')
-    if output.exists() or sidecar.exists():
-        raise FileExistsError('Output or JSON sidecar already exists')
     if args.workdir:
         workdir = args.workdir.resolve()
         workdir.mkdir(parents=True,exist_ok=False)
@@ -344,7 +343,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
             return rows
         if multidim and config['algo'] == 'batch-impacts':
             from ..methods.multidim_output import write_multidim_tree, impact_file_name
-            output.mkdir()
+            output.mkdir(exist_ok=True)
             output_files = {}
             for i, (parameter, result) in enumerate(fit['impact_results'].items()):
                 # combineTool's names: its collect step (-M Impacts ... -o impacts.json) reads them.
