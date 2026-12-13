@@ -189,8 +189,8 @@ def threads_backend(args):
 
 def add_discrete_policy(parser):
     parser.add_argument('--discrete-policy', choices=('reject', 'fixed', 'profile'),
-                        help='RooMultiPdf indices: profile (default, as Combine: every index not frozen is '
-                             'profiled), fixed (keep the workspace choices; the default with --X-rtd '
+                        help='RooMultiPdf indices: profile (default, as Combine: the indices of the workspace '
+                             'set discreteParams, the card\'s discrete lines, that are not frozen), fixed (keep the workspace choices; the default with --X-rtd '
                              'MINIMIZER_skipDiscreteIterations), or reject (stop on any RooMultiPdf)')
 
 

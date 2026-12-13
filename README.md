@@ -75,14 +75,14 @@ combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParame
 This is pip mode, used whenever no `--runtime` (or `DHI_COMBINE_JAX`) is given. Every stage
 runs in the venv's interpreter, each in its own process as before:
 - **Native Combine:** the [higgs-combine-tool](https://github.com/DickyChant/combine_pypi) wheel
-  11.0.0.post2 (post1 is also accepted), on pip ROOT 6.40 (`root==0.1a12`). That wheel is Combine v11.0.0 with the
-  createHistogram fix of
+  11.1.0.post1 (11.0.0.post1 and post2 are also accepted), on pip ROOT 6.40 (`root==0.1a12`). That wheel is
+  Combine v11.1.0 with the createHistogram fix of
   [cms-analysis/HiggsAnalysis-CombinedLimit#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345)
   backported. Without the fix, ROOT 6.36 and later scale the pre-fit Asimov of variable-width
   RooHistPdf shapes, and vertical-morphing template caches, by the bin width; with it they follow
-  v10.3.3. Released v11 does not have the fix yet, so pip mode refuses any other Combine version.
-  Post2 adds fixes for ROOT 6.40's PyROOT in `text2workspace.py` (formula `rateParam`s naming a
-  later parameter) and in `combineTool.py -M Impacts`.
+  v10.3.3. Released v11 (v11.1.0 included) does not have the fix yet, so pip mode refuses any other
+  Combine version. The wheels from 11.0.0.post2 on also fix ROOT 6.40's PyROOT in `text2workspace.py`
+  (formula `rateParam`s naming a later parameter) and in `combineTool.py -M Impacts`.
   The wheel is a GitHub release asset, not on PyPI.
 - **JAX:** JAX 0.12.0 from pip.
 
@@ -149,7 +149,9 @@ RooMultiPdf indices are profiled by default, as in Combine: the indices of the w
 `--discrete-policy profile` runs the
 native short-combination ordering and stored correction penalties with on-device
 continuous fits. Independent, unconstrained alternative-shape parameters are
-supported; shared/constrained shapes and nested MultiPdfs raise errors pending
+supported (a conditional fit cannot fix one while the indices are profiled, so
+`batch-impacts` without `-P` leaves them out and lists them, with the reason, as
+`impact_parameters_skipped` in the JSON report); shared/constrained shapes and nested MultiPdfs raise errors pending
 validation. `--discrete-policy fixed` instead reports limits conditional on the
 nominal choices and is not a discrete envelope. See DESIGN.md for the exact
 stopping conventions and the distinction between BFGS and native Minuit2.

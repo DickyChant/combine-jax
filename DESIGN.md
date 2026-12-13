@@ -441,6 +441,22 @@ trace. The validator certifies unique fast bindings, density outputs and channel
 outputs before function construction. Scatter-set kernels declare that guarantee
 to JAX, avoiding reverse-mode duplicate-destination bookkeeping. Runtime index
 arrays must obey the validated artifact contract.
+
+Binned densities live on observable grids. Each density request carries the grid
+of the observables it depends on: the distinct data points over those observables
+(one axis, several, or the data rows as the general fallback). An operator runs on
+the union of its inputs' grids, with projection maps between grids, and the NLL
+maps densities to rows only at the end, so a divide or a RooMultiPdf selection of
+a 1-D shape stays on its 1-D points. A RooAddPdf whose components' factors split
+the observables into independent groups (RooProdPdf products, expanded without
+materializing them) is the operator `separable_mixture_{yields,fractions}`,
+sum_k w_k P_k(X) Q_k(Y), X the first group and Y the others. It contracts as a
+matrix product on the X x Y table when that table is no larger than twice the
+target grid, else per target cell; dense tables batch only with tables of the same
+shape, so padding never enlarges a contraction. Components that do not separate
+(a factor on both groups) keep the materialized mixture. The structural pullback
+gathers every child field, compaction remaps them as density slots, and the
+validator certifies the operator and disjoint outputs in linear time.
 The complete workspace+card importer now composes supported binned channels
 with counting, CMS templates, profiles and constraints into one neutral artifact and
 one device objective. Analytic queries use the same schedule and runtime scalar
@@ -468,15 +484,18 @@ per-node callables or framework objects. The initial complete HHVV artifact used
 216,540 grid rows for 192 conditional queries instead of 8,472,000 repeated query
 rows; 40 queries folded fully.
 
-Extended shape channels now retain only positive-weight observed rows, padded to
-power-of-two sizes by repeating a retained coordinate with zero weight. Original
+Extended shape channels now retain only positive-weight observed rows, padded by
+repeating a retained coordinate with zero weight to a multiple of one sixteenth of the
+next power of two (at most 1/8 extra above 16 rows; unchanged at or below 16), which
+keeps the number of distinct batch shapes small. The policy is recorded as
+`metadata['row_padding']`; artifacts without it validate as powers of two. Original
 coordinates and weights are validated before selection. Source-row indices and
 padding masks remain in the neutral artifact for auditing; an importer option
 retains the original rows for comparison. Empty observations retain the extended
 rate term. This transformation does not touch CMS template/profile inputs, full
 histogram normalization grids, observable ranges or analytic primitives.
 All analytic queries, including scalar-parameter shapes, use exact unique
-coordinate gathers with power-of-two padding. Padded child axes have explicit
+coordinate gathers with the same padding. Padded child axes have explicit
 masks. Work-buffer construction uses NumPy chunks instead of Python scalar lists.
 Padding limits layout proliferation. Separate scaling and executable-cache
 experiments are summarized in STATUS.md.
@@ -798,6 +817,19 @@ The default retains the original dense local Hessian. The original global pure J
 for direct transformations and comparison on small models. Preserve reduced axis
 structure for conditional grids. Profile discrete alternatives outside
 differentiation. Cache only against all relevant inputs.
+
+The profile drivers (`ProfileCompiler`) jit the likelihood where it is built, so a
+fit that evaluates it at several sites traces and lowers it once. They lower every
+queued executable (fits, the fixed-choice conditional fit of a RooMultiPdf model
+and Migrad's direct seed, which compiles with the fit that takes it) and compile
+them concurrently: jaxlib releases the GIL while XLA compiles, and XLA's passes
+over one module are mostly serial. The pool takes at most four workers and half
+the CPUs, and stays within the runtime's RSS limit and the host's free memory,
+counting about the process's resident size per compilation. An executable that
+trips the static guard is lowered again with the policy its own retry sets (a
+fit economizes, a seed halves); one whose device ran out of memory during
+concurrent autotuning first gets the device to itself. One worker keeps the
+one-at-a-time order. On the CPU the static guard must stay below the RSS guard.
 
 `fitting.fit` feeds JAX gradients to iminuit (errordef=0.5) and obtains physical-
 coordinate covariance from the free block of the full autodiff Hessian. Nonpositive
