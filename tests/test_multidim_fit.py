@@ -108,6 +108,11 @@ def test_a_grid_over_a_subset_of_the_pois(two_pois_path, tmp_path, float_other):
     rows = fit['rows']
     assert [row['parameters']['r'] for row in rows[1:]] == [.25, .75, 1.25, 1.75]
     assert min(row['deltaNLL'] for row in rows) > -1e-6 and rows[0]['deltaNLL'] == 0.
+    # quantileExpected counts the floating POIs that are not scanned (MultiDimFit: n + nOtherFloatingPoi_).
+    from scipy.special import chdtrc
+    dof = 1 + (float_other == '1')
+    assert [row['quantile'] for row in rows[1:]] == pytest.approx([chdtrc(dof, 2*max(0., row['deltaNLL']))
+                                                                   for row in rows[1:]], rel=1e-12)
     bscale = [row['parameters']['bscale'] for row in rows]
     if float_other == '1':
         # Profiled at every point: the conditional fits move it.

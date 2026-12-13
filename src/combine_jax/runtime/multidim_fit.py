@@ -199,7 +199,9 @@ def main(request_path, preparation_path, output):
                 if config.get('save_inactive_poi'):
                     saved += [p for p in config['pois'] if p not in scanned]
                 report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved,
-                                      categories=list(generation.get('saved_indices') or ()))
+                                      categories=list(generation.get('saved_indices') or ()),
+                                      other_floating=len(config['pois'])-len(scanned)
+                                      if config.get('float_other_pois') else 0)
                 return
             delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
             if delta is None:

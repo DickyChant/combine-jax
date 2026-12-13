@@ -68,13 +68,14 @@ def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
         for index in range(first, last+1)]
 
 
-def scan(driver, pois, points, *, nll0, saved=(), categories=()):
+def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0):
     """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
 
     ``pois`` are the scanned POIs. Every row also writes the parameters
     ``saved`` (--saveSpecifiedNuis, the POIs not scanned with --saveInactivePOI)
     at its own fit, and the RooCategory indices ``categories``
-    (--saveSpecifiedIndex) as ``indices``.
+    (--saveSpecifiedIndex) as ``indices``. quantileExpected counts the scanned POIs and the
+    ``other_floating`` POIs that float in every fit (MultiDimFit's n + nOtherFloatingPoi_).
     """
     if driver.global_point is None:
         driver.global_minimum()
@@ -93,7 +94,7 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=()):
         if delta < -BELOW_GLOBAL_TOLERANCE:
             below_global(driver, record, values)
         rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
-                         quantile=float(chdtrc(len(pois), max(0., 2*delta))), **common,
+                         quantile=float(chdtrc(len(pois)+other_floating, max(0., 2*delta))), **common,
                          **indices(record.get('discrete_indices'))))
     return rows
 
