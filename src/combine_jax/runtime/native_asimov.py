@@ -8,6 +8,7 @@ Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 freeze handling as Combine, and records the native initial NLL.
 """
 import fnmatch
+import itertools
 import json
 import math
 import os
@@ -19,9 +20,9 @@ import sys
 import time
 
 if __package__:
-    from .native_library import digest, load_library
+    from .native_library import WITHOUT_1345, digest, load_library
 else:  # Run by the native stack's Python, beside native_library.py.
-    from native_library import digest, load_library
+    from native_library import WITHOUT_1345, digest, load_library
 
 
 def regex(text, prefix='rgx'):
@@ -189,6 +190,110 @@ def discrete_snapshot(workspace):
     return result
 
 
+def variable_width_channels(mc):
+    """{channel: its observables of variable bin widths}, refusing vertical morphing on them.
+
+    Native Combine without the createHistogram fix of cms-analysis/HiggsAnalysis-CombinedLimit#1345
+    (``native_library.WITHOUT_1345``) on ROOT 6.36+, where RooAbsReal::createHistogram returns bin
+    yields, applies the bin volume twice wherever it takes a histogram of a pdf: the pre-fit Asimov
+    rows of these channels (SinglePdfGenInfo::generateWithHisto; density_asimov corrects them) and
+    the templates of the vertical-morphing pdfs, built at evaluation or, for
+    FastVerticalInterpHistPdf2 and 2D2, stored by text2workspace (not corrected).
+    """
+    pdf, observables = mc.GetPdf(), mc.GetObservables()
+    channels = ({str(label): pdf.getPdf(label) for label, _ in pdf.indexCat().states()}
+                if pdf.InheritsFrom('RooSimultaneous') else {'': pdf})
+    def uniform(channel, variable):
+        # createHistogram takes a binned pdf's own bin boundaries, else the observable's binning.
+        binning = variable.getBinning()
+        edges = channel.binBoundaries(variable, variable.getMin(), variable.getMax())
+        for widths in ([binning.binWidth(i) for i in range(binning.numBins())],
+                       [high-low for low, high in zip(list(edges), list(edges)[1:])] if edges else [1.]):
+            if max(widths)-min(widths) > 1e-12*max(widths):
+                return False
+        return True
+    result = {}
+    for label, channel in channels.items():
+        names = [str(v.GetName()) for v in channel.getObservables(observables)
+                 if v.InheritsFrom('RooRealVar') and not uniform(channel, v)]
+        if not names:
+            continue
+        if not label:
+            raise NotImplementedError('Variable bin widths need a RooSimultaneous model')
+        for component in channel.getComponents():
+            if ('VerticalInterpHistPdf' in component.ClassName()
+                    and any(v.GetName() in names for v in component.getObservables(observables))):
+                raise NotImplementedError(
+                    component.ClassName()+' '+component.GetName()+' morphs templates on the variable-width axis '
+                    +', '.join(names)+': native Combine without cms-analysis/HiggsAnalysis-CombinedLimit#1345 '
+                    'applies the bin volume twice to them (text2workspace stores those of '
+                    'FastVerticalInterpHistPdf2), which combine-jax does not correct. Use a runtime whose '
+                    'Combine has the fix: pip mode (higgs-combine-tool 11.1.0.post1) or native v10.3.3.')
+        result[label] = names
+    return result
+
+
+def density_asimov(R, mc, data, channels):
+    """The pre-fit Asimov with the createHistogram fix (#1345) for ``channels``: a stated deviation.
+
+    The rows of those channels are recomputed as Combine's generateWithHisto with
+    createHistogram(..., RooFit::Scaling(false)), the upstream fix; the other rows are kept.
+    Returns the dataset and, per channel, rows, native and corrected sums and weight ratios.
+    """
+    if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/utils.h"'):
+        raise RuntimeError('Cannot load native factorizePdf declarations')
+    simultaneous, observables = mc.GetPdf(), mc.GetObservables()
+    rows = {}
+    for label in channels:
+        # As SimPdfGenInfo: the channel without its constraint terms, its observables in their order.
+        pdf = R.utils.factorizePdf(observables, simultaneous.getPdf(label), R.RooArgList())
+        axes = list(pdf.getObservables(observables))
+        if not 1 <= len(axes) <= 3:
+            raise NotImplementedError('Asimov histogram of '+label+' needs 1-3 observables')
+        options = [R.RooFit.YVar(axes[1])] if len(axes) > 1 else []
+        options += [R.RooFit.ZVar(axes[2])] if len(axes) > 2 else []
+        histogram = pdf.createHistogram('htemp', axes[0], *options, R.RooFit.Scaling(False))
+        R.SetOwnership(histogram, True)
+        histogram.SetDirectory(R.nullptr)
+        histogram.Scale(pdf.expectedEvents(R.RooArgSet(*axes))/histogram.Integral('width'))
+        taxes = (histogram.GetXaxis(), histogram.GetYaxis(), histogram.GetZaxis())[:len(axes)]
+        rows[label] = ([str(a.GetName()) for a in axes], [])
+        # x outer, z inner, each row at its bin centers with weight volume * content.
+        for bins in itertools.product(*(range(1, axis.GetNbins()+1) for axis in taxes)):
+            width = 1.
+            for axis, index in zip(taxes, bins):
+                width *= axis.GetBinWidth(index)
+            rows[label][1].append(([axis.GetBinCenter(index) for axis, index in zip(taxes, bins)],
+                                   width*histogram.GetBinContent(*bins)))
+    category = simultaneous.indexCat().GetName()
+    corrected = data.emptyClone()
+    R.SetOwnership(corrected, True)
+    report = {label: dict(rows=0, native_sum_weights=0., corrected_sum_weights=0.) for label in channels}
+    ratios = {label: [] for label in channels}
+    for i in range(data.numEntries()):
+        row = data.get(i)
+        weight = data.weight()
+        label = str(row.find(category).getCurrentLabel())
+        if label in rows:
+            record, (names, cells) = report[label], rows[label]
+            centers, value = cells[record['rows']] if record['rows'] < len(cells) else (None, None)
+            if centers is None or not all(math.isclose(row.find(n).getVal(), c, rel_tol=1e-12, abs_tol=1e-12)
+                                          for n, c in zip(names, centers)):
+                raise RuntimeError('Native Asimov rows of '+label+' are not its histogram bins in order')
+            record['rows'] += 1
+            record['native_sum_weights'] += weight
+            record['corrected_sum_weights'] += value
+            ratios[label] += [value/weight] if weight > 0 else []
+            weight = value
+        corrected.add(row, weight)
+    for label, record in report.items():
+        if record['rows'] != len(rows[label][1]):
+            raise RuntimeError('Native Asimov rows and corrected bins differ in number')
+        record.update(min_weight_ratio=min(ratios[label], default=None),
+                      max_weight_ratio=max(ratios[label], default=None))
+    return corrected, report
+
+
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -297,6 +402,14 @@ def generate(request_path, directory):
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)
+    deviation = None
+    if version in WITHOUT_1345:
+        deviation = dict(native_combine=version, root_version=R.gROOT.GetVersion(),
+            issue='ROOT 6.36+ RooAbsReal::createHistogram returns bin yields; Combine '+version
+                  +' multiplies them by the bin volume again (SinglePdfGenInfo::generateWithHisto)',
+            fix='cms-analysis/HiggsAnalysis-CombinedLimit#1345, createHistogram(..., RooFit::Scaling(false)), '
+                'for the pre-fit Asimov rows of the channels with variable bin widths',
+            variable_width_channels=variable_width_channels(mc), corrected_channels={})
     nominal = {v.GetName(): float(v.getVal()) for collection in
                (mc.GetNuisanceParameters(), mc.GetGlobalObservables()) for v in (collection or ())
                if v.InheritsFrom('RooAbsReal')}
@@ -323,6 +436,8 @@ def generate(request_path, directory):
         data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
         if not data or data.sumEntries() <= 0:
             raise RuntimeError('Empty native Asimov dataset')
+        if deviation and deviation['variable_width_channels']:
+            data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
         for name, value in nominal.items():
             if ws.var(name).getVal() != value:
                 raise RuntimeError('Generation changed nominal '+name)
@@ -392,6 +507,7 @@ def generate(request_path, directory):
         version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'installer declaration')
                        +', bound to native library SHA256', library_sha256=digest(library),
         native_mode=config.get('native_mode', 'cmssw'), cmssw=str(include.parent), runtime_flags=flags,discrete=discrete,
+        native_deviation=deviation,
         globals={v.GetName(): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
         generation_seconds=time.perf_counter()-start, reopen_verified=True,
         peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)

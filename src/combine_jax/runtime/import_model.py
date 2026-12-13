@@ -126,7 +126,7 @@ def main(request_path, generation_path, directory):
         conditional_fit=None,
         discrete_policy=config['discrete_policy'] if choices else 'profile',
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
-        native_discrete=generation.get('discrete',{}))
+        native_discrete=generation.get('discrete',{}), native_deviation=generation.get('native_deviation'))
     model.save(directory/'model')
     report = dict(status='imported_native_v10_selected_dataset' if selected else
         'imported_native_v10_nominal_asimov' if multidim else 'imported_native_v10_background_asimov',
