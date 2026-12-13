@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from test_bin_statistics import template_path  # noqa: F401  (fixture)
 from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 from test_import_model import SOURCE, import_stage
 
@@ -140,3 +141,31 @@ def test_a_grid_saves_the_specified_nuisances_and_indices(multipdf_path, tmp_pat
         tree = handle['limit'].arrays(library='np')
     assert tree['pdf_index'].dtype.kind == 'i' and list(tree['pdf_index']) == [r['indices']['pdf_index'] for r in rows]
     assert tree['lumi'].dtype == 'float32'
+
+
+def test_saved_autoMCStats_parameters_are_their_solution_at_each_fit(template_path, tmp_path):  # noqa: F811
+    # The analytic Barlow-Beeston parameters are not in the fit vector: each row writes their solution at
+    # that row's fit, as Combine (CMSHistErrorPropagator.cc:212, MultiDimFit.cc:238), not the start value.
+    from combine_jax.root_io import load_caching_nll, open_workspace
+    _, fit = stages(tmp_path, template_path, '--redefineSignalPOIs', 'r', '--algo', 'grid', '--points', '2',
+                    '--setParameterRanges', 'r=0,2', '--saveSpecifiedNuis', 'all')
+    rows = fit['rows']
+    # The per-process bin parameters are fitted; the others are solved analytically.
+    names = [n for n in rows[0]['parameters'] if n.startswith('prop_binch_bin') and n not in fit['global_values']]
+    assert fit['status'] == 'complete' and names
+    root = load_caching_nll()
+    with open_workspace(template_path) as w:
+        config = w.obj('ModelConfig')
+        nll = root.cacheutils.CachingSimNLL(config.GetPdf(), w.data('data_obs'), config.GetNuisanceParameters())
+        nll.setAnalyticBarlowBeeston(True)
+        try:
+            for row in rows:
+                for name, value in row['parameters'].items():
+                    if name not in names:
+                        w.var(name).setVal(value)
+                nll.getVal()
+                assert [row['parameters'][n] for n in names] == pytest.approx([w.var(n).getVal() for n in names],
+                                                                              rel=0., abs=1e-9)
+        finally:
+            nll.setAnalyticBarlowBeeston(False)
+    assert len({row['parameters'][names[0]] for row in rows}) == len(rows)

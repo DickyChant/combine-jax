@@ -179,17 +179,20 @@ IMPACT_METHODS = ('profile', 'batched', 'hesse')
 
 
 def parameter_values(driver, point, names):
-    """``names``' values in the fit vector ``point``. A parameter the model holds
-    constant, such as a POI fixed by --floatOtherPOIs 0, has its value in
-    ``driver.constants``."""
+    """``names``' values in the fit vector ``point``. An analytic Barlow-Beeston
+    parameter (autoMCStats) takes its solution at ``point``, as Combine's
+    CMSHistErrorPropagator sets it. A parameter the model holds constant, such
+    as a POI fixed by --floatOtherPOIs 0, has its value in ``driver.constants``."""
+    profiles = driver.profile_values(point) if set(names) & set(driver.profile_names) else {}
     point = np.asarray(point)
-    constants = getattr(driver, 'constants', {})
     values = {}
     for n in names:
         if n in driver.names:
             values[n] = float(point[driver.names.index(n)])
-        elif n in constants:
-            values[n] = float(constants[n])
+        elif n in profiles:
+            values[n] = profiles[n]
+        elif n in driver.constants:
+            values[n] = float(driver.constants[n])
         else:
             raise ValueError('Not a model parameter: '+n)
     return values
@@ -199,9 +202,9 @@ def category_values(driver, choices, names):
     """RooCategory indices ``names`` at a fit whose profiled choices are ``choices``
     (ordered as ``driver.categories``); an index the model does not profile has
     its value in ``driver.constants``."""
-    profiled = list(getattr(driver, 'categories', ()))
+    profiled = list(driver.categories)
     choices = [] if choices is None else np.asarray(choices).tolist()
-    constants = getattr(driver, 'constants', {})
+    constants = driver.constants
     values = {}
     for n in names:
         if n in profiled:

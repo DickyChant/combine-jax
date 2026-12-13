@@ -221,6 +221,28 @@ def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
     return jax.jit(terms),tuple(blocks)
 
 
+def make_profile_values(model):
+    """The analytic Barlow-Beeston parameters (autoMCStats bins of a CMSHistErrorPropagator) solved at
+    ``theta``, the values Combine sets at every NLL evaluation: ``(names, function(theta, arrays))``.
+    A model without them gives no names and None: only template channels have them."""
+    if 'templates' not in model.metadata.get('components',{}):
+        return (),None
+    components=unpack_model(model)
+    names=tuple(components['constraints'].metadata['profile_names'])
+    if not names:
+        return names,None
+    import jax
+    from .jax_scalar import make_function
+    from .templates import make_template_function
+    sf=make_function(components['scalars']);tf=make_template_function(components['templates'])
+    fields={key:tuple(components[key].arrays) for key in ('scalars','templates')}
+
+    def solve(theta,arrays):
+        scalars,templates=({n:arrays[key+'__'+n] for n in fields[key]} for key in ('scalars','templates'))
+        return tf(sf(theta,scalars),templates)[1]
+    return names,jax.jit(solve)
+
+
 def evaluate_model_numpy(model,theta):
     from .scalar import evaluate_numpy
     from .constraints import evaluate_constraints

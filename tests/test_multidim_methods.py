@@ -60,6 +60,7 @@ class QuadraticProfiler:
     global_value = 3.
     initial_nll = 5.
     records = []
+    constants, categories, profile_names = {}, [], ()
     class info:
         arrays = dict(error=np.ones(2), lower=np.array([-10., -10.]), upper=np.array([10., 10.]))
 

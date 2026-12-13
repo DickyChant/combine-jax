@@ -204,7 +204,7 @@ class MultiDimProfiler(ProfileCompiler):
         (``edm_validation='minuit'``) catches it."""
         import jax
         import numpy as np
-        from .model import make_model_function
+        from .model import make_model_function, make_profile_values
         from .parameter_info import model_parameter_info, fit_coordinates, COORDINATE_FIELDS
 
         if not jax.config.x64_enabled:
@@ -253,6 +253,9 @@ class MultiDimProfiler(ProfileCompiler):
         # Values of parameters the model holds constant that outputs still name, such as POIs
         # fixed by --floatOtherPOIs 0; the runtime sets them.
         self.constants = {}
+        # The analytic Barlow-Beeston parameters are solved, not fitted; outputs that name them
+        # take their solution at the fit (profile_values).
+        self.profile_names, self._profile_values = make_profile_values(model)
         # Gradients pull back through all instances of a shape operator at once,
         # and exact AD Hessians (strategy 1 and 2 EDM checks, the global
         # covariance) reuse the gradient's linearization for every column. The
@@ -468,6 +471,11 @@ class MultiDimProfiler(ProfileCompiler):
         if record['status'] != 0:
             raise RuntimeError('Nonconverged MultiDimFit profile: '+repr(record))
         return result, record
+
+    def profile_values(self, point):
+        """The analytic Barlow-Beeston parameters ``profile_names`` solved at the fit ``point``."""
+        import numpy as np
+        return dict(zip(self.profile_names, np.asarray(self._profile_values(point, self.arrays)).tolist()))
 
     def global_minimum(self, start=None):
         """The global fit, from the imported initial values or from ``start``.
