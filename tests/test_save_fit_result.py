@@ -19,8 +19,12 @@ jax.config.update('jax_enable_x64', True)
 
 
 def test_save_fit_result_option():
-    assert request(parse('--algo', 'none', '--saveFitResult'))['save_fit_result']
     assert not request(parse('--algo', 'none'))['save_fit_result']
+    # As Combine (MultiDimFit.cc:306, 308): fit_mdf for none and singles; the other algorithms write none.
+    for algo, written in (('none', True), ('singles', True), ('grid', False), ('impact', False),
+                          ('batch-impacts', False)):
+        extra = dict(impact=('--parameters', 'lumi'), grid=('--setParameterRanges', 'r=0,2')).get(algo, ())
+        assert request(parse('--algo', algo, '--saveFitResult', *extra))['save_fit_result'] is written
 
 
 # text2workspace gives the lnN nuisances of the counting card the optimizeBounds attribute.

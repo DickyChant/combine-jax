@@ -17,6 +17,8 @@ DISCRETE_MODES = ('independent', 'native-batched')
 ANALYSES = ('blind', 'hig23006', 'hig21012', 'synthetic', 'unblinded')
 # Combine's MultiDimFit: --floatOtherPOIs and --saveInactivePOI default to 1 for --algo impact, else 0.
 IMPACT_ALGOS = ('impact', 'batch-impacts')
+# MultiDimFit::runSpecific writes fit_mdf for these algorithms only (MultiDimFit.cc:306, 308).
+FIT_RESULT_ALGOS = ('none', 'singles')
 
 
 def dataset_kind(name):
@@ -82,7 +84,8 @@ def add_multidim_command(commands):
                         help='Write workspace w with a MultiDimFit snapshot of the global fit, as Combine does')
     parser.add_argument('--saveFitResult', action='store_true',
                         help='Write RooFitResult fit_mdf (the global fit and its Hesse covariance from the exact '
-                             'Hessian) in multidimfit<name>.root, as Combine does')
+                             'Hessian) in multidimfit<name>.root, as Combine does: for --algo none and singles; '
+                             'the other algorithms write none')
     add_runtime_definitions(parser)
     parser.add_argument('--robustFit', type=int, choices=(0, 1), default=0)
     add_minimizer(parser)
@@ -331,7 +334,8 @@ def request(args):
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         global_restarts=args.global_restarts,
-        save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult, impact_method=args.impact_method, impact_method_default=impact_method_default,
+        save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult and args.algo in FIT_RESULT_ALGOS,
+        impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
         seed_method=args.seed_method,
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))

@@ -366,9 +366,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 writer(output,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
             checksum = sha(output)
         if multidim and config.get('save_fit_result'):
-            # Combine's multidimfit<name>.root, beside the output (inside it for batch-impacts),
-            # assembled in the workdir so a failed write never leaves a partial file.
-            target = (output if output.is_dir() else output.parent)/('multidimfit'+args.name+'.root')
+            # Combine's multidimfit<name>.root, beside the output, assembled in the workdir so a failed
+            # write never leaves a partial file.
+            target = output.parent/('multidimfit'+args.name+'.root')
             staged = workdir/target.name
             run('save_fit_result',*launcher.native(launcher.native_script('native_fit_result.py',
                 str(workdir/'native/generation.json'),str(workdir/'fit.json'),str(staged),
