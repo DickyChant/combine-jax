@@ -24,7 +24,9 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
         raise ValueError('Only blind/expected limits are supported')
     from ..template_conventions import check_convention
     check_convention(template_convention)
-    if any('/lcg/views/' in p for p in sys.path):
+    # The CMSSW runtime's importer venv runs on the LCG view's interpreter: its standard library is
+    # under /lcg/views/, the view's packages are not on its path.
+    if any('/lcg/views/' in p and 'site-packages' in p for p in sys.path):
         raise RuntimeError('Prepare workspaces in the isolated Combine v11/ROOT 6.40 environment; GPU workers load the neutral artifact')
     from ..root_io import load_caching_nll, open_workspace
     from ..dataset_identity import workspace_dataset_identity
@@ -35,9 +37,9 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
     directory.mkdir(parents=True)
     start = time.perf_counter()
     root = load_caching_nll()
-    from ..runtime.native_library import PIP_NATIVE
+    from ..runtime.native_library import IMPORTER
     combine_version = version('higgs-combine-tool')
-    if root.gROOT.GetVersion() != '6.40.00' or combine_version not in ('11.0.0', *PIP_NATIVE):
+    if root.gROOT.GetVersion() != '6.40.00' or combine_version not in IMPORTER:
         raise RuntimeError('Expected the isolated Combine v11 / ROOT 6.40 reference stack')
     if not root.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"'):
         raise RuntimeError('Cannot load Combine Asimov generation declarations')

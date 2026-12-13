@@ -116,6 +116,19 @@ def test_cli_rejects_invalid_mode_or_preparation_options(tmp_path, options):
     assert not (tmp_path/'result.json').exists()
 
 
+def test_workspace_preparation_refuses_lcg_packages_only(tmp_path, monkeypatch):
+    from combine_jax.methods.workspace import prepare_expected_workspace
+    view = '/cvmfs/sft.cern.ch/lcg/views/LCG_110a_cuda/x86_64-el9-gcc13-opt/lib/python3.13'
+    path = list(sys.path)
+    monkeypatch.setattr(sys, 'path', [view+'/site-packages', *path])
+    with pytest.raises(RuntimeError, match='isolated Combine v11/ROOT 6.40 environment'):
+        prepare_expected_workspace(tmp_path/'w.root', Path('card.txt'), tmp_path)
+    # The CMSSW runtime's importer venv: the view's standard library, its own packages.
+    monkeypatch.setattr(sys, 'path', [view, view+'/lib-dynload', *path])
+    with pytest.raises(FileExistsError):
+        prepare_expected_workspace(tmp_path/'w.root', Path('card.txt'), tmp_path)
+
+
 def test_hhvv_conditional_rejects_unverified_data_before_any_fit(counting_path, tmp_path, monkeypatch):
     from combine_jax.root_io import open_workspace
     from combine_jax.methods.workspace import prepare_expected_workspace, digest

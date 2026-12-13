@@ -1,6 +1,6 @@
 """The native Combine library of a runtime, shared by the runtime/native_*.py scripts.
 
-CMSSW Python 3.9 compatible. Native Combine is a CMSSW release (v10.3.3 on ROOT 6.30), or in pip mode the
+CMSSW Python 3.9 compatible. Native Combine is a CMSSW release (``CMSSW_NATIVE``), or in pip mode the
 higgs-combine-tool wheel installed beside combine-jax (``PIP_NATIVE``). Each native stage loads the library
 whose SHA256 the runtime recorded.
 """
@@ -19,8 +19,12 @@ from pathlib import Path
 # three fixes; it also reads workspaces written by Combine v11.1.0, whose RooBernsteinFast<N> layout the
 # 11.0 library reads with empty object names.
 PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40', '11.1.0.post1': '6.40'}
-# The CMSSW runtime's native Combine: the release scripts/setup_runtime.py declares and its ROOT.
-CMSSW_NATIVE = {'10.3.3': '6.30'}
+# The CMSSW runtime's native Combine: the release scripts/setup_runtime.py declares and its ROOT
+# (CMSSW_14_1_0_pre4 and CMSSW_16_0_0).
+CMSSW_NATIVE = {'10.3.3': '6.30', '11.1.0': '6.36'}
+# The importer's Combine, on ROOT 6.40: the CMSSW runtime's venv (11.1.0.post1 from scripts/setup_runtime.py,
+# 11.0.0 in older runtimes) or pip mode's native wheel.
+IMPORTER = ('11.0.0', *PIP_NATIVE)
 
 
 def digest(path):

@@ -69,8 +69,9 @@ def stage(command, environment, log, *, rss_limit_mib=11264, on_poll=None):
 
 
 class CmsswRuntime:
-    """A runtime made by scripts/setup_runtime.py: native Combine v10.3.3 from a CMSSW release, the
-    importer in its own venv, and JAX from an LCG view, each stage a separate process."""
+    """A runtime made by scripts/setup_runtime.py: native Combine from a CMSSW release
+    (``native_library.CMSSW_NATIVE``), the importer in its own venv, and JAX from an LCG view, each
+    stage a separate process."""
     mode = 'cmssw'
 
     def __init__(self, prefix):

@@ -109,6 +109,10 @@ bash scripts/setup_runtime.sh \
 source /your/scratch/combine-jax-runtime/setup.sh
 ```
 
+Native Combine v11.1.0 (CMSSW_16_0_0, ROOT 6.36) is taken with `--native-version 11.1.0
+--native-cmssw /your/software/CMSSW_16_0_0`; the import then follows ROOT 6.36's RooCBShape formula
+and clips analytic-profile values at their bounds, as ROOT 6.30.
+
 The installer builds `higgs-combine-tool` from a pinned public source revision
 in an isolated Python 3.13 importer venv, with pip ROOT 6.40. It packages the code,
 venv, checksums and launcher into `runtime.tar.gz`. It uses the exact CUDA view

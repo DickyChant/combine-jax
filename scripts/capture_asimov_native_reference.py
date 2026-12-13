@@ -39,7 +39,8 @@ def main():
     from combine_jax.dataset_identity import workspace_dataset_identity
     from combine_jax.tensor.fit_policy import combine_v11_fit_context
     root=load_caching_nll()
-    assert root.gROOT.GetVersion()=='6.40.00' and version('higgs-combine-tool')=='11.0.0'
+    from combine_jax.runtime.native_library import IMPORTER
+    assert root.gROOT.GetVersion()=='6.40.00' and version('higgs-combine-tool') in IMPORTER
     root.RooAbsReal.setEvalErrorLoggingMode(root.RooAbsReal.CountErrors)
     with np.load(args.points,allow_pickle=False) as saved:
         names=saved['parameter_names'];points=saved['points']

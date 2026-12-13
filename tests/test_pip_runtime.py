@@ -10,7 +10,7 @@ import types
 import pytest
 
 from combine_jax.runtime import controller
-from combine_jax.runtime.import_model import native_conventions
+from combine_jax.runtime.import_model import check_importer, native_conventions
 from combine_jax.runtime.native_library import PIP_NATIVE
 
 
@@ -75,9 +75,19 @@ def test_pip_mode_refuses_combine_without_the_createhistogram_fix(tmp_path, monk
 
 def test_the_importer_follows_the_native_root():
     assert native_conventions('6.30/07') == ('root630', 'clip')
+    assert native_conventions('6.36/07') == ('root636', 'clip')
     assert native_conventions('6.40.00') == ('root640', 'reject')
-    with pytest.raises(RuntimeError, match='6.30 or 6.40'):
-        native_conventions('6.36/04')
+    with pytest.raises(RuntimeError, match='6.30, 6.36 or 6.40'):
+        native_conventions('6.38/00')
+
+
+def test_the_importer_reads_the_native_release():
+    for importer, native in (('11.0.0', '10.3.3'), ('11.1.0.post1', '10.3.3'), ('11.1.0.post1', '11.1.0'),
+                             ('11.0.0.post2', '11.0.0.post2')):
+        check_importer(importer, native)
+    # The 11.0 library reads a v11.1 RooBernsteinFast<N> with empty names.
+    with pytest.raises(RuntimeError, match='needs an importer with Combine 11.1 or later'):
+        check_importer('11.0.0', '11.1.0')
 
 
 def wheel_version():

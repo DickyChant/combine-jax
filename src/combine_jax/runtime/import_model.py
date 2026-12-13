@@ -7,7 +7,7 @@ import resource
 import sys
 import time
 
-from .native_library import PIP_NATIVE
+from .native_library import IMPORTER
 
 
 def verify_discrete_penalties(choices,native_discrete):
@@ -28,13 +28,29 @@ def native_conventions(root_version):
     """(RooCBShape convention, analytic-profile bounds policy) of the native reference's ROOT.
 
     Its RooCBShape formula, and what RooRealVar::setVal does with an analytic
-    Barlow-Beeston solution outside its bounds: ROOT 6.30 clips it, 6.40 throws.
-    CMSSW runtime: v10.3.3 on ROOT 6.30; pip mode: the higgs-combine-tool wheel on ROOT 6.40.
+    Barlow-Beeston solution outside its bounds: ROOT 6.30 and 6.36 clip it, 6.40 throws.
+    CMSSW runtime: v10.3.3 on ROOT 6.30 or v11.1.0 on ROOT 6.36; pip mode: the
+    higgs-combine-tool wheel on ROOT 6.40.
     """
-    conventions = {'6.30': ('root630', 'clip'), '6.40': ('root640', 'reject')}.get(root_version[:4])
+    conventions = {'6.30': ('root630', 'clip'), '6.36': ('root636', 'clip'),
+                   '6.40': ('root640', 'reject')}.get(root_version[:4])
     if conventions is None:
-        raise RuntimeError('Native reference must be ROOT 6.30 or 6.40; got '+root_version)
+        raise RuntimeError('Native reference must be ROOT 6.30, 6.36 or 6.40; got '+root_version)
     return conventions
+
+
+def check_importer(importer, native):
+    """The importer's Combine reads the native release's workspace: same minor release or later.
+
+    Class layouts change between minor releases: the 11.0 library reads the
+    RooBernsteinFast<N> of a v11.1 workspace with empty object names.
+    """
+    def release(text):
+        return tuple(int(part) for part in text.split('.')[:2])
+    if release(importer) < release(native):
+        raise RuntimeError('A workspace written by native Combine '+native+' needs an importer with Combine '
+                           +'.'.join(native.split('.')[:2])+' or later; this runtime imports with higgs-combine-tool '
+                           +importer+'. Rebuild the runtime with scripts/setup_runtime.py.')
 
 
 def main(request_path, generation_path, directory):
@@ -63,10 +79,9 @@ def main(request_path, generation_path, directory):
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    # The CMSSW runtime's importer venv has 11.0.0 or 11.1.0.post1; pip mode imports with its native wheel
-    # (PIP_NATIVE).
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in ('11.0.0', *PIP_NATIVE):
-        raise RuntimeError('Importer must use pip Combine 11.0.0, '+', '.join(PIP_NATIVE)+' / ROOT 6.40.00')
+    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in IMPORTER:
+        raise RuntimeError('Importer must use pip Combine '+', '.join(IMPORTER)+' / ROOT 6.40.00')
+    check_importer(version('higgs-combine-tool'), generation['combine_version'])
     cbshape, bounds = native_conventions(generation['root_version'])
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()

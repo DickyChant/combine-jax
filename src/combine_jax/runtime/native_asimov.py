@@ -367,10 +367,11 @@ def generate(request_path, directory):
             if math.isfinite(bounds[0]): variable.setMin(bounds[0])
             if math.isfinite(bounds[1]): variable.setMax(bounds[1])
     target = directory/'workspace.root'
-    # RooWorkspace::writeToFile returns false on success in ROOT 6.30 and true in 6.40; the reopen below checks the content.
-    if bool(ws.writeToFile(str(target))) == R.gROOT.GetVersion().startswith('6.30'):
-        raise RuntimeError('Asimov workspace write failed')
+    # RooWorkspace::writeToFile returns false on success in ROOT 6.30 and 6.36, true in 6.40: the reopen checks it.
+    ws.writeToFile(str(target))
     check = R.TFile.Open(str(target), 'READ')
+    if not check or check.IsZombie() or not check.Get('w'):
+        raise RuntimeError('Asimov workspace write failed')
     saved = check.Get('w').data(name)
     if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
         raise RuntimeError('Saved Asimov differs on reopen')
