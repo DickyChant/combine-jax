@@ -171,8 +171,8 @@ def main(request_path, preparation_path, output):
     preparation = json.loads(Path(preparation_path).read_text())
     if preparation['generation']['config'] != config:
         raise ValueError('Generation request differs from the fit request')
-    expected_status = ('imported_native_v10_selected_dataset' if config['run'] == 'selected'
-                       else 'imported_native_v10_nominal_asimov')
+    expected_status = ('imported_selected_dataset' if config['run'] == 'selected'
+                       else 'imported_nominal_asimov')
     if preparation['status'] != expected_status:
         raise ValueError('Expected a '+expected_status+' preparation')
     path = Path(preparation['model'])

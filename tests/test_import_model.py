@@ -30,7 +30,7 @@ def import_stage(tmp_path, workspace, config=None, generation=None, **change):
                             discrete_policy='profile', discrete_profile_mode='independent', optimize_bounds=True)
     config.update(change)
     tmp_path.mkdir(parents=True, exist_ok=True)
-    generation = dict(status='selected_native_v10_dataset', config=config, workspace=str(workspace),
+    generation = dict(status='selected_dataset', config=config, workspace=str(workspace),
                       workspace_sha256=digest(workspace), source_workspace_sha256=digest(workspace),
                       dataset=dataset, signal_strength=1., root_version='6.40.00', combine_version='11.0.0',
                       discrete=discrete, globals={}, **(generation or {}))

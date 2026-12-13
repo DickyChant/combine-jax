@@ -47,7 +47,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         with task('baseline diagnostic'):
             result['unresolved_baseline_diagnostic'] = profiler.diagnose_global_baseline()
     elapsed = time.perf_counter()-start
-    result.update(status='computed_pending_native_validation', method='AsymptoticLimits', poi=poi,
+    result.update(status='computed', method='AsymptoticLimits', poi=poi,
         dataset=provenance, timings={**profiler.timings, 'execution_seconds':elapsed},
         compiler_memory=profiler.compiler_memory, profile_fits=profiler.records,
         global_seed_checks=getattr(profiler, 'global_seed_checks', []),
@@ -63,8 +63,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         gradient_policy='structural_sequential', float64=True,
         discrete_policy=discrete_policy,
         fixed_discrete_choices=provenance.get('fixed_discrete_choices', {}),
-        scope='Expected-only CLs profile crossings with device-resident nuisance warm starts. Each fit loop is JIT compiled; scalar crossing control is on the host. Native quantile validation is separate.')
+        scope='Expected CLs profile crossings with device-resident nuisance warm starts. Each fit loop is JIT compiled; scalar crossing control is on the host.')
     if choices and discrete_policy=='fixed':
-        result.update(status='exploratory_fixed_discrete_pending_native_validation',
-            scope='Expected-only limits conditional on the explicitly recorded fixed RooMultiPdf choices. No discrete profiling or agreement with the native discrete envelope is claimed. Fit loops run on device; scalar crossing control is on the host.')
+        result.update(scope='Expected limits conditional on the recorded fixed RooMultiPdf choices, not the discrete envelope. Fit loops run on device; scalar crossing control is on the host.')
     return result

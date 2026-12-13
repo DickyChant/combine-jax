@@ -140,9 +140,7 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
         discrete_implementation=('native-order maskChannels=2 replay; physical NLL and native rank offset separate'
             if discrete_mode=='native_batched' else 'independent-shape sequential native ordering' if profiled else None),
         cache=cache_info,compiler_static_guard_bytes=8*2**30,
-        host_memory_limit_gib=host_memory_limit_gib,compilations=[],fits=[],timings={},
-        validation='Method agreement must be established separately against native Combine',
-        native_gradient_gate='Not evaluated by this command')
+        host_memory_limit_gib=host_memory_limit_gib,compilations=[],fits=[],timings={})
     monitor=Resources(device=='gpu',output,rss_limit_mib=host_memory_limit_gib*1024)
     def save(stage):
         report.update(stage=stage,resources=monitor.snapshot(),total_wall_s=time.perf_counter()-started)

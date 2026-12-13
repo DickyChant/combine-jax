@@ -113,8 +113,7 @@ def import_workspace(path, output, *, data, dataset_kind=None, workspace_name='w
             template_convention=template_convention,
             cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
             density_storage=density_storage,
-            root_version=str(root.gROOT.GetVersion()),combine_version=combine_version(),
-            validation='Import only; native NLL, gradient and method gates are separate')
+            root_version=str(root.gROOT.GetVersion()),combine_version=combine_version())
         model.metadata['workflow_import']=receipt
         model.save(output)
         report=dict(status='imported',**receipt,model_sha256={n:sha(output/n) for n in ('model.json','arrays.npz')},

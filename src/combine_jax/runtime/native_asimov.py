@@ -496,8 +496,8 @@ def generate(request_path, directory):
     saved = check.Get('w').data(name)
     if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
         raise RuntimeError('Saved Asimov differs on reopen')
-    report = dict(status='selected_native_v10_dataset' if selected else
-        'generated_native_v10_nominal_asimov' if multidim else 'generated_native_v10_background_asimov',
+    report = dict(status='selected_dataset' if selected else
+        'generated_nominal_asimov' if multidim else 'generated_background_asimov',
         generation_kind='combine_selected_dataset' if selected else
         'combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
         selected_dataset=config['dataset'] if selected else None, snapshot=config.get('snapshot'),

@@ -70,9 +70,9 @@ def main(request_path, generation_path, directory):
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
     selected = config.get('dataset') is not None
-    assert generation['status'] == ('selected_native_v10_dataset' if selected else
-                                    'generated_native_v10_nominal_asimov' if multidim
-                                    else 'generated_native_v10_background_asimov')
+    assert generation['status'] == ('selected_dataset' if selected else
+                                    'generated_nominal_asimov' if multidim
+                                    else 'generated_background_asimov')
     assert generation['config'] == config
     if not multidim:
         assert generation['signal_strength'] == 0.
@@ -124,8 +124,8 @@ def main(request_path, generation_path, directory):
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
         native_discrete=generation.get('discrete',{}), native_deviation=generation.get('native_deviation'))
     model.save(directory/'model')
-    report = dict(status='imported_native_v10_selected_dataset' if selected else
-        'imported_native_v10_nominal_asimov' if multidim else 'imported_native_v10_background_asimov',
+    report = dict(status='imported_selected_dataset' if selected else
+        'imported_nominal_asimov' if multidim else 'imported_background_asimov',
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
         dataset=dict(name=name, identity=identity), generation=generation,
