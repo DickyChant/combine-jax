@@ -283,6 +283,7 @@ class MultiDimProfiler(ProfileCompiler):
                                  migrad=minimizer == 'migrad' and not self.discrete,
                                  progress_every=progress_every, progress_path=progress_path)
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
+        self.global_hessian = None
         self.failed_lanes, self.impact_seed_covariance = [], None
         self._pending_compile['objective'] = (lambda: jax.jit(function), self.initial, None)
         # Migrad's seed: the global fit's at its start, the conditional fits' at the global point.
@@ -522,6 +523,7 @@ class MultiDimProfiler(ProfileCompiler):
             self.seed_scale = self._seed_point = None
         self.failed_lanes, self.impact_seed_covariance = [], None
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
+        self.global_hessian = None
         self.global_indices = result['discrete_indices'][0] if self.discrete else None
         return record
 
@@ -607,7 +609,8 @@ class MultiDimProfiler(ProfileCompiler):
         With profiled discrete choices it is the curvature at the global
         choice of every RooMultiPdf: the Hessian covers the parameters active
         for that choice, and each inactive shape parameter (flat there) gets a
-        decoupled variance of its squared optimization scale.
+        decoupled variance of its squared optimization scale. That Hessian and
+        its parameters stay in ``global_hessian``, also when it is no covariance.
         """
         import jax
         import jax.numpy as jnp
@@ -662,6 +665,7 @@ class MultiDimProfiler(ProfileCompiler):
         start = time.perf_counter()
         result = jax.block_until_ready(self.executables[key](*arguments))
         elapsed = time.perf_counter()-start
+        self.global_hessian = dict(active=active_free, hessian=result['hessian'])
         self.timings['execution_seconds'] += elapsed
         summary = {n: jax.device_get(result[n]).item() for n in ('status', 'value', 'asymmetry', 'inverse_residual')}
         status = int(summary['status'])

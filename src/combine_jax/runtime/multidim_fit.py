@@ -32,31 +32,70 @@ def resolve_impact_method(driver, config):
     return method, None
 
 
-def save_fit_result(driver, path):
-    """--saveFitResult: the global fit's floating values and Hesse covariance for RooFitResult fit_mdf.
+def minuit_hesse(hessian):
+    """Minuit2's Hesse on the exact second-derivative matrix: (covariance, quality, global correlations).
 
-    The covariance is the inverse exact Hessian at the global minimum (covariance quality 3, Minuit's
-    "full, accurate"). A Hessian with nonpositive eigenvalues gives the saddle-free covariance (their
-    absolute values), recorded as quality 2, Minuit's "forced positive definite". Parameters frozen
-    in the fit are the constant parameters.
+    MnHesse fails on a second derivative that is not positive ("2nd derivative zero"): no covariance,
+    quality 0, written as zeros, as in Combine's fit_mdf after a failed Hesse. A Hessian that is not
+    finite or not symmetric is no second-derivative matrix either. Otherwise MnPosDef
+    (``minuit_posdef``) multiplies the diagonal by 1 + 0.001 lambda_max - lambda_min when the
+    smallest eigenvalue of the correlation form is at most 1e-6 times the largest, and the inverse
+    is the covariance: quality 2 (forced positive definite) if it did, else 3
+    (Minuit2Minimizer::CovMatrixStatus). The global correlations are MnGlobalCorrelationCoeff's.
+    """
+    import numpy as np
+    from ..tensor.fitting import minuit_posdef
+    h = np.asarray(hessian, dtype=np.float64)
+    n = len(h)
+    if (not np.all(np.isfinite(h)) or not np.all(np.diag(h) > 0)
+            or np.max(np.abs(h-h.T), initial=0.) > 1e-8*max(1., np.max(np.abs(h), initial=0.))):
+        return np.zeros((n, n)), 0, np.zeros(n)
+    fixed, made = minuit_posdef((h+h.T)/2)
+    fixed = np.asarray(fixed)
+    s = 1/np.sqrt(np.diag(fixed))
+    covariance = s[:, None]*np.linalg.inv(s[:, None]*fixed*s[None, :])*s[None, :]
+    covariance = (covariance+covariance.T)/2
+    product = np.diag(covariance)*np.diag(fixed)
+    correlations = np.where((product > 0) & (product < 1), 0., np.sqrt(1-1/np.maximum(product, 1.)))
+    return covariance, 2 if bool(made) else 3, correlations
+
+
+# Minuit2's status after a failed Hesse following Migrad: 100 x 3 from Minuit2Minimizer::Hesse and
+# Migrad's 2, whose own Hesse failed at the same point; Combine's fit_mdf holds it.
+HESSE_FAILED_STATUS = 302
+
+
+def save_fit_result(driver, path):
+    """--saveFitResult: the global fit and Minuit's Hesse of its exact Hessian, for RooFitResult fit_mdf.
+
+    The floating parameters are those of the global Hessian: with profiled RooMultiPdf indices, the
+    parameters of the chosen alternatives. The model's other parameters, such as the shape parameters
+    of the alternatives not chosen (flat at the global fit), are constant parameters. The covariance,
+    its quality and the global correlations are ``minuit_hesse``'s; a Hessian that is no covariance
+    gives a lower quality and never stops the run, as Combine writes fit_mdf after a failed Hesse.
     """
     import jax
     import numpy as np
-    curvature = driver.global_covariance(saddle_free=True)
-    free = np.asarray(jax.device_get(curvature['free']))
+    try:
+        driver.global_covariance()
+    except RuntimeError:
+        if driver.global_hessian is None:
+            raise
+    active = np.asarray(jax.device_get(driver.global_hessian['active']))
+    covariance, quality, correlations = minuit_hesse(jax.device_get(driver.global_hessian['hessian']))
     point = np.asarray(jax.device_get(driver.global_point))
-    covariance = np.asarray(jax.device_get(curvature['covariance']), dtype=np.float64)
-    covariance = (covariance+covariance.T)/2
-    constant = np.setdiff1d(np.arange(len(driver.names)), free)
+    constant = np.setdiff1d(np.arange(len(driver.names)), active)
     record = next(r for r in reversed(driver.records) if r.get('kind') == 'global')
     edm = record.get('hessian_edm')
     if edm is None or not np.isfinite(edm):
         edm = record.get('corrected_estimated_edm', float('nan'))
-    np.savez(path, names=np.array([driver.names[i] for i in free]), values=point[free], covariance=covariance,
+    np.savez(path, names=np.array([driver.names[i] for i in active]), values=point[active], covariance=covariance,
+             global_correlations=correlations,
              constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant])
-    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(free)),
-                covariance_quality=2 if curvature['saddle_free'] else 3, nll=float(driver.global_value),
-                edm=float(edm), curvature_status=(driver.curvature_record or {}).get('covariance_status'))
+    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)),
+                covariance_quality=quality, status=0 if quality else HESSE_FAILED_STATUS,
+                nll=float(driver.global_value), edm=float(edm),
+                curvature_status=(driver.curvature_record or {}).get('covariance_status'))
 
 
 def with_global_restarts(driver, run, pois, report, save=lambda: None, max_restarts=MAX_GLOBAL_RESTARTS):

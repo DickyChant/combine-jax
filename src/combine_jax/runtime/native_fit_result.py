@@ -75,16 +75,21 @@ def fit_result(R, generation, summary, matrices, output):
                 held = clone(variable, str(name), value)
                 held.setConstant(True)
                 constant.add(held)
-        matrix = R.TMatrixDSym(len(names), np.ascontiguousarray(covariance).ravel())
+        # As RooMinimizer::save: covariance, correlations (zero for a parameter without variance, as after
+        # a failed Hesse) and global correlations.
+        scale = np.outer(np.sqrt(np.diag(covariance)), np.sqrt(np.diag(covariance)))
+        correlation = np.divide(covariance, scale, out=np.zeros_like(covariance), where=scale > 0)
         result = R.RooFitResult(NAME, NAME)
         result.setConstParList(constant)
         result.setInitParList(initial)
         result.setFinalParList(floating)
-        result.setCovarianceMatrix(matrix)
+        result.fillCorrMatrix(R.std.vector['double'](matrices['global_correlations'].tolist()),
+                              R.TMatrixDSym(len(names), np.ascontiguousarray(correlation).ravel()),
+                              R.TMatrixDSym(len(names), np.ascontiguousarray(covariance).ravel()))
         result.setCovQual(int(summary['covariance_quality']))
         result.setMinNLL(float(summary['nll']))
         result.setEDM(float(summary['edm']))
-        result.setStatus(0)
+        result.setStatus(int(summary['status']))
         target = R.TFile.Open(str(output), 'CREATE')
         if not target or target.IsZombie():
             raise OSError('Cannot create '+str(output))
@@ -100,7 +105,7 @@ def fit_result(R, generation, summary, matrices, output):
         saved = check.Get(NAME)
         final = saved.floatParsFinal()
         if ([p.GetName() for p in final] != names or [p.getVal() for p in final] != [float(v) for v in values]
-                or saved.covQual() != int(summary['covariance_quality'])):
+                or saved.covQual() != int(summary['covariance_quality']) or saved.status() != int(summary['status'])):
             raise RuntimeError('Fitted values differ on reopen')
         stored = np.frombuffer(saved.covarianceMatrix().GetMatrixArray(), dtype=np.float64, count=covariance.size)
         if not np.array_equal(stored.reshape(covariance.shape), covariance):

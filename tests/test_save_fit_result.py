@@ -4,13 +4,18 @@ import os
 import subprocess
 import sys
 
+import jax
 import numpy as np
 import pytest
 
 from combine_jax.root_io import load_root, open_workspace
+from combine_jax.runtime.multidim_fit import HESSE_FAILED_STATUS, minuit_hesse, save_fit_result
 from combine_jax.runtime.multidim_options import request
 from combine_jax.runtime.native_fit_result import NAME, digest, fit_result
+from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 from test_save_workspace import DATASET, generated, parse
+
+jax.config.update('jax_enable_x64', True)
 
 
 def test_save_fit_result_option():
@@ -23,15 +28,20 @@ OPTIMIZED = ['bkg', 'lumi']
 
 
 def read_fit_mdf(R, path):
-    """What readers take from fit_mdf: the floating parameters with their ranges, the covariance."""
+    """What readers take from fit_mdf."""
     handle = R.TFile.Open(str(path))
     saved = handle.Get(NAME)
     final = saved.floatParsFinal()
     names = [p.GetName() for p in final]
+
+    def matrix(m):
+        return np.array([[m[i][j] for j in range(len(names))] for i in range(len(names))])
     content = dict(names=names, values=np.array([p.getVal() for p in final]),
+                   errors=np.array([p.getError() for p in final]),
                    ranges={p.GetName(): (p.getMin(), p.getMax()) for p in final},
-                   covariance=np.array([[saved.covarianceMatrix()[i][j] for j in range(len(names))]
-                                        for i in range(len(names))]))
+                   covariance=matrix(saved.covarianceMatrix()), correlation=matrix(saved.correlationMatrix()),
+                   global_correlations=np.array([saved.globalCorr(p) for p in final]),
+                   quality=saved.covQual(), status=saved.status())
     handle.Close()
     return content
 
@@ -43,51 +53,125 @@ def combine_fit_mdf(R, tmp_path, workspace, *options):
     return read_fit_mdf(R, tmp_path/'multidimfitReference.root')
 
 
-def stand_in(path, names, values, covariance, constant_names=(), constant_values=()):
+def stand_in(path, names, values, covariance, constant_names=(), constant_values=(), *, quality=3, status=0):
     """Fit-stage matrices and summary written by hand."""
     np.savez(path, names=np.array(names), values=np.array(values, dtype=float), covariance=np.array(covariance),
-             constant_names=np.array(constant_names, dtype=str), constant_values=np.array(constant_values, dtype=float))
-    return dict(npz=str(path), npz_sha256=digest(path), covariance_quality=3, nll=0., edm=0.)
+             global_correlations=np.zeros(len(names)), constant_names=np.array(constant_names, dtype=str),
+             constant_values=np.array(constant_values, dtype=float))
+    return dict(npz=str(path), npz_sha256=digest(path), covariance_quality=quality, status=status, nll=0., edm=0.)
 
 
-def test_fit_mdf_matches_combine(counting_path, tmp_path):
-    import jax
-    jax.config.update('jax_enable_x64', True)
-    from combine_jax.runtime.multidim_fit import save_fit_result
-    from combine_jax.tensor.model import from_workspace
+def fit_mdf_and_combine(R, tmp_path, source, model, optimized):
+    """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset."""
     from combine_jax.tensor.multidim_profile import MultiDimProfiler
-    R = load_root()
-    generation = dict(generated(R, counting_path, tmp_path), optimized_nuisance_bounds=OPTIMIZED)
+    generation = dict(generated(R, source, tmp_path), optimized_nuisance_bounds=optimized)
     reference = combine_fit_mdf(R, tmp_path, generation['workspace'])
-    names, values, covariance = reference['names'], reference['values'], reference['covariance']
-    with open_workspace(counting_path) as workspace:
-        model = from_workspace(workspace, fit_policy='combine_v11_default')
     driver = MultiDimProfiler(model, conditional_parameters=[])
     driver.global_minimum()
     summary = save_fit_result(driver, tmp_path/'fit_result.npz')
-    assert summary['covariance_quality'] == 3 and summary['floating_parameters'] == len(names)
     with np.load(summary['npz']) as matrices:
-        order = [list(matrices['names']).index(n) for n in names]
-        np.testing.assert_allclose(matrices['values'][order], values, rtol=0, atol=2e-3)
-        # Minuit's HESSE (finite differences, at its own stopping point) against the exact Hessian:
-        # each element relative to its error scale sqrt(V_ii V_jj).
-        ours = matrices['covariance'][np.ix_(order, order)]
-        scale = np.sqrt(np.outer(np.diag(covariance), np.diag(covariance)))
-        assert np.max(np.abs(ours-covariance)/scale) < 5e-3
-        output = tmp_path/'multidimfitJax.root'
-        report = fit_result(R, generation, summary, matrices, output)
-        assert report['reopen_verified'] and report['floating_parameters'] == len(names)
-        # The optimizeBounds nuisances without a range, r with its own, as in Combine's.
-        assert read_fit_mdf(R, output)['ranges'] == reference['ranges']
-        handle = R.TFile.Open(str(output))
-        saved = handle.Get(NAME)
-        # What readers of fit_mdf use: the parameters by name, their errors, the covariance quality.
-        for k, name in enumerate(matrices['names']):
-            parameter = saved.floatParsFinal().find(str(name))
-            assert parameter.getVal() == matrices['values'][k]
-            assert parameter.getError() == pytest.approx(np.sqrt(matrices['covariance'][k, k]), rel=1e-12)
-        assert saved.covQual() == 3 and saved.status() == 0
-        handle.Close()
+        report = fit_result(R, generation, summary, matrices, tmp_path/'multidimfitJax.root')
+    assert report['reopen_verified'] and report['floating_parameters'] == summary['floating_parameters']
+    return summary, read_fit_mdf(R, tmp_path/'multidimfitJax.root'), reference
+
+
+def assert_as_combine(ours, reference):
+    """The floating parameters, their ranges, covariance quality and status of Combine's fit_mdf; the values
+    within 0.02 of each error; Minuit's HESSE (finite differences, at its own stopping point) against the
+    exact Hessian, each element within 5e-3 of its error scale sqrt(V_ii V_jj)."""
+    assert sorted(ours['names']) == sorted(reference['names']) and ours['ranges'] == reference['ranges']
+    assert (ours['quality'], ours['status']) == (reference['quality'], reference['status'])
+    order = [ours['names'].index(n) for n in reference['names']]
+    assert np.all(np.abs(ours['values'][order]-reference['values']) < .02*reference['errors'])
+    scale = np.outer(reference['errors'], reference['errors'])
+    assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < 5e-3
+    np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=5e-3)
+    np.testing.assert_allclose(ours['global_correlations'][order], reference['global_correlations'], atol=5e-3)
+    np.testing.assert_allclose(ours['errors'], np.sqrt(np.diag(ours['covariance'])), rtol=1e-12)
+
+
+def test_fit_mdf_matches_combine(counting_path, tmp_path):
+    from combine_jax.tensor.model import from_workspace
+    R = load_root()
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+    summary, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED)
+    # Quality 3; the optimizeBounds nuisances without a range, r with its own, as in Combine's.
+    assert summary['covariance_quality'] == 3
+    assert_as_combine(ours, reference)
+
+
+def test_discrete_fit_mdf_floats_the_chosen_alternative(multipdf_path, tmp_path):  # noqa: F811
+    from test_impact_methods_discrete import multipdf_model
+    R = load_root()
+    summary, ours, reference = fit_mdf_and_combine(R, tmp_path, multipdf_path, multipdf_model(multipdf_path),
+                                                   ['background_norm', 'lumi'])
+    # Both choose the exponential (index 0): multi_slope floats; the Bernstein's flat coefficients do not.
+    assert sorted(ours['names']) == ['background_norm', 'lumi', 'multi_slope', 'r']
+    assert_as_combine(ours, reference)
+    with np.load(summary['npz']) as matrices:
+        assert sorted(matrices['constant_names']) == ['multi_c1', 'multi_c2']
+
+
+def test_minuit_hesse_is_minuits_on_the_exact_hessian():
+    # Minuit2's own Migrad and Hesse (RooMinimizer, strategy 1, as Combine) on functions with known Hessians.
+    R = load_root()
+    cases = [('(x-y)*(x-y)+1e-9*(x+y)*(x+y)', [[2+2e-9, -2+2e-9], [-2+2e-9, 2+2e-9]], 2),  # MnPosDef
+             ('x*x+y*y+0.5*x*y', [[2., .5], [.5, 2.]], 3),
+             ('x*x+0*y', [[2., 0.], [0., 0.]], 0)]  # Hesse fails: "2nd derivative zero"
+    for formula, hessian, quality in cases:
+        x, y = R.RooRealVar('x', '', .3, -10, 10), R.RooRealVar('y', '', -.2, -10, 10)
+        function = R.RooFormulaVar('f', formula, R.RooArgList(x, y))
+        minimizer = R.RooMinimizer(function)
+        minimizer.setPrintLevel(-1)
+        minimizer.setStrategy(1)
+        minimizer.setErrorLevel(.5)
+        minimizer.migrad()
+        minimizer.hesse()
+        saved = minimizer.save()
+        covariance, ours, correlations = minuit_hesse(hessian)
+        assert saved.covQual() == ours == quality
+        assert saved.status() == (HESSE_FAILED_STATUS if quality == 0 else 0)
+        minuit = np.array([[saved.covarianceMatrix()[i][j] for j in range(2)] for i in range(2)])
+        np.testing.assert_allclose(covariance, minuit, rtol=1e-6, atol=1e-12)
+        np.testing.assert_allclose(correlations, [saved.globalCorr(p) for p in saved.floatParsFinal()], rtol=1e-6)
+
+
+class SaddleDriver:
+    """The global fit state save_fit_result reads, with a Hessian that is no covariance."""
+
+    def __init__(self, hessian):
+        self.names = ['r', 'lumi', 'alternative_c1']
+        self.global_point, self.global_value = np.array([1., .1, .5]), 12.5
+        self.global_hessian = hessian if hessian is None else dict(active=np.array([0, 1]), hessian=np.array(hessian))
+        self.records = [dict(kind='global', hessian_edm=1e-7)]
+        self.curvature_record = dict(covariance_status='nonpositive_curvature')
+
+    def global_covariance(self):
+        raise RuntimeError('Global Hessian is not a valid covariance: nonpositive_curvature')
+
+
+def test_a_hessian_that_is_no_covariance_gives_minuits_quality(counting_path, tmp_path):
+    # A saddle: Minuit's MnPosDef adds 0.001*3 - (-1) to the diagonal factor; quality 2, status 0.
+    summary = save_fit_result(SaddleDriver([[1., 2.], [2., 1.]]), tmp_path/'saddle.npz')
+    assert (summary['covariance_quality'], summary['status'], summary['floating_parameters']) == (2, 0, 2)
+    with np.load(summary['npz']) as matrices:
+        assert list(matrices['names']) == ['r', 'lumi'] and list(matrices['constant_names']) == ['alternative_c1']
+        np.testing.assert_allclose(matrices['covariance'], np.linalg.inv([[2.003, 2.], [2., 2.003]]), rtol=1e-12)
+    # A negative second derivative: Minuit's Hesse fails, and no covariance is written; the run goes on.
+    summary = save_fit_result(SaddleDriver([[-1., 0.], [0., 1.]]), tmp_path/'failed.npz')
+    assert (summary['covariance_quality'], summary['status']) == (0, HESSE_FAILED_STATUS)
+    R = load_root()
+    generation = dict(generated(R, counting_path, tmp_path), optimized_nuisance_bounds=OPTIMIZED)
+    with np.load(summary['npz']) as matrices:
+        assert not np.any(matrices['covariance'])
+        assert fit_result(R, generation, summary, matrices, tmp_path/'failed.root')['reopen_verified']
+    saved = read_fit_mdf(R, tmp_path/'failed.root')
+    # As Combine's fit_mdf after a failed Hesse: zero errors, covariance and correlations.
+    assert (saved['quality'], saved['status']) == (0, HESSE_FAILED_STATUS)
+    assert not np.any(saved['errors']) and not np.any(saved['covariance']) and not np.any(saved['correlation'])
+    with pytest.raises(RuntimeError, match='not a valid covariance'):
+        save_fit_result(SaddleDriver(None), tmp_path/'none.npz')
 
 
 def test_fit_mdf_refuses_changed_inputs(counting_path, tmp_path):
