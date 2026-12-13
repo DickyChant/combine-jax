@@ -20,9 +20,9 @@ import sys
 import time
 
 if __package__:
-    from .native_library import WITHOUT_1345, digest, load_library
+    from .native_library import CMSSW_NATIVE, digest, load_library
 else:  # Run by the native stack's Python, beside native_library.py.
-    from native_library import WITHOUT_1345, digest, load_library
+    from native_library import CMSSW_NATIVE, digest, load_library
 
 
 def regex(text, prefix='rgx'):
@@ -190,15 +190,78 @@ def discrete_snapshot(workspace):
     return result
 
 
-def variable_width_channels(mc):
+# Flat pdfs on bins of width 1, 1, 2, 2, 4 through the two code paths of native Combine that take a
+# histogram of a pdf (cms-analysis/HiggsAnalysis-CombinedLimit#1345): the pre-fit Asimov and the
+# vertical-morphing template cache. Each gives its largest over its smallest value per unit width.
+CREATEHISTOGRAM_PROBE = r'''
+#include "HiggsAnalysis/CombinedLimit/interface/ToyMCSamplerOpt.h"
+#include "HiggsAnalysis/CombinedLimit/interface/VerticalInterpHistPdf.h"
+#include "RooBinning.h"
+#include "RooDataSet.h"
+#include "RooExtendPdf.h"
+#include "RooRealVar.h"
+#include "RooUniform.h"
+#include <algorithm>
+#include <memory>
+#include <vector>
+std::vector<double> combine_jax_createhistogram_probe() {
+    RooRealVar x("combine_jax_probe_x", "", 0., 10.);
+    const double edges[] = {0., 1., 2., 4., 6., 10.};
+    x.setBinning(RooBinning(5, edges));
+    RooUniform flat("combine_jax_probe_flat", "", RooArgSet(x));
+    RooRealVar events("combine_jax_probe_events", "", 10.);
+    RooExtendPdf extended("combine_jax_probe_extended", "", flat, events);
+    toymcoptutils::SinglePdfGenInfo info(extended, RooArgSet(x), true);
+    RooRealVar *weight = nullptr;
+    std::unique_ptr<RooDataSet> data(info.generateAsimov(weight, 1., 0));
+    delete weight;
+    std::vector<double> asimov, morphing;
+    for (int i = 0; i < data->numEntries(); ++i) {
+        double value = data->get(i)->getRealValue("combine_jax_probe_x");
+        asimov.push_back(data->weight() / x.getBinning().binWidth(x.getBinning().binNumber(value)));
+    }
+    FastVerticalInterpHistPdf morph("combine_jax_probe_morph", "", x, RooArgList(flat), RooArgList());
+    RooArgSet norm(x);
+    for (double value : {.5, 1.5, 3., 5., 8.}) {
+        x.setVal(value);
+        morphing.push_back(morph.getVal(&norm));
+    }
+    auto spread = [](const std::vector<double> &v) {
+        auto range = std::minmax_element(v.begin(), v.end());
+        return v.size() == 5 && *range.first > 0 ? *range.second / *range.first : -1.;
+    };
+    return {spread(asimov), spread(morphing)};
+}
+'''
+
+
+def createhistogram_probe(R):
+    """Whether native Combine applies the bin volume twice where it takes a histogram of a pdf.
+
+    Since ROOT 6.36 RooAbsReal::createHistogram returns bin yields; Combine without
+    cms-analysis/HiggsAnalysis-CombinedLimit#1345 multiplies them by the bin volume again in the
+    pre-fit Asimov (SinglePdfGenInfo::generateWithHisto) and in the vertical-morphing template caches.
+    The library is asked, not its version: a release built with the fix needs no deviation. A flat pdf
+    gives a ratio of 1 with the fix and 4, the widest over the narrowest bin, without.
+    """
+    if not hasattr(R, 'combine_jax_createhistogram_probe') and not R.gInterpreter.Declare(CREATEHISTOGRAM_PROBE):
+        raise RuntimeError('Cannot compile the createHistogram probe against native Combine')
+    result = {}
+    for path, ratio in zip(('asimov', 'morphing'), R.combine_jax_createhistogram_probe()):
+        if abs(ratio-1.) > 1e-9 and abs(ratio-4.) > 1e-9:
+            raise RuntimeError(f'createHistogram probe of the {path} path gives {ratio}, neither 1 nor 4')
+        result.update({path+'_width_ratio': float(ratio), path+'_bin_volume_twice': abs(ratio-4.) <= 1e-9})
+    return result
+
+
+def variable_width_channels(mc, refuse_morphing=True):
     """{channel: its observables of variable bin widths}, refusing vertical morphing on them.
 
-    Native Combine without the createHistogram fix of cms-analysis/HiggsAnalysis-CombinedLimit#1345
-    (``native_library.WITHOUT_1345``) on ROOT 6.36+, where RooAbsReal::createHistogram returns bin
-    yields, applies the bin volume twice wherever it takes a histogram of a pdf: the pre-fit Asimov
-    rows of these channels (SinglePdfGenInfo::generateWithHisto; density_asimov corrects them) and
-    the templates of the vertical-morphing pdfs, built at evaluation or, for
-    FastVerticalInterpHistPdf2 and 2D2, stored by text2workspace (not corrected).
+    Native Combine whose createHistogram probe (``createhistogram_probe``) finds the bin volume applied
+    twice does so wherever it takes a histogram of a pdf: the pre-fit Asimov rows of these channels
+    (SinglePdfGenInfo::generateWithHisto; density_asimov corrects them) and, with ``refuse_morphing``,
+    the templates of the vertical-morphing pdfs, built at evaluation or, for FastVerticalInterpHistPdf2
+    and 2D2, stored by text2workspace (not corrected).
     """
     pdf, observables = mc.GetPdf(), mc.GetObservables()
     channels = ({str(label): pdf.getPdf(label) for label, _ in pdf.indexCat().states()}
@@ -220,15 +283,15 @@ def variable_width_channels(mc):
             continue
         if not label:
             raise NotImplementedError('Variable bin widths need a RooSimultaneous model')
-        for component in channel.getComponents():
+        for component in (channel.getComponents() if refuse_morphing else ()):
             if ('VerticalInterpHistPdf' in component.ClassName()
                     and any(v.GetName() in names for v in component.getObservables(observables))):
                 raise NotImplementedError(
                     component.ClassName()+' '+component.GetName()+' morphs templates on the variable-width axis '
                     +', '.join(names)+': native Combine without cms-analysis/HiggsAnalysis-CombinedLimit#1345 '
                     'applies the bin volume twice to them (text2workspace stores those of '
-                    'FastVerticalInterpHistPdf2), which combine-jax does not correct. Use a runtime whose '
-                    'Combine has the fix: pip mode (higgs-combine-tool 11.1.0.post1) or native v10.3.3.')
+                    'FastVerticalInterpHistPdf2), which combine-jax does not correct. Use a Combine build '
+                    'with the fix (see the README), pip mode (higgs-combine-tool 11.1.0.post1) or native v10.3.3.')
         result[label] = names
     return result
 
@@ -409,14 +472,18 @@ def generate(request_path, directory):
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)
+    # A CMSSW build of Combine on ROOT 6.36+ may lack the createHistogram fix (#1345): the library is asked.
+    # The pip wheels (PIP_NATIVE) carry it.
+    probe = createhistogram_probe(R) if version in CMSSW_NATIVE and R.gROOT.GetVersionInt() >= 63600 else None
     deviation = None
-    if version in WITHOUT_1345:
-        deviation = dict(native_combine=version, root_version=R.gROOT.GetVersion(),
-            issue='ROOT 6.36+ RooAbsReal::createHistogram returns bin yields; Combine '+version
-                  +' multiplies them by the bin volume again (SinglePdfGenInfo::generateWithHisto)',
+    if probe and (probe['asimov_bin_volume_twice'] or probe['morphing_bin_volume_twice']):
+        channels = variable_width_channels(mc, refuse_morphing=probe['morphing_bin_volume_twice'])
+        deviation = dict(native_combine=version, root_version=R.gROOT.GetVersion(), createhistogram_probe=probe,
+            issue='ROOT 6.36+ RooAbsReal::createHistogram returns bin yields; this Combine build multiplies '
+                  'them by the bin volume again (SinglePdfGenInfo::generateWithHisto)',
             fix='cms-analysis/HiggsAnalysis-CombinedLimit#1345, createHistogram(..., RooFit::Scaling(false)), '
                 'for the pre-fit Asimov rows of the channels with variable bin widths',
-            variable_width_channels=variable_width_channels(mc), corrected_channels={})
+            variable_width_channels=channels if probe['asimov_bin_volume_twice'] else {}, corrected_channels={})
     nominal = {v.GetName(): float(v.getVal()) for collection in
                (mc.GetNuisanceParameters(), mc.GetGlobalObservables()) for v in (collection or ())
                if v.InheritsFrom('RooAbsReal')}
@@ -514,7 +581,7 @@ def generate(request_path, directory):
         version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')
                        +', bound to native library SHA256', library_sha256=digest(library),
         native_mode=config.get('native_mode', 'cmssw'), cmssw=str(include.parent), runtime_flags=flags,discrete=discrete,
-        native_deviation=deviation,
+        createhistogram_probe=probe, native_deviation=deviation,
         globals={v.GetName(): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
         generation_seconds=time.perf_counter()-start, reopen_verified=True,
         peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)

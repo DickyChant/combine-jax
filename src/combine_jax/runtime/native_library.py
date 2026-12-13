@@ -23,9 +23,6 @@ PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40', '11.1.0.post1': '6
 # The CMSSW runtime's native Combine: the release scripts/setup_runtime.py declares and its ROOT
 # (CMSSW_14_1_0_pre4 and CMSSW_16_0_0).
 CMSSW_NATIVE = {'10.3.3': '6.30', '11.1.0': '6.36'}
-# CMSSW releases on ROOT 6.36 or later without the createHistogram fix (#1345): native_asimov.density_asimov
-# applies it to their pre-fit Asimov, a stated deviation.
-WITHOUT_1345 = ('11.1.0',)
 # The importer's Combine, on ROOT 6.40: the CMSSW runtime's venv (11.1.0.post1 from scripts/setup_runtime.py,
 # 11.0.0 in older runtimes) or pip mode's native wheel.
 IMPORTER = ('11.0.0', *PIP_NATIVE)

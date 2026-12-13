@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from combine_jax.runtime.native_asimov import density_asimov, variable_width_channels
+from combine_jax.runtime.native_asimov import createhistogram_probe, density_asimov, variable_width_channels
 
 EDGES = (0., 1., 2., 4., 6., 10.)
 SHAPES = dict(signal=(1., 3., 5., 2., 1.), background=(30., 25., 30., 20., 15.),
@@ -65,3 +65,22 @@ def test_vertical_morphing_on_variable_widths_is_refused(root, tmp_path, countin
     handle = root.TFile.Open(str(counting_path))
     assert variable_width_channels(handle.Get('w').obj('ModelConfig')) == {}
     handle.Close()
+
+
+def test_a_build_whose_morphing_has_the_fix_keeps_its_templates(root, tmp_path):
+    # Only the pre-fit Asimov is corrected; vertical morphing on the variable-width axis is kept.
+    handle = root.TFile.Open(str(histogram_card(root, tmp_path/'morph', 'shape shape - 1\n')))
+    assert variable_width_channels(handle.Get('w').obj('ModelConfig'), refuse_morphing=False) == {'vb': ['obs']}
+    handle.Close()
+
+
+def test_the_createhistogram_probe_asks_the_library(root):
+    # The library is asked, not its version. The test wheel (Combine 11.0.0 on ROOT 6.40) lacks #1345:
+    # both code paths apply the bin volume twice. Measured with the same probe: CMSSW_17_0_0 with Combine
+    # v11.1.0 also gives 4 and 4; with v11.1.0 plus the fix's src changes, and the 11.1.0.post1 wheel, 1 and 1.
+    import cms_combine
+    from combine_jax.runtime.native_library import PIP_NATIVE
+    twice = cms_combine.__version__ not in PIP_NATIVE
+    ratio = 4. if twice else 1.
+    assert createhistogram_probe(root) == dict(asimov_width_ratio=ratio, asimov_bin_volume_twice=twice,
+                                               morphing_width_ratio=ratio, morphing_bin_volume_twice=twice)

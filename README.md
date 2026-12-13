@@ -102,6 +102,9 @@ cd CMSSW_17_0_0/src
 cmsenv
 git -c advice.detachedHead=false clone --depth 1 --branch v11.1.0 \
   https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit.git HiggsAnalysis/CombinedLimit
+# Recommended: the createHistogram fix (#1345), merged after v11.1.0
+curl -sSfL https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/commit/ea37feee56a0552210b17ad8f058e9cc88a9fcde.patch \
+  | git -C HiggsAnalysis/CombinedLimit apply --whitespace=nowarn --include='src/*'
 scram b -j4
 scram-venv
 cmsenv
@@ -118,8 +121,10 @@ fail (`jax.jit(lambda x: jnp.zeros(x.shape[0]) + x)(jnp.ones(3))` raises
 area's Python, so its other numpy-1 externals (TensorFlow, for instance) do not import there.
 ROOT and Combine are the release's and the area's; `[cuda]` adds NVIDIA's CUDA 12.9 libraries
 from pip. CMSSW_16_0_0, Combine v11.1.0's documented release, has Python 3.9, too old for JAX
-0.12. Combine v11.1.0 lacks the createHistogram fix (#1345): the native stage applies it to the
-pre-fit Asimov as a recorded deviation (see below).
+0.12. Combine v11.1.0 lacks the createHistogram fix (#1345); the `curl` line applies its source
+changes (commit `ea37fee`; the pull request's two later commits change formatting and tests only).
+The native stage asks the area's library whether it has the fix: with it, nothing is changed;
+without it, the pre-fit Asimov is corrected as a recorded deviation (see below).
 
 ## Install an isolated runtime
 
@@ -147,11 +152,16 @@ and clips analytic-profile values at their bounds, as ROOT 6.30.
 Deviation from native Combine v11.1.0: since ROOT 6.36, `createHistogram` returns bin yields, and
 v11.1.0 multiplies them by the bin volume again
 ([#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345), not in v11.1.0).
-For channels whose observable has variable bin widths, the native stage recomputes the pre-fit
-Asimov rows with the fix (`RooFit::Scaling(false)`), as v10.3.3 and the 11.1.0.post1 wheel generate
-them, and records it as `native_deviation` in the run's JSON. A (Fast)VerticalInterpHistPdf on such
-an axis is refused: v11.1.0 builds its templates with the same double volume (text2workspace stores
-them for FastVerticalInterpHistPdf2), which combine-jax does not correct.
+On a CMSSW release with ROOT 6.36 or later, the native stage asks the library rather than its version:
+a flat pdf on bins of widths 1, 1, 2, 2, 4 goes through the pre-fit Asimov
+(`SinglePdfGenInfo::generateWithHisto`) and a `FastVerticalInterpHistPdf` template cache, and the
+ratio of the largest to the smallest value per unit width is 1 with the fix and 4 without
+(`createhistogram_probe` in the run's JSON). A build with the fix runs as it is. Without it, for
+channels whose observable has variable bin widths, the native stage recomputes the pre-fit Asimov
+rows with the fix (`RooFit::Scaling(false)`), as v10.3.3 and the 11.1.0.post1 wheel generate them,
+and records it as `native_deviation`. A (Fast)VerticalInterpHistPdf on such an axis is then refused:
+the build makes its templates with the same double volume (text2workspace stores them for
+FastVerticalInterpHistPdf2), which combine-jax does not correct.
 
 The installer builds `higgs-combine-tool` from a pinned public source revision
 in an isolated Python 3.13 importer venv, with pip ROOT 6.40. It packages the code,
