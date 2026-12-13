@@ -195,7 +195,6 @@ def request(args):
                                resolve_strategy, threads_backend)
     resolve_input(args)
     threads_backend(args)
-    explicit_profile = args.discrete_policy == 'profile'
     # Combine's default strategy 1, also for profiled RooMultiPdf indices: the checks cover the full
     # continuous fits over their active parameters.
     resolve_strategy(args, 1)
@@ -276,9 +275,6 @@ def request(args):
             raise ValueError(f'--{option} is implemented for --algo none and grid')
     if args.saveWorkspace and args.algo == 'batch-impacts':
         raise ValueError('--saveWorkspace needs a single output file; batch-impacts writes a directory')
-    if args.saveWorkspace and explicit_profile:
-        # The default profile policy is checked at import, where the profiled indices are known.
-        raise ValueError('--saveWorkspace does not yet record profiled RooMultiPdf choices')
     impact_method_default = args.impact_method == 'auto'
     if impact_method_default:
         args.impact_method = 'batched' if args.algo in ('impact', 'batch-impacts') else 'profile'

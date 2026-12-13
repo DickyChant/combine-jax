@@ -26,8 +26,9 @@ def test_save_workspace_option():
     assert not request(parse('--algo', 'singles'))['save_workspace']
     with pytest.raises(ValueError, match='batch-impacts'):
         request(parse('--algo', 'batch-impacts', '--parameters', 'lumi', '--saveWorkspace'))
-    with pytest.raises(ValueError, match='profiled RooMultiPdf'):
-        request(parse('--algo', 'singles', '--discrete-policy', 'profile', '--saveWorkspace'))
+    # Profiled RooMultiPdf indices are refused at import, where they are known, for an explicit
+    # --discrete-policy profile as for the default (test_save_workspace_stops_on_profiled_indices_at_import).
+    assert request(parse('--algo', 'singles', '--discrete-policy', 'profile', '--saveWorkspace'))['save_workspace']
 
 
 def generated(R, counting_path, tmp_path):

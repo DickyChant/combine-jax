@@ -144,7 +144,8 @@ nuisances/global observables and the requested mass. The importer consumes those
 same rows using the corrected `v10_density` template convention. JAX uses the
 `structural_sequential` gradient and device-resident BFGS/EDM fit, retaining
 workspace nuisance bounds and an 8 GiB XLA static allocation guard.
-RooMultiPdf indices are profiled by default, as in Combine (every index not frozen):
+RooMultiPdf indices are profiled by default, as in Combine: the indices of the workspace set
+`discreteParams` (the card's `discrete` lines) that are not frozen; any other index keeps its stored value.
 `--discrete-policy profile` runs the
 native short-combination ordering and stored correction penalties with on-device
 continuous fits. Independent, unconstrained alternative-shape parameters are

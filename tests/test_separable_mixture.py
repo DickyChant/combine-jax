@@ -74,10 +74,10 @@ def bind(root, pdf, axes, points, weights, *, separable):
         for v, value in zip(axes, point, strict=True):
             v.setVal(float(value))
         data.add(columns, float(w))
-    registry = default_registry(profile_multipdf=True)
+    raw = walk(pdf)
+    registry = default_registry(profile_multipdf={n for n, v in raw.items() if v.InheritsFrom('RooCategory')})
     graph = registry.export([pdf], names)
     info = parameters(pdf, names)
-    raw = walk(pdf)
     nodes = {n: (v.class_name, v.inputs, dict(v.attrs)) for n, v in graph.items()}
     binding = bind_data(data, names)
     scalar = scalar_export(nodes, info, lambda n: float(raw[n].getVal()), observables=names)

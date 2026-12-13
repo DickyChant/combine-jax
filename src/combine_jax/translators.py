@@ -193,7 +193,7 @@ def real_sum_integral(node, context, axes):
                for f, c in zip(node.attrs["functions"], node.attrs["coefs"], strict=True))
 
 
-def default_registry(*, template_convention='native', profile_multipdf=False, cbshape_convention='native'):
+def default_registry(*, template_convention='native', profile_multipdf=frozenset(), cbshape_convention='native'):
     from .chebyshev import extract_chebyshev, chebyshev_value, chebyshev_integral
     from .optimized_scalars import (HGG_CLASSES, extract_hgg, hgg_value,
                                     extract_cheap_product, cheap_product_value)

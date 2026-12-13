@@ -70,6 +70,9 @@ def test_fixed_shared_categories_native_nll_and_gradient(indices):
         np.testing.assert_allclose(evaluate_model_numpy(model,theta),value,atol=1e-10,rtol=0.)
         if i<5:
             np.testing.assert_allclose(gradient,finite_difference(native,theta,np.full(len(theta),2e-4)),atol=2e-8,rtol=1e-4)
+    # Listed in discreteParams (the card's discrete lines), the indices are profiled: shared shapes are refused.
+    order=root.RooArgSet('discreteParams');order.add(w.cat('index_a'));order.add(w.cat('index_b'))
+    getattr(w,'import')(order,'discreteParams')
     with pytest.raises(UnsupportedModelError,match='shared between categories'):
         from_workspace(w,data='toy_asimov',discrete_policy='profile')
     assert tuple(w.cat('index_'+label).getIndex() for label in ('a','b'))==indices

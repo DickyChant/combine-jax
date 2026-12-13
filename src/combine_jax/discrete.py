@@ -10,7 +10,8 @@ def extract_category(root):
                 "states": tuple((str(t.first), int(t.second)) for t in root)}
 
 
-def extract_multipdf(root, *, profile=False):
+def extract_multipdf(root, *, profile=frozenset()):
+    """profile: the categories Combine profiles, those of the workspace set discreteParams (Combine.cc)."""
     index = int(root.getCurrentIndex())
     count = int(root.getNumPdfs())
     if not 0 <= index < count:
@@ -26,7 +27,7 @@ def extract_multipdf(root, *, profile=False):
              "alternatives": tuple(str(root.getPdf(i).GetName()) for i in range(count)),
              "correction": correction}
     category_node = root.indexCategory().arg()
-    if profile and not category_node.isConstant():
+    if category in profile and not category_node.isConstant():
         corrections = []
         try:
             for choice in range(count):

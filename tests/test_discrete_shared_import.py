@@ -18,10 +18,12 @@ def registered_fixture():
     return root,w,held
 
 
-def test_shared_import_requires_registered_native_order():
+def test_shared_import_without_discreteParams_profiles_nothing():
+    # Combine profiles only the indices in discreteParams: without the set every stored choice stays.
     root=load_caching_nll();w,held=fixture(root,(0,0))
-    with pytest.raises(ValueError,match='order is missing'):
-        from_workspace(w,data='toy_asimov',discrete_policy='profile',discrete_profile_mode='native_batched')
+    model=from_workspace(w,data='toy_asimov',discrete_policy='profile',discrete_profile_mode='native_batched')
+    assert 'discrete_profile' not in model.metadata
+    assert not any(c.get('profiled') for c in model.metadata['provenance']['discrete_choices'].values())
 
 
 def test_native_shared_maps_and_likelihoods_for_all_choices():

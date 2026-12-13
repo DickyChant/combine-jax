@@ -240,6 +240,13 @@ def evaluate_model_numpy(model,theta):
     return np.sum(constraints)+np.sum(channels)+template_sum+model.arrays['offset']
 
 
+def profiled_categories(workspace):
+    """The RooMultiPdf indices Combine profiles: the categories in the workspace set discreteParams, which
+    text2workspace fills from the card's discrete lines (Combine.cc). The others keep their stored index."""
+    registered=workspace.genobj('discreteParams')
+    return frozenset(str(c.GetName()) for c in registered) if registered else frozenset()
+
+
 def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',analysis=None,dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
     """Complete supported workspace+card import; other shapes fail by name.
 
@@ -289,8 +296,8 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
                                       parameter_names=[str(v.GetName()) for v in workspace.allVars()])
     from ..translators import default_registry
     exported=oracle_export(workspace,data=data,analytic_barlow_beeston=analytic_barlow_beeston,
-        registry=default_registry(template_convention=template_convention,profile_multipdf=discrete_policy=='profile',
-            cbshape_convention=cbshape_convention),validate_initial=False,profile_bounds_policy=profile_bounds_policy)
+        registry=default_registry(template_convention=template_convention,profile_multipdf=profiled_categories(workspace)
+            if discrete_policy=='profile' else frozenset(),cbshape_convention=cbshape_convention),validate_initial=False,profile_bounds_policy=profile_bounds_policy)
     if card is not None and set(card.bins) != {c.name for c in exported.channels}:
         raise ValueError('Datacard/workspace channel sets differ')
     nodes={n:(v.class_name,v.inputs,dict(v.attrs)) for n,v in exported.nodes.items()}
@@ -349,9 +356,8 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
         if discrete_profile_mode=='native_batched':
             registered=workspace.genobj('discreteParams')
             categories=model.metadata['components'].get('binned',{}).get('discrete_categories',[])
+            # Every profiled category is in discreteParams (profiled_categories).
             required={c['name'] for c in categories}
-            if required and not registered:
-                raise ValueError('Native discrete order is missing from workspace discreteParams')
             native_order=[str(c.GetName()) for c in registered if str(c.GetName()) in required] if registered else []
         model=attach_discrete_profile(model,nodes,rows,scalars,
             constraint_names=exported.constraints,compact_data=compact_shape_data,
