@@ -12,7 +12,7 @@ from ..graph import UnsupportedModelError
 
 FAST_BERNSTEIN_CLASSES=frozenset(f'RooBernsteinFast<{degree}>' for degree in range(1,8))
 ANALYTIC_CLASSES=FAST_BERNSTEIN_CLASSES|frozenset(('RooGaussian','RooExponential','RooPower','RooDoubleCB','RooDoubleCBFast','RooErfExpPdf','RooBernstein','RooChebychev','RooPolynomial','RooSumTwoExpPdf','RooCBShape','RooLandau'))
-ARITIES={'gaussian':2,'exponential':1,'power':1,'doublecb':7,'doublecbfast':6,'erfexp':3,'sumtwoexp':4,'cbshape630':4,'cbshape640':4,'landau':2}
+ARITIES={'gaussian':2,'exponential':1,'power':1,'doublecb':7,'doublecbfast':6,'erfexp':3,'sumtwoexp':4,'cbshape630':4,'cbshape636':4,'cbshape640':4,'landau':2}
 ANALYTIC_OPERATIONS=frozenset(f'analytic_{kind}_{mode}' for kind in (*ARITIES,'bernstein','fastbernstein','chebychev','polynomial') for mode in ('value','integral'))
 GRID_ANALYTIC_OPERATIONS=frozenset(op.replace('analytic_','gridanalytic_',1) for op in ANALYTIC_OPERATIONS)
 
@@ -103,7 +103,7 @@ def pack_analytic_query(name,node,mode,axes,coordinates,nodes,lookup,depends,row
     elif cls=='RooSumTwoExpPdf':
         names=(*a['fields'][1:4],a['fields'][4] if a['offset'] else None);kind='sumtwoexp'
     elif cls=='RooCBShape':
-        if a['convention'] not in ('root630','root640'):raise UnsupportedModelError(f'{name}: unknown CBShape convention')
+        if a['convention'] not in ('root630','root636','root640'):raise UnsupportedModelError(f'{name}: unknown CBShape convention')
         names=inputs[1:];kind='cbshape'+a['convention'].removeprefix('root')
     elif cls in ('RooGaussian','RooExponential'):
         other=inputs[1] if axis==inputs[0] else inputs[0]
@@ -188,10 +188,10 @@ def analytic_operation(op,scalars,b,xp=np,parameters=None):
         from ..twoexp_math import value
         if mode=='value':return value(x,*p[:3],p[3]+b['default_mean'][:,None],low,high,xp)
         result=xp.ones_like(x)
-    elif kind in ('cbshape630','cbshape640'):
+    elif kind in ('cbshape630','cbshape636','cbshape640'):
         from ..cbshape_math import value,integral
         if mode=='value':return value(x,*p,xp,legacy=kind=='cbshape630')
-        result=integral(low,high,*p,xp,erf,legacy=kind=='cbshape630')
+        result=integral(low,high,*p,xp,erf,legacy=kind=='cbshape630',second_order=kind!='cbshape636')
     elif kind=='landau':
         from ..landau_math import value,integral
         if mode=='value':return value(x,*p,xp)
