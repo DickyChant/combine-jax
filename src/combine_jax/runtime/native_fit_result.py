@@ -3,7 +3,8 @@
 Runs in the native stack (CMSSW Python 3.9 compatible), after the fit. Like Combine's
 ``MultiDimFit --saveFitResult``, the file multidimfit<name>.root holds RooFitResult ``fit_mdf``:
 the floating parameters at the combine-jax global minimum with their Hesse errors and covariance,
-the parameters held constant, the minimum NLL, the EDM and the covariance quality. Readers of
+the constant parameters and RooCategory indices of the NLL, the minimum NLL, the EDM and the
+covariance quality. Readers of
 Combine's fit result (e.g. CWS PullsAndImpacts --method hesse) take it unchanged.
 """
 import hashlib
@@ -45,8 +46,9 @@ def fit_result(R, generation, summary, matrices, output):
         raise OSError(generation['workspace'])
     keep = []
     # Combine fits the optimizeBounds nuisances without their ranges (FitterAlgoBase.cc:700-711) and saves
-    # them so in fit_mdf: their values may lie outside the stored range.
-    unbounded = set(generation['optimized_nuisance_bounds'])
+    # them so in fit_mdf: their values may lie outside the stored range. Frozen parameters have left the
+    # nuisances by then (Combine.cc:693-697) and keep theirs.
+    unbounded = set(generation['optimized_nuisance_bounds'])-set(generation['frozen_parameters'])
 
     def clone(variable, name, value=None):
         copy = variable.clone(name)
@@ -75,6 +77,32 @@ def fit_result(R, generation, summary, matrices, output):
                 held = clone(variable, str(name), value)
                 held.setConstant(True)
                 constant.add(held)
+        # The rest of RooMinimizer's constant list (CascadeMinimizer.cc:56-73): the NLL's constant RooRealVars
+        # and its RooCategories, constant while the minimizer is made. The NLL's parameters are its channels'
+        # and constraints', not RooSimultaneousOpt's channel masks (CachingNLL.cc:565-566, 936).
+        pdf = ws.obj('ModelConfig').GetPdf()
+        parameters = pdf.getParameters(ws.data(generation['dataset']['name']))
+        if pdf.InheritsFrom('RooSimultaneousOpt'):
+            parameters.remove(pdf.channelMasks())
+        chosen = dict(zip(matrices['category_names'].tolist(), matrices['category_indices'].tolist()))
+        listed = set(names) | {held.GetName() for held in constant}
+        for parameter in parameters:
+            name = parameter.GetName()
+            if name in listed:
+                continue
+            if parameter.InheritsFrom('RooCategory'):
+                held = parameter.clone(name)
+                keep.append(held)
+                if name in chosen:
+                    index = chosen.pop(name)
+                    held.setIndex(index)
+                    if held.getIndex() != index:
+                        raise ValueError('Invalid chosen index for '+name)
+                constant.add(held)
+            elif parameter.InheritsFrom('RooRealVar') and parameter.isConstant():
+                constant.add(clone(parameter, name))
+        if chosen:
+            raise ValueError('Profiled categories not in the likelihood: '+', '.join(chosen))
         # As RooMinimizer::save: covariance, correlations (zero for a parameter without variance, as after
         # a failed Hesse) and global correlations.
         scale = np.outer(np.sqrt(np.diag(covariance)), np.sqrt(np.diag(covariance)))
@@ -105,6 +133,7 @@ def fit_result(R, generation, summary, matrices, output):
         saved = check.Get(NAME)
         final = saved.floatParsFinal()
         if ([p.GetName() for p in final] != names or [p.getVal() for p in final] != [float(v) for v in values]
+                or [p.GetName() for p in saved.constPars()] != [p.GetName() for p in constant]
                 or saved.covQual() != int(summary['covariance_quality']) or saved.status() != int(summary['status'])):
             raise RuntimeError('Fitted values differ on reopen')
         stored = np.frombuffer(saved.covarianceMatrix().GetMatrixArray(), dtype=np.float64, count=covariance.size)

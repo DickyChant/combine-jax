@@ -70,7 +70,8 @@ def save_fit_result(driver, path):
 
     The floating parameters are those of the global Hessian: with profiled RooMultiPdf indices, the
     parameters of the chosen alternatives. The model's other parameters, such as the shape parameters
-    of the alternatives not chosen (flat at the global fit), are constant parameters. The covariance,
+    of the alternatives not chosen (flat at the global fit), are constant parameters, with the chosen
+    RooMultiPdf indices (``category_names``, ``category_indices``). The covariance,
     its quality and the global correlations are ``minuit_hesse``'s; a Hessian that is no covariance
     gives a lower quality and never stops the run, as Combine writes fit_mdf after a failed Hesse.
     """
@@ -91,7 +92,9 @@ def save_fit_result(driver, path):
         edm = record.get('corrected_estimated_edm', float('nan'))
     np.savez(path, names=np.array([driver.names[i] for i in active]), values=point[active], covariance=covariance,
              global_correlations=correlations,
-             constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant])
+             constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant],
+             category_names=np.array(driver.categories, dtype=str),
+             category_indices=np.asarray(jax.device_get(driver.global_indices) if driver.categories else [], dtype=int))
     return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)),
                 covariance_quality=quality, status=0 if quality else HESSE_FAILED_STATUS,
                 nll=float(driver.global_value), edm=float(edm),

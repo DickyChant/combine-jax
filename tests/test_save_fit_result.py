@@ -41,7 +41,9 @@ def read_fit_mdf(R, path):
                    ranges={p.GetName(): (p.getMin(), p.getMax()) for p in final},
                    covariance=matrix(saved.covarianceMatrix()), correlation=matrix(saved.correlationMatrix()),
                    global_correlations=np.array([saved.globalCorr(p) for p in final]),
-                   quality=saved.covQual(), status=saved.status())
+                   quality=saved.covQual(), status=saved.status(),
+                   constant={p.GetName(): p.getIndex() if p.InheritsFrom('RooCategory') else
+                             (p.getVal(), p.getMin(), p.getMax()) for p in saved.constPars()})
     handle.Close()
     return content
 
@@ -53,19 +55,39 @@ def combine_fit_mdf(R, tmp_path, workspace, *options):
     return read_fit_mdf(R, tmp_path/'multidimfitReference.root')
 
 
-def stand_in(path, names, values, covariance, constant_names=(), constant_values=(), *, quality=3, status=0):
-    """Fit-stage matrices and summary written by hand."""
+def stand_in(path, names, values, covariance, constant_names=(), constant_values=(), *, quality=3, status=0,
+             categories=()):
+    """Fit-stage matrices and summary written by hand; ``categories``: (name, chosen index) pairs."""
     np.savez(path, names=np.array(names), values=np.array(values, dtype=float), covariance=np.array(covariance),
              global_correlations=np.zeros(len(names)), constant_names=np.array(constant_names, dtype=str),
-             constant_values=np.array(constant_values, dtype=float))
+             constant_values=np.array(constant_values, dtype=float),
+             category_names=np.array([c for c, _ in categories], dtype=str),
+             category_indices=np.array([i for _, i in categories], dtype=int))
     return dict(npz=str(path), npz_sha256=digest(path), covariance_quality=quality, status=status, nll=0., edm=0.)
 
 
-def fit_mdf_and_combine(R, tmp_path, source, model, optimized):
+def native_generation(R, source, tmp_path, optimized, frozen=()):
+    """The native stage's generation record: optimizeBounds nuisances listed, frozen parameters constant."""
+    generation = dict(generated(R, source, tmp_path), optimized_nuisance_bounds=optimized,
+                      frozen_parameters=sorted(frozen))
+    if frozen:
+        handle = R.TFile.Open(generation['workspace'])
+        ws = handle.Get('w')
+        for name in frozen:
+            ws.var(name).setConstant(True)
+        path = tmp_path/'frozen.root'
+        ws.writeToFile(str(path))
+        handle.Close()
+        generation.update(workspace=str(path), workspace_sha256=digest(path))
+    return generation
+
+
+def fit_mdf_and_combine(R, tmp_path, source, model, optimized, frozen=()):
     """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset."""
     from combine_jax.tensor.multidim_profile import MultiDimProfiler
-    generation = dict(generated(R, source, tmp_path), optimized_nuisance_bounds=optimized)
-    reference = combine_fit_mdf(R, tmp_path, generation['workspace'])
+    generation = native_generation(R, source, tmp_path, optimized, frozen)
+    reference = combine_fit_mdf(R, tmp_path, str(tmp_path/'generated.root'),
+                                *(('--freezeParameters', ','.join(frozen)) if frozen else ()))
     driver = MultiDimProfiler(model, conditional_parameters=[])
     driver.global_minimum()
     summary = save_fit_result(driver, tmp_path/'fit_result.npz')
@@ -75,18 +97,19 @@ def fit_mdf_and_combine(R, tmp_path, source, model, optimized):
     return summary, read_fit_mdf(R, tmp_path/'multidimfitJax.root'), reference
 
 
-def assert_as_combine(ours, reference):
+def assert_as_combine(ours, reference, tolerance=5e-3):
     """The floating parameters, their ranges, covariance quality and status of Combine's fit_mdf; the values
     within 0.02 of each error; Minuit's HESSE (finite differences, at its own stopping point) against the
-    exact Hessian, each element within 5e-3 of its error scale sqrt(V_ii V_jj)."""
+    exact Hessian, each element within ``tolerance`` of its error scale sqrt(V_ii V_jj)."""
     assert sorted(ours['names']) == sorted(reference['names']) and ours['ranges'] == reference['ranges']
+    assert {n: c for n, c in ours['constant'].items() if n in reference['constant']} == reference['constant']
     assert (ours['quality'], ours['status']) == (reference['quality'], reference['status'])
     order = [ours['names'].index(n) for n in reference['names']]
     assert np.all(np.abs(ours['values'][order]-reference['values']) < .02*reference['errors'])
     scale = np.outer(reference['errors'], reference['errors'])
-    assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < 5e-3
-    np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=5e-3)
-    np.testing.assert_allclose(ours['global_correlations'][order], reference['global_correlations'], atol=5e-3)
+    assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < tolerance
+    np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=tolerance)
+    np.testing.assert_allclose(ours['global_correlations'][order], reference['global_correlations'], atol=tolerance)
     np.testing.assert_allclose(ours['errors'], np.sqrt(np.diag(ours['covariance'])), rtol=1e-12)
 
 
@@ -99,6 +122,23 @@ def test_fit_mdf_matches_combine(counting_path, tmp_path):
     # Quality 3; the optimizeBounds nuisances without a range, r with its own, as in Combine's.
     assert summary['covariance_quality'] == 3
     assert_as_combine(ours, reference)
+    # The constant parameters of the NLL: the global observables.
+    assert ours['constant'] == reference['constant'] and set(reference['constant']) == {'lumi_In', 'bkg_In'}
+
+
+def test_fit_mdf_lists_a_frozen_parameter_as_combine(counting_path, tmp_path):
+    from combine_jax.tensor.model import from_workspace
+    R = load_root()
+    with open_workspace(counting_path) as workspace:
+        workspace.var('lumi').setConstant(True)
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+    # --freezeParameters lumi: constant at its value, with its stored range (it is no longer a nuisance
+    # when Combine removes the optimizeBounds ranges).
+    _, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED, frozen=['lumi'])
+    assert sorted(ours['names']) == ['bkg', 'r']
+    # Both fits stop within Migrad's EDM tolerance, 0.01 of an error apart: their Hessians differ by 7e-3.
+    assert_as_combine(ours, reference, tolerance=1e-2)
+    assert ours['constant'] == reference['constant'] and reference['constant']['lumi'] == (0., -7., 7.)
 
 
 def test_discrete_fit_mdf_floats_the_chosen_alternative(multipdf_path, tmp_path):  # noqa: F811
@@ -109,8 +149,32 @@ def test_discrete_fit_mdf_floats_the_chosen_alternative(multipdf_path, tmp_path)
     # Both choose the exponential (index 0): multi_slope floats; the Bernstein's flat coefficients do not.
     assert sorted(ours['names']) == ['background_norm', 'lumi', 'multi_slope', 'r']
     assert_as_combine(ours, reference)
+    # Combine's constant parameters, the chosen index included, and no channel masks; the coefficients of
+    # the alternative not chosen are constant here, where Combine lists them only if it started there.
+    assert set(reference['constant']) == {'lumi_In', 'background_norm_In', 'pdf_index'}
+    assert reference['constant']['pdf_index'] == 0
+    assert set(ours['constant']) == set(reference['constant']) | {'multi_c1', 'multi_c2'}
     with np.load(summary['npz']) as matrices:
         assert sorted(matrices['constant_names']) == ['multi_c1', 'multi_c2']
+        assert list(matrices['category_names']) == ['pdf_index'] and list(matrices['category_indices']) == [0]
+
+
+def test_fit_mdf_writes_the_chosen_index(multipdf_path, tmp_path):  # noqa: F811
+    R = load_root()
+    generation = native_generation(R, multipdf_path, tmp_path, ['background_norm', 'lumi'])
+    path = tmp_path/'fit_result.npz'
+    # Stored index 0, chosen 1: the Bernstein's coefficients float, the slope is constant.
+    summary = stand_in(path, ['r', 'multi_c1', 'multi_c2'], [1., 1.1, .9], np.diag([.04, .01, .01]),
+                       ['multi_slope'], [-.02], categories=[('pdf_index', 1)])
+    with np.load(path) as matrices:
+        fit_result(R, generation, summary, matrices, tmp_path/'a.root')
+    saved = read_fit_mdf(R, tmp_path/'a.root')
+    assert saved['constant']['pdf_index'] == 1 and saved['constant']['multi_slope'][0] == -.02
+    assert not any(name.startswith('mask_') for name in saved['constant'])
+    summary = stand_in(path, ['r'], [1.], [[.04]], categories=[('other_index', 0)])
+    with np.load(path) as matrices:
+        with pytest.raises(ValueError, match='not in the likelihood: other_index'):
+            fit_result(R, generation, summary, matrices, tmp_path/'b.root')
 
 
 def test_minuit_hesse_is_minuits_on_the_exact_hessian():
@@ -146,6 +210,7 @@ class SaddleDriver:
         self.global_hessian = hessian if hessian is None else dict(active=np.array([0, 1]), hessian=np.array(hessian))
         self.records = [dict(kind='global', hessian_edm=1e-7)]
         self.curvature_record = dict(covariance_status='nonpositive_curvature')
+        self.categories, self.global_indices = [], None
 
     def global_covariance(self):
         raise RuntimeError('Global Hessian is not a valid covariance: nonpositive_curvature')
@@ -162,7 +227,7 @@ def test_a_hessian_that_is_no_covariance_gives_minuits_quality(counting_path, tm
     summary = save_fit_result(SaddleDriver([[-1., 0.], [0., 1.]]), tmp_path/'failed.npz')
     assert (summary['covariance_quality'], summary['status']) == (0, HESSE_FAILED_STATUS)
     R = load_root()
-    generation = dict(generated(R, counting_path, tmp_path), optimized_nuisance_bounds=OPTIMIZED)
+    generation = native_generation(R, counting_path, tmp_path, OPTIMIZED)
     with np.load(summary['npz']) as matrices:
         assert not np.any(matrices['covariance'])
         assert fit_result(R, generation, summary, matrices, tmp_path/'failed.root')['reopen_verified']
@@ -176,7 +241,7 @@ def test_a_hessian_that_is_no_covariance_gives_minuits_quality(counting_path, tm
 
 def test_fit_mdf_refuses_changed_inputs(counting_path, tmp_path):
     R = load_root()
-    generation = dict(generated(R, counting_path, tmp_path), optimized_nuisance_bounds=OPTIMIZED)
+    generation = native_generation(R, counting_path, tmp_path, OPTIMIZED)
     path = tmp_path/'fit_result.npz'
     summary = stand_in(path, ['r'], [1.], [[.04]])
     with np.load(path) as matrices:
@@ -197,7 +262,7 @@ def test_fit_mdf_refuses_changed_inputs(counting_path, tmp_path):
 
 def test_fit_mdf_holds_an_optimize_bounds_nuisance_outside_its_stored_range(counting_path, tmp_path):
     R = load_root()
-    generation = dict(generated(R, counting_path, tmp_path), optimized_nuisance_bounds=OPTIMIZED)
+    generation = native_generation(R, counting_path, tmp_path, OPTIMIZED)
     path = tmp_path/'fit_result.npz'
     # lumi, stored in [-7, 7], fitted without that range at 7.5, as Combine fits it.
     names, values = ['r', 'lumi', 'bkg'], [1.25, 7.5, -.5]
