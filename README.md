@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
+| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`) |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
@@ -35,7 +35,7 @@ their value and are not profiled), `--freezeNuisanceGroups`, `--freezeWithAttrib
 `--saveSpecifiedNuis` and `--saveSpecifiedIndex` (grid and none: the nuisances, or `all`, and the
 RooCategory indices at each point's fit), `--expectSignal` (with `-t -1`, the Asimov at r = X; on
 AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine),
-`--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
+`--saveWorkspace`, `--saveFitResult` (none and singles, see [below](#multidimfit)), `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
 `--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
@@ -304,6 +304,23 @@ times (default 3). This departs from Combine, which writes such points with a ne
 (`below_global_minimum`). Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
 map.
+
+`--saveFitResult` writes the global fit as `fit_mdf` in `multidimfit<name>.root` beside the
+output, for `--algo none` and `singles`, as Combine (MultiDimFit.cc:306-308); with the other
+algorithms the option is accepted and writes nothing. The covariance is Minuit2's Hesse applied
+to the exact (automatic-differentiation) Hessian at the global minimum, where Combine's Hesse
+takes finite differences: quality 3; 2 when Minuit's positive-definite fix (MnPosDef) changed
+the matrix; 0, with zero covariance and status 302, when a second derivative is not positive,
+as Combine writes a failed Hesse. The run is kept in every case. `constPars` holds the
+likelihood's constant parameters, frozen parameters and fixed POIs with their stored ranges,
+and the RooMultiPdf indices at the chosen values; the nuisances fitted without their ranges
+(`optimizeBounds`) have none, as in Combine's. The initial values are the fitted ones and the
+minimum NLL is 0, as in Combine's, whose Hesse step reruns Migrad at the best fit and offsets
+the NLL there. With `singles`, the POI carries Minos's asymmetric errors and the `err68`
+range. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives
+not chosen are written as constant parameters; Combine lists those of the alternative it
+started from as floating (its Hesse then fails after an index switch) and the chosen
+alternative's nowhere.
 
 `--impact-method` (non-native) chooses how `impact`, `batch-impacts` and `singles`
 find each parameter's interval; the output files are the same for all three. The
