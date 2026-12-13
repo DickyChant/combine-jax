@@ -4,8 +4,8 @@ Runs in the native stack (CMSSW Python 3.9 compatible), after the fit. Like Comb
 ``MultiDimFit --saveFitResult``, the file multidimfit<name>.root holds RooFitResult ``fit_mdf``:
 the floating parameters at the combine-jax global minimum with their Hesse errors and covariance,
 the constant parameters and RooCategory indices of the NLL, the minimum NLL, the EDM and the
-covariance quality. Readers of
-Combine's fit result (e.g. CWS PullsAndImpacts --method hesse) take it unchanged.
+covariance quality. Readers of Combine's fit result (e.g. CWS PullsAndImpacts --method hesse) take
+it unchanged.
 """
 import hashlib
 import json
@@ -61,7 +61,7 @@ def fit_result(R, generation, summary, matrices, output):
         return copy
     try:
         ws = source.Get('w')
-        floating, constant, initial = R.RooArgList(), R.RooArgList(), R.RooArgList()
+        floating, constant = R.RooArgList(), R.RooArgList()
         for name, value, error in zip(names, values, np.sqrt(np.diag(covariance))):
             variable = ws.var(name)
             if not variable:
@@ -69,7 +69,6 @@ def fit_result(R, generation, summary, matrices, output):
             final = clone(variable, name, value)
             final.setConstant(False)
             final.setError(float(error))
-            initial.add(clone(variable, name))
             floating.add(final)
         for name, value in zip(matrices['constant_names'], matrices['constant_values']):
             variable = ws.var(str(name))
@@ -109,7 +108,9 @@ def fit_result(R, generation, summary, matrices, output):
         correlation = np.divide(covariance, scale, out=np.zeros_like(covariance), where=scale > 0)
         result = R.RooFitResult(NAME, NAME)
         result.setConstParList(constant)
-        result.setInitParList(initial)
+        # Combine remakes its minimizer at the best fit before Hesse (CascadeMinimizer.cc:311-318): the initial
+        # values are the fitted ones (with Migrad's errors there, the Hesse errors here).
+        result.setInitParList(floating)
         result.setFinalParList(floating)
         for name, (low, high) in summary['minos'].items():
             # Combine sets them on its fit result's POI after Minos or the --robustFit search
@@ -123,7 +124,9 @@ def fit_result(R, generation, summary, matrices, output):
                               R.TMatrixDSym(len(names), np.ascontiguousarray(correlation).ravel()),
                               R.TMatrixDSym(len(names), np.ascontiguousarray(covariance).ravel()))
         result.setCovQual(int(summary['covariance_quality']))
-        result.setMinNLL(float(summary['nll']))
+        # Combine's NLL is offset to zero at the best fit before Hesse (CascadeMinimizer.cc:324-329): its
+        # fit_mdf holds a minimum NLL of 0 up to rounding. The summary keeps combine-jax's NLL.
+        result.setMinNLL(0.)
         result.setEDM(float(summary['edm']))
         result.setStatus(int(summary['status']))
         target = R.TFile.Open(str(output), 'CREATE')

@@ -41,6 +41,8 @@ def read_fit_mdf(R, path):
     def matrix(m):
         return np.array([[m[i][j] for j in range(len(names))] for i in range(len(names))])
     content = dict(names=names, values=np.array([p.getVal() for p in final]),
+                   initial=np.array([saved.floatParsInit().find(n).getVal() for n in names]),
+                   min_nll=saved.minNll(), edm=saved.edm(),
                    errors=np.array([p.getError() for p in final]),
                    ranges={p.GetName(): (p.getMin(), p.getMax()) for p in final},
                    covariance=matrix(saved.covarianceMatrix()), correlation=matrix(saved.correlationMatrix()),
@@ -126,6 +128,12 @@ def assert_as_combine(ours, reference, tolerance=5e-3):
     assert (ours['quality'], ours['status']) == (reference['quality'], reference['status'])
     order = [ours['names'].index(n) for n in reference['names']]
     assert np.all(np.abs(ours['values'][order]-reference['values']) < .02*reference['errors'])
+    # Combine's minimizer is remade at the best fit before Hesse: its initial values are the fitted ones.
+    np.testing.assert_array_equal(ours['initial'], ours['values'])
+    assert np.all(np.abs(ours['initial'][order]-reference['initial']) < .02*reference['errors'])
+    # Its NLL is offset to zero there: minNll 0. Both EDMs below Migrad's 0.002 x tolerance 0.1 x up 0.5.
+    assert ours['min_nll'] == 0. and abs(reference['min_nll']) < 1e-6
+    assert 0 <= ours['edm'] < 1e-4 and 0 <= reference['edm'] < 1e-4
     scale = np.outer(reference['errors'], reference['errors'])
     assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < tolerance
     np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=tolerance)
