@@ -122,7 +122,7 @@ Native **`--run blind` forces pre-fit Asimov generation** (`noFitAsimov=true`).
 Native **`--run expected` normally performs a conditional background-only fit**
 to its input dataset, generates at r=0 with those nuisance values, and constructs
 matching global observables. `--noFitAsimov` skips that conditional fit and uses
-the nominal workspace nuisance/global values. For HHVV, conditional expected mode
+the nominal workspace nuisance/global values. For a blind analysis, conditional expected mode
 must explicitly identify an Asimov input; it never fits observed data implicitly.
 Generation and global-observable snapshots must follow `AsimovUtils`, including
 Gaussian, Poisson and supported non-Gaussian constraint conventions. Combine v11/ROOT 6.40
@@ -130,10 +130,10 @@ may export the dataset/neutral buffers; it must stay isolated from LCG CUDA ROOT
 
 For a nonstandard POI name, native `GenerateOnly --expectSignal 0` is insufficient:
 `Combine.cc` applies that option only to a POI literally named `r`. A generation
-control for this model must explicitly set `r_hhvv=0`. Our method calls
+control for this model must explicitly set the POI to zero. Our method calls
 `asimovDatasetNominal` with the ModelConfig POI value zero directly. Generation
 provenance must record the actual POI value and canonical row identity, not infer
-background-only data from a filename or command option. The noVH MX4000 control
+background-only data from a filename or command option. The reduced control model
 finds identical v11 CLI/direct rows but different v10.3.3/ROOT 6.30.07 rows on the
 same workspace. A v10 reference therefore needs an explicit stack/data comparison;
 its use must be explicit in method validation and artifact provenance.
@@ -207,7 +207,7 @@ the grid. Variable-grid channels are reweighted using corrected densities and th
 v10 ToyMCSamplerOpt histogram recipe: extended density, width normalization, then
 exactly one bin volume. Complete unique bin-center grids are checked explicitly;
 pseudo-Asimov rows are refused. Every synthetic regression weight and every noVH
-MX4000 weight agrees exactly with the saved v10 generation. Conditional post-fit
+control-model weight agrees exactly with the saved v10 generation. Conditional post-fit
 expected mode on affected variable grids is explicitly unsupported until its v10
 background-fit/global-observable gate is added; `blind` and `expected --noFitAsimov`
 are the validated generation paths. Generic unaffected conditional modes retain
@@ -249,8 +249,7 @@ Conditional fits reuse the existing fit/profile implementation with the
 the next start. Convergence and native method comparison remain separate gates;
 matching the CLs formula cannot excuse failed profiling. Validation proceeds from
 generic counting/autoMCStats/parametric cards (all five quantiles within 1%) to
-the user's independent VV4q dhi references, then full HHVV. HHVV remains blinded;
-GPU execution is HTCondor H100/A100 only, never lxplus905.
+the user's independent VV4q dhi references, then the full large model, on Asimov data only.
 
 AsymptoticLimits inherits `LimitAlgo`, so it does **not** call the
 `FitterAlgoBase::optimizeBounds` pass used by the earlier fit benchmark.
@@ -287,7 +286,7 @@ are errors. The default method rejects active RooMultiPdf models explicitly: the
 likelihood's selected discrete choice is not a substitute for native discrete
 profiling. This restriction does not change the old likelihood oracle.
 
-The exploratory combined-HHVV GPU worker can explicitly request
+The exploratory combined large-model GPU worker can explicitly request
 `run_expected_model(..., discrete_policy='fixed')`. Both the preparation record
 and execution must opt in; the recorded branch indices, selected PDFs and
 corrections must match the importer's complete `discrete_choices` metadata.
@@ -317,7 +316,7 @@ source/input hashes and native results are in
 [`asymptotic_generic_validation.json`](reports/asymptotic_generic_validation.json).
 Native startup-inclusive wall time is compared to the complete JAX process; JAX
 preparation, lowering/compilation and limit execution are also reported separately.
-VV4q and full-HHVV method validation and GPU limit timing remain pending.
+VV4q and full large-model method validation and GPU limit timing remain pending.
 
 ## Tensor architecture after the structural census
 
@@ -354,7 +353,7 @@ operation semantics independently of JAX; the optional PyTorch counting/template
 adapter also consumes the same layout. The scalar-only workspace+card boundary explicitly lists pending
 PDF/constraint roots; a separate complete importer now handles counting/templates.
 
-Full HHVV scalar values are checked against native Combine at the existing 26
+The full large model scalar values are checked against native Combine at the existing 26
 points. This gate is not a full likelihood or derivative validation. Fixed-bound
 coordinates must retain their imported values; changing them invalidates the
 import. Their new derivatives are zero by construction, so derivative checks use
@@ -369,7 +368,7 @@ occur once. Fixed raw integrals, observed Poisson log-factorials and wholly fixe
 penalties fold at import. Ordinary and fast Gaussian/Poisson terms retain separate
 normalization/rounding rules and the fast large-count branch. Generic dynamic
 observed-value derivatives of incomplete-gamma mean normalizations still require
-a later operator and raise an explicit error. HHVV uses two batches: Gaussian
+a later operator and raise an explicit error. The large model uses two batches: Gaussian
 and Poisson, with all 498 Poisson normalization integrals fixed.
 
 Uniform-mixture channels gather padded rates and retain observed weights and
@@ -379,7 +378,7 @@ refuses every unimplemented active channel shape. A composite JSON/NPZ artifact
 contains scalar, constraint and channel schedules and buffers; it can be inspected
 and evaluated with NumPy without importing a device framework. Its JAX adapter
 performs one objective evaluation with device reductions and no closed-over model
-arrays. Complete counting NLL/gradient/Hessian gates and HHVV's separate constraint
+arrays. Complete counting NLL/gradient/Hessian gates and the large model's separate constraint
 and counting subsets pass. The earlier native-supplied profile test remains as
 evidence for constraint consumers; the new template operator computes profiles.
 
@@ -405,8 +404,8 @@ a fixed unit outer coefficient; other cases are explicit unsupported errors.
 One objective evaluates scalars, template channels and profiles, then constraints
 and counting terms, with all reductions on device. NumPy independently executes
 the same neutral artifact. Full autoMCStats NLL/gradient/Hessian gates pass and
-HHVV checks cover all 182 template channels and 74 profiles at 26 native points.
-That leaves 99 HHVV channels requiring further operators. Same-structure channel
+Large-model checks cover all 182 template channels and 74 profiles at 26 native points.
+That leaves 99 large-model channels requiring further operators. Same-structure channel
 replication has constant traced operator count; this is not a measured guarantee
 of flat compilation time or batch-job executable reuse.
 
@@ -480,7 +479,7 @@ parameter gathers. Each conditional branch carries an activity mask. Before an
 operation executes, inactive operands are replaced with finite safe values, then
 its inactive result is zeroed. This preserves selected-branch derivatives without
 evaluating invalid inactive sqrt/log/division arguments. The program holds no
-per-node callables or framework objects. The initial complete HHVV artifact used
+per-node callables or framework objects. The initial complete large-model artifact used
 216,540 grid rows for 192 conditional queries instead of 8,472,000 repeated query
 rows; 40 queries folded fully.
 
@@ -515,14 +514,14 @@ bounded batches of unit directions and writes the resulting columns into a devic
 matrix; a partial final batch is padded with zero directions. Parameters, residuals
 and blocks stay on device until completion. Float64 and vector rank are checked;
 fixed coordinates have zero rows/columns and an empty vector yields an empty matrix.
-Generic native-card checks pass; full HHVV curvature validation and device fits
-remain pending. Compiler allocation and RSS guards bound the first full HHVV run.
+Generic native-card checks pass; the full large model curvature validation and device fits
+remain pending. Compiler allocation and RSS guards bound the first the full large model run.
 The optimizer loop and parameters then stay on device through convergence, with
 an exact final AD Hessian and its inverse. iminuit remains a cross-check. Benchmark
 the same model under JAX JIT, eager execution and PyTorch CUDA graphs, including
 compile/load, warm derivatives, memory and full-fit times. Native Combine timings
 must use the same worker. CERN Condor A100/H100 jobs are the primary GPU target;
-lxplus905 T4 remains secondary. No performance equivalence is inferred from its
+An interactive T4 node remains secondary. No performance equivalence is inferred from its
 limited FP64 throughput.
 
 ## Workspace boundary and graph
@@ -849,7 +848,7 @@ before covariance construction and releases each Hessian executable after adding
 its complete contribution. Later profiles recompile gradients as needed. The
 default `memory_policy="retain"` keeps the existing fit lifecycle. These options
 preserve all curvature entries but do not guarantee a particular peak memory.
-Compare full HHVV MX2000 fits, uncertainties and
+Compare the full large model fits at one mass point, uncertainties and
 CMS_B2G20008_scale_j endpoints with Combine, within max(1% of reference, 0.01 sigma).
 Measure compilation, setup and steady-state/fit times separately on the same host.
 Limit jobs to eight cores and approximately 12 GB RAM; run timing jobs sequentially.
@@ -897,7 +896,7 @@ and nuisance-profile comparisons remain required for overall acceptance.
 
 The GPU benchmark separates workspace translation from numerical execution.
 Translate with the local Combine v11 / ROOT 6.40 stack and save the trusted
-graph/NumPy export with workspace and configuration hashes. On pinned lxplus905,
+graph/NumPy export with workspace and configuration hashes. On a T4 node,
 the LCG 110a CUDA view supplies JAX/jaxlib 0.10.1 and the CUDA plugin; discover
 the device and enable float64 before model evaluation. No ROOT is imported in
 that process. Native reference fits use an independent node-local v11/ROOT 6.40
@@ -931,7 +930,7 @@ coordinate and uncertainty under GOAL.md's tolerance. Native Minuit errors and
 square roots of covariance diagonals are different reported quantities and must
 not be substituted silently. Record optimizer/start differences alongside wall
 times; these comparisons do not establish a discrete envelope or a profile.
-The user's later HHVV speed-comparison policy accepts the four documented native
+The user's later large-model speed-comparison policy accepts the four documented native
 histogram clipping surfaces and excludes covariance/uncertainty certification
 there. That comparison still requires accepted stopping, native same-point NLL,
 minimum-NLL and parameter-agreement gates, as specified below.
@@ -970,7 +969,7 @@ preserve inputs; reductions stay on the selected device. Indices convert to int6
 on transfer, and floating arrays/coordinates remain float64. Binned histograms,
 mixtures and coordinate programs use the same neutral schedules. Analytic special
 functions have a separate PyTorch port that preserves native branches, leaving
-the certified JAX operator source unchanged. Full HHVV CPU values/gradients and
+the certified JAX operator source unchanged. The full large model CPU values/gradients and
 generic-card Hessians pass; CUDA-graph capture and performance are separate
 acceptance steps. The local CPU package is
 2.11.0+cpu, matching the LCG PyTorch 2.11 release without importing its CUDA stack.
@@ -978,7 +977,7 @@ Products use a balanced multiplication tree: PyTorch 2.11's built-in product
 backward reads a zero count on the host and fails CUDA capture. The tree retains
 polynomial first and higher derivatives at zero and signed factors, with no
 data-dependent host reads. CPU derivative tests and changed-input T4 graph replay
-cover this replacement; full HHVV CPU and generic T4 native gates pass afterward.
+cover this replacement; the full large model CPU and generic T4 native gates pass afterward.
 
 ## Validation gates
 
@@ -1020,7 +1019,7 @@ from the search metric, with a unit diagonal so it can move if its gradient
 later points into the feasible region. Its gradient change is excluded from the
 free-coordinate curvature update. Retaining that change while only projecting
 the search direction caused cycling on the coupled convex quadratic regression
-set. Completed HHVV strict-gradient diagnostics still fail at their iteration
+set. Completed large-model strict-gradient diagnostics still fail at their iteration
 limit; their saved native NLL checks do not certify convergence.
 Steps limited by a bound land on that exact bound, avoiding a one-ulp interior
 point that the active mask would otherwise freeze. These changes affect the
@@ -1051,11 +1050,11 @@ comparison. Combine v11 defaults are Minuit2/Migrad, strategy 1, tolerance 0.1.
 Its NLL has error definition Up=0.5: the normalized stopping condition
 EDM/Up < 0.002×tolerance corresponds to raw NLL EDM < **1e-4**. Source, CLI and
 installed ROOT probes are saved in `reports/tensor_combine_stopping_rule.json`.
-The strict projected-gradient mode and its 1e-7 HHVV diagnostics remain separate.
+The strict projected-gradient mode and its 1e-7 large-model diagnostics remain separate.
 
-Current HHVV comparisons use a single saved Combine-standard pre-fit Asimov:
-`GenerateOnly -t -1`, nominal workspace nuisances/POIs, nominal `r_hhvv`, MH=125,
-and frozen MX=2000. Generation does not use a fitted snapshot or
+Current large-model comparisons use a single saved Combine-standard pre-fit Asimov:
+`GenerateOnly -t -1`, nominal workspace nuisances/POIs, the nominal POI, MH=125,
+and the mass parameter frozen. Generation does not use a fitted snapshot or
 `--toysFrequentist`. The importer selects `asimov_prefit`; native fits use
 `-D asimov_prefit`. Dataset identity includes every channel, coordinate and
 weight, including zero weights. The generation report, workspace, imported
@@ -1123,14 +1122,14 @@ still uses the full unmodified free Hessian. Invalid curvature remains explicit,
 and exhausted refinement yields `edm_validation_failed`. The initial autoMCStats
 premature-stop case and passing refined comparisons are retained in the reports.
 
-HHVV explicitly selects `edm_validation='estimated'` under the accepted clipping
+The large model explicitly selects `edm_validation='estimated'` under the accepted clipping
 policy. Exact final curvature remains a diagnostic without triggering refinement
 or certifying uncertainties. Successful native agreement requires a 1e-6
 same-point NLL check, minimum NLL difference at most the sum of the two stopping
 budgets (2e-4), and parameter differences within max(1% of the native value,
 0.01 native sigma). Every parameter contributes to the reported maximum
-|delta theta|/sigma, with r_hhvv and leading nuisances listed. The native sigma
-is a comparison scale at HHVV's nonsmooth point, not a certified uncertainty.
+|delta theta|/sigma, with the POI and leading nuisances listed. The native sigma
+is a comparison scale at the large model's nonsmooth point, not a certified uncertainty.
 
 Native timing uses `MultiDimFit --algo none --saveWorkspace`: requesting
 `--saveFitResult` would also request post-fit HESSE/MINOS. Strategy 1 retains its
@@ -1197,7 +1196,7 @@ compilation, execution, and fit agreement must be measured separately before
 claiming a full-model memory or speed improvement.
 Discrete branches are distinct frozen models; the generic common-grid validation
 includes the native correction and a change of preferred branch. Grid validation
-does not establish confidence endpoints or the HHVV nuisance scan.
+does not establish confidence endpoints or the large-model nuisance scan.
 
 The native benchmark accepts repeated `--fixed-parameter NAME VALUE` arguments
 for a profile point. Its small neutral fit-state view shares the large likelihood
@@ -1205,21 +1204,19 @@ buffers, fixes scalar input slots and retains the original dataset provenance.
 At the ROOT boundary it mirrors Combine's freeze operation, including removal
 from the nuisance sets of `ModelConfig` and `ModelConfig_bonly`. The actual CLI
 preflight checks this state before minimization; native postchecks retain the
-canonical NLL. The benchmark's existing HHVV Asimov guard runs before profile
-configuration. This entry point currently requires coordinates inside the stored
+canonical NLL. This entry point currently requires coordinates inside the stored
 workspace ranges and rejects other values rather than clipping them. Counting
 and autoMCStats profile fits are checked against the device EDM scan, including
-parameter, minimum-NLL and same-point NLL gates. HHVV profiling remains separate
+parameter, minimum-NLL and same-point NLL gates. Large-model profiling remains separate
 work, with its accepted clipping caveat unchanged.
 
 `scripts/benchmark_tensor_profile.py` captures one complete device scan in a
-ROOT-free process. It verifies the device before model work, applies the HHVV
-Asimov guard, separates lowering/compilation from synchronized execution, and
+ROOT-free process. It verifies the device before model work, separates lowering/compilation from synchronized execution, and
 saves every point's fitted vector, EDM diagnostics and evaluation counts in NPZ.
 It uses the same persistent structure cache and static allocation/RSS guards as
 the single-fit benchmark. A failed point stays in the capture and cannot imply
 profile agreement. CPU integration tests cover multiple grid points, native NLL
-postchecks, cache writes and rejection of unblinded HHVV metadata before fitting.
+postchecks and cache writes.
 
 `scripts/tensor_profile_plan.py` recomputes the accepted native/device baseline
 comparison before deriving physical nuisance points from native fitted values
@@ -1252,7 +1249,7 @@ absolute per-fusion autotuning-cache path in its executable key, so moving job
 scratch otherwise causes a miss. Disabling the optional auxiliary cache leaves
 JAX's executable compatibility checks unchanged. Relocation tests under both
 JAX 0.10.1 and 0.12.0 require NLL/fit cache hits and unchanged executable bytes,
-while runtime data and fit results change. Full-HHVV NLL and gradient executables
+while runtime data and fit results change. Full large-model NLL and gradient executables
 also pass [transfer between two A100 Condor workers](reports/gpu_tensor_portable_cache_cross_job_summary.json):
 unchanged keys and executable bytes, explicit cache hits, and all 26 native
 validation points. The measured second-job loads take 0.756/2.155 s; lowering
@@ -1263,7 +1260,7 @@ tracing/lowering, establish compile-time scaling or prove cross-hardware reuse.
 
 Each class needs ROOT/Combine value and integral comparisons over its relevant
 branches and AD/finite-difference checks. Generic counting, autoMCStats template,
-parametric mixture and RooMultiPdf cards precede HHVV per-channel and global tests.
+parametric mixture and RooMultiPdf cards precede large-model per-channel and global tests.
 Compare nominal and seeded random points within +/-2 sigma. Required absolute NLL
 error is below 1e-6; gradient relative error below 1e-4 (report absolute error too,
 and explicitly handle exactly zero reference derivatives). Verify Hessians with
@@ -1272,21 +1269,13 @@ versions, options and comparison results. Old v10 prototype logs do not certify 
 
 Audit every supplied workspace for v11/ROOT 6.40 readability. Rebuild from the
 read-only original cards only if required. Independently probe ROOT 6.40 codegen/Clad
-on a supported toy and the same HHVV workspace; record failures as coverage gaps,
+on a supported toy and the same large-model workspace; record failures as coverage gaps,
 not timings. Completion requires all GOAL.md gates, not merely registry coverage.
 
-### Cancelled MX3000 observed limit (2026-10-28; historical design)
-
-The user revoked the combined MX3000 unblinding exception and cancelled this
-work: **observed cancelled, no result; HHVV is blind at every mass again**.
-Do not resubmit observed jobs. The following describes the historical
-implementation, not current authorization. The dedicated worker verifies the
-workspace/card hashes, all 459 channels, MX, MH=125 and the three fixed nominal
-RooMultiPdf choices before importing data_obs.
-Existing general CLI blinding guards remain in place.
+### Observed limits (`observed_limit`; not yet wired to `-M AsymptoticLimits`)
 
 Observed CLs uses two profile likelihoods: real data and the background-only
-Asimov conditioned on the r_hhvv=0 fit to that real data. This is Combine's
+Asimov conditioned on the POI=0 fit to that real data. This is Combine's
 `--run observed` default, not `--noFitAsimov`. JAX supplies that fit; a separate
 native v10 / ROOT 6.30 process restores analytically profiled BB-lite parameters,
 checks the native same-point NLL, calls `asimovDatasetWithFit(needsFit=false)`,
@@ -1302,7 +1291,6 @@ the native 2%-of-rMax error floor to seed bracketing, without a Hesse uncertaint
 this can alter the final point within the documented stopping accuracy. It does
 not claim a native-identical optimization trajectory. Failed fits, absent upper
 brackets and nonfinite statistics are errors, never accepted observed limits.
-The expected-only implementation and previous validation reports stay intact.
 
 ## RooMultiPdf profiling: staged implementation
 

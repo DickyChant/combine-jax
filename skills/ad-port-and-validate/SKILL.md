@@ -5,7 +5,7 @@ description: Port a numerical model from a reference implementation (RooFit/Comb
 
 # Port to autodiff and validate derivatives
 
-Learned on combine-jax (HHVV, HIG-23-006 H+HH: 46 RooFit classes, ~200k nodes,
+Learned on combine-jax (HIG-23-006 H+HH and other large models: 46 RooFit classes, ~200k nodes,
 11.5k fit parameters). The LLM writes the converters; the reference decides what is right.
 
 ## Ground rules

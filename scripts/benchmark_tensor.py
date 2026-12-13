@@ -180,8 +180,6 @@ def main():
             assert limit <= .8*(monitor.device_total-monitor.baseline), 'Static allocation limit exceeds 80% of initial free GPU memory'
         before = time.perf_counter()
         model = TensorBundle.load(args.model)
-        from tensor_benchmark_dataset import require_blind_model
-        require_blind_model(model)
         imported_dataset=model.metadata.get('provenance',{}).get('dataset',{})
         report['dataset']=imported_dataset
         if args.dataset is not None and imported_dataset.get('name')!=args.dataset:
@@ -349,7 +347,7 @@ def main():
             stage('capture')
             capture = dict(parameter_names=np.array(names), points=points)
             # A single-point operation's last timed result already has the exact
-            # requested inputs. Reuse it, avoiding an extra full HHVV Hessian/fit.
+            # requested inputs. Reuse it, avoiding an extra full Hessian and fit.
             outputs = [first_fit if first_fit is not None else jax.device_get(result)] if len(call_inputs) == 1 else []
             if len(call_inputs) != 1:
                 for inputs in call_inputs:

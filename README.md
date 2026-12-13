@@ -468,16 +468,14 @@ The inference branch also supplies `--scan-backend jax` and
 ```bash
 law run MergeLikelihoodScan \
   --datacards /path/to/datacard.txt --version asimov_scan \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --scan-parameters r_hhvv,0,3,4 --scan-backend jax \
+  --hh-model hh_model.model_default --pois kl \
+  --scan-parameters kl,-5,10,16 --scan-backend jax \
   --LikelihoodScan-workflow htcondor --workers 1
 
 law run MergePullsAndImpacts \
   --datacards /path/to/datacard.txt --version asimov_impacts \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --parameter-ranges r_hhvv=0,10 --impacts-backend jax \
+  --hh-model hh_model.model_default --pois r \
+  --parameter-ranges r=0,10 --impacts-backend jax \
   --PullsAndImpacts-workflow local --JAXImpactBatch-workflow htcondor --workers 1
 ```
 
@@ -521,8 +519,8 @@ Combine remains the default. After the usual inference setup and the runtime's
 ```bash
 law run MergeUpperLimits \
   --datacards /path/to/datacard.txt --version expected_validation \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --scan-parameters MX,4000,4000,1 --limit-backend jax \
+  --hh-model hh_model.model_default --pois r \
+  --scan-parameters kl,-5,10,16 --limit-backend jax \
   --UpperLimits-workflow htcondor --workers 1
 ```
 

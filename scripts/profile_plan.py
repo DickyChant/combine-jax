@@ -103,7 +103,7 @@ def main():
     manifest = json.loads(MANIFEST.read_bytes())
     model = manifest["models"][reference["model"]]
     assert model["source"] == reference["source"]
-    from hhvv_export_cache import load_export
+    from export_cache import load_export
     export = Path("build/gpu_exports")/model["cache"]
     likelihood = load_export(export, model["source"])
     plan = make_plan(args.comparison, likelihood, args.parameter, args.poi, args.offsets)
