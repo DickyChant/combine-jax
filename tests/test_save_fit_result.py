@@ -47,27 +47,33 @@ def read_fit_mdf(R, path):
                    global_correlations=np.array([saved.globalCorr(p) for p in final]),
                    quality=saved.covQual(), status=saved.status(),
                    constant={p.GetName(): p.getIndex() if p.InheritsFrom('RooCategory') else
-                             (p.getVal(), p.getMin(), p.getMax()) for p in saved.constPars()})
+                             (p.getVal(), p.getMin(), p.getMax()) for p in saved.constPars()},
+                   err68={p.GetName(): (p.getMin('err68'), p.getMax('err68')) for p in final if p.hasRange('err68')},
+                   asymmetric={p.GetName(): (p.getAsymErrorLo(), p.getAsymErrorHi())
+                               for p in final if p.hasAsymError()},
+                   initial_intervals=[p.GetName() for p in saved.floatParsInit()
+                                      if p.hasAsymError() or p.hasRange('err68')])
     handle.Close()
     return content
 
 
-def combine_fit_mdf(R, tmp_path, workspace, *options):
-    subprocess.run(['combine', '-M', 'MultiDimFit', '-n', 'Reference', '--algo', 'none', '--saveFitResult',
+def combine_fit_mdf(R, tmp_path, workspace, *options, algo='none'):
+    subprocess.run(['combine', '-M', 'MultiDimFit', '-n', 'Reference', '--algo', algo, '--saveFitResult',
                     '-d', workspace, '-D', DATASET, '--cminDefaultMinimizerStrategy', '1', *options],
                    cwd=tmp_path, check=True, capture_output=True, text=True)
     return read_fit_mdf(R, tmp_path/'multidimfitReference.root')
 
 
 def stand_in(path, names, values, covariance, constant_names=(), constant_values=(), *, quality=3, status=0,
-             categories=()):
+             categories=(), minos=None):
     """Fit-stage matrices and summary written by hand; ``categories``: (name, chosen index) pairs."""
     np.savez(path, names=np.array(names), values=np.array(values, dtype=float), covariance=np.array(covariance),
              global_correlations=np.zeros(len(names)), constant_names=np.array(constant_names, dtype=str),
              constant_values=np.array(constant_values, dtype=float),
              category_names=np.array([c for c, _ in categories], dtype=str),
              category_indices=np.array([i for _, i in categories], dtype=int))
-    return dict(npz=str(path), npz_sha256=digest(path), covariance_quality=quality, status=status, nll=0., edm=0.)
+    return dict(npz=str(path), npz_sha256=digest(path), covariance_quality=quality, status=status, nll=0., edm=0.,
+                minos=minos or {})
 
 
 def native_generation(R, source, tmp_path, optimized, frozen=()):
@@ -86,15 +92,25 @@ def native_generation(R, source, tmp_path, optimized, frozen=()):
     return generation
 
 
-def fit_mdf_and_combine(R, tmp_path, source, model, optimized, frozen=()):
-    """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset."""
+def fit_mdf_and_combine(R, tmp_path, source, model, optimized, frozen=(), robust=None):
+    """The combine-jax global fit of ``model`` written as fit_mdf, and Combine's on the same dataset.
+
+    ``robust`` None: --algo none; 0 or 1: --algo singles on r with that --robustFit."""
+    from combine_jax.methods.multidim import DELTA68, impacts
     from combine_jax.tensor.multidim_profile import MultiDimProfiler
     generation = native_generation(R, source, tmp_path, optimized, frozen)
     reference = combine_fit_mdf(R, tmp_path, str(tmp_path/'generated.root'),
-                                *(('--freezeParameters', ','.join(frozen)) if frozen else ()))
-    driver = MultiDimProfiler(model, conditional_parameters=[])
+                                *(('--freezeParameters', ','.join(frozen)) if frozen else ()),
+                                *(('--robustFit', str(robust)) if robust is not None else ()),
+                                algo='none' if robust is None else 'singles')
+    driver = MultiDimProfiler(model, conditional_parameters=[] if robust is None else [('r',)])
     driver.global_minimum()
-    summary = save_fit_result(driver, tmp_path/'fit_result.npz')
+    intervals = None
+    if robust is not None:
+        # The singles interval, with Combine's error definitions (Minos's 0.5, the robust search's delta68).
+        result = impacts(driver, 'r', ['r'], nll0=0., delta_nll=DELTA68 if robust else .5, search=bool(robust))
+        intervals = {'r': result['r']['interval']}
+    summary = save_fit_result(driver, tmp_path/'fit_result.npz', intervals, robust=bool(robust))
     with np.load(summary['npz']) as matrices:
         report = fit_result(R, generation, summary, matrices, tmp_path/'multidimfitJax.root')
     assert report['reopen_verified'] and report['floating_parameters'] == summary['floating_parameters']
@@ -128,6 +144,33 @@ def test_fit_mdf_matches_combine(counting_path, tmp_path):
     assert_as_combine(ours, reference)
     # The constant parameters of the NLL: the global observables.
     assert ours['constant'] == reference['constant'] and set(reference['constant']) == {'lumi_In', 'bkg_In'}
+
+
+@pytest.mark.parametrize('robust', [0, 1])
+def test_singles_fit_mdf_holds_the_poi_interval_as_combine(counting_path, tmp_path, robust):
+    from combine_jax.tensor.model import from_workspace
+    R = load_root()
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+    _, ours, reference = fit_mdf_and_combine(R, tmp_path, counting_path, model, OPTIMIZED, robust=robust)
+    assert_as_combine(ours, reference)
+    # r's asymmetric errors and err68 range, from Minos or the robust search, on the final values only.
+    assert set(ours['err68']) == set(ours['asymmetric']) == set(reference['err68']) == {'r'}
+    sigma = reference['errors'][reference['names'].index('r')]
+    np.testing.assert_allclose(ours['err68']['r'], reference['err68']['r'], atol=.01*sigma)
+    np.testing.assert_allclose(ours['asymmetric']['r'], reference['asymmetric']['r'], atol=.01*sigma)
+    assert not ours['initial_intervals']
+
+
+def test_an_interval_side_not_found_follows_combines_rules(tmp_path):
+    # Minos sets both ends or, failing, neither; the robust search puts a side it did not find at the best fit.
+    driver = SaddleDriver([[4., 1.], [1., 2.]])
+    found = dict(center=1., lower=dict(value=.4, status='crossing'), upper=dict(value=20., status='bound_truncated'))
+    lost = dict(found, upper=dict(value=20., status='unresolved'))
+    for interval, robust, ends in ((found, False, [.4, 20.]), (found, True, [.4, 20.]), (lost, False, None),
+                                   (lost, True, [.4, 1.])):
+        summary = save_fit_result(driver, tmp_path/'a.npz', dict(r=interval), robust=robust)
+        assert summary['minos'] == ({} if ends is None else dict(r=ends))
 
 
 def test_fit_mdf_lists_a_frozen_parameter_as_combine(counting_path, tmp_path):
@@ -330,3 +373,11 @@ def test_the_native_script_finds_the_shared_value_check(tmp_path):
     result = subprocess.run([sys.executable, native_fit_result.__file__], cwd=tmp_path, capture_output=True,
                             text=True, env={k: v for k, v in os.environ.items() if k != 'PYTHONPATH'})
     assert 'missing 4 required positional arguments' in result.stderr, result.stderr[-2000:]
+
+
+def test_the_fit_stage_passes_the_singles_interval(counting_path, tmp_path):
+    from test_multidim_fit import stages
+    _, fit = stages(tmp_path, counting_path, '--redefineSignalPOIs', 'r', '--algo', 'singles', '--saveFitResult')
+    interval = fit['impact_results']['r']['interval']
+    assert fit['status'] == 'complete' and fit['fit_result']['covariance_quality'] == 3
+    assert fit['fit_result']['minos'] == dict(r=[interval['lower']['value'], interval['upper']['value']])

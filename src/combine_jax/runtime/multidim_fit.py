@@ -65,7 +65,7 @@ def minuit_hesse(hessian):
 HESSE_FAILED_STATUS = 302
 
 
-def save_fit_result(driver, path):
+def save_fit_result(driver, path, intervals=None, robust=False):
     """--saveFitResult: the global fit and Minuit's Hesse of its exact Hessian, for RooFitResult fit_mdf.
 
     The floating parameters are those of the global Hessian: with profiled RooMultiPdf indices, the
@@ -74,6 +74,10 @@ def save_fit_result(driver, path):
     RooMultiPdf indices (``category_names``, ``category_indices``). The covariance,
     its quality and the global correlations are ``minuit_hesse``'s; a Hessian that is no covariance
     gives a lower quality and never stops the run, as Combine writes fit_mdf after a failed Hesse.
+    ``intervals`` (name: profile interval, as ``impacts`` gives) are the POIs' crossings, which fit_mdf
+    holds as asymmetric errors and range err68 (``minos``) where Combine's Minos (FitterAlgoBase.cc:356-360)
+    sets both ends or, failing, neither, and its --robustFit search (``robust``, FitterAlgoBase.cc:390-391)
+    puts a side it did not find at the best fit.
     """
     import jax
     import numpy as np
@@ -90,6 +94,12 @@ def save_fit_result(driver, path):
     edm = record.get('hessian_edm')
     if edm is None or not np.isfinite(edm):
         edm = record.get('corrected_estimated_edm', float('nan'))
+    minos = {}
+    for name, interval in (intervals or {}).items():
+        ends = [None if interval[side]['status'] == 'unresolved' else interval[side]['value']
+                for side in ('lower', 'upper')]
+        if robust or None not in ends:
+            minos[name] = [interval['center'] if end is None else end for end in ends]
     np.savez(path, names=np.array([driver.names[i] for i in active]), values=point[active], covariance=covariance,
              global_correlations=correlations,
              constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant],
@@ -98,7 +108,7 @@ def save_fit_result(driver, path):
     return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)),
                 covariance_quality=quality, status=0 if quality else HESSE_FAILED_STATUS,
                 nll=float(driver.global_value), edm=float(edm),
-                curvature_status=(driver.curvature_record or {}).get('covariance_status'))
+                curvature_status=(driver.curvature_record or {}).get('covariance_status'), minos=minos)
 
 
 def with_global_restarts(driver, run, pois, report, save=lambda: None, max_restarts=MAX_GLOBAL_RESTARTS):
@@ -300,7 +310,11 @@ def main(request_path, preparation_path, output):
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
                              report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
         if config.get('save_fit_result'):
-            report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'))
+            # With singles, the POI's interval, as Combine's Minos or --robustFit search sets it in fit_mdf.
+            intervals = ({n: r['interval'] for n, r in report['impact_results'].items()}
+                         if config['algo'] == 'singles' else None)
+            report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'), intervals,
+                                                   robust=config['robust_fit'])
             save()
         # Fits abandoned by an unresolved interval side (reported at the range edge, as Combine's
         # robust search does) are listed, not counted as a failed run.

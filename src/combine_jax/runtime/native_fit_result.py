@@ -111,6 +111,14 @@ def fit_result(R, generation, summary, matrices, output):
         result.setConstParList(constant)
         result.setInitParList(initial)
         result.setFinalParList(floating)
+        for name, (low, high) in summary['minos'].items():
+            # Combine sets them on its fit result's POI after Minos or the --robustFit search
+            # (FitterAlgoBase.cc:356-360, 390-391); a range set before would not survive setFinalParList.
+            parameter = result.floatParsFinal().find(name)
+            if not parameter:
+                raise ValueError('Interval of a parameter not floating: '+name)
+            parameter.setAsymError(low-parameter.getVal(), high-parameter.getVal())
+            parameter.setRange('err68', low, high)
         result.fillCorrMatrix(R.std.vector['double'](matrices['global_correlations'].tolist()),
                               R.TMatrixDSym(len(names), np.ascontiguousarray(correlation).ravel()),
                               R.TMatrixDSym(len(names), np.ascontiguousarray(covariance).ravel()))
@@ -136,6 +144,9 @@ def fit_result(R, generation, summary, matrices, output):
                 or [p.GetName() for p in saved.constPars()] != [p.GetName() for p in constant]
                 or saved.covQual() != int(summary['covariance_quality']) or saved.status() != int(summary['status'])):
             raise RuntimeError('Fitted values differ on reopen')
+        if any([final.find(n).getMin('err68'), final.find(n).getMax('err68')] != ends
+               for n, ends in summary['minos'].items()):
+            raise RuntimeError('Intervals differ on reopen')
         stored = np.frombuffer(saved.covarianceMatrix().GetMatrixArray(), dtype=np.float64, count=covariance.size)
         if not np.array_equal(stored.reshape(covariance.shape), covariance):
             raise RuntimeError('Covariance differs on reopen')
