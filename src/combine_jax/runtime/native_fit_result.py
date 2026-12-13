@@ -8,10 +8,14 @@ Combine's fit result (e.g. CWS PullsAndImpacts --method hesse) take it unchanged
 """
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import sys
+
+try:  # a package module, or the native stage's script with its own folder on sys.path
+    from .native_save_workspace import assign
+except ImportError:
+    from native_save_workspace import assign
 
 NAME = 'fit_mdf'
 
@@ -32,12 +36,27 @@ def fit_result(R, generation, summary, matrices, output):
         raise ValueError('Fit-result matrices changed after the fit')
     names = [str(n) for n in matrices['names']]
     values, covariance = matrices['values'], np.asarray(matrices['covariance'], dtype=np.float64)
-    if covariance.shape != (len(names), len(names)) or not np.all(np.isfinite(covariance)):
+    # A TMatrixDSym keeps the upper triangle on file.
+    if (covariance.shape != (len(names), len(names)) or not np.all(np.isfinite(covariance))
+            or not np.array_equal(covariance, covariance.T)):
         raise ValueError('Invalid fit-result covariance')
     source = R.TFile.Open(generation['workspace'], 'READ')
     if not source or source.IsZombie():
         raise OSError(generation['workspace'])
     keep = []
+    # Combine fits the optimizeBounds nuisances without their ranges (FitterAlgoBase.cc:700-711) and saves
+    # them so in fit_mdf: their values may lie outside the stored range.
+    unbounded = set(generation['optimized_nuisance_bounds'])
+
+    def clone(variable, name, value=None):
+        copy = variable.clone(name)
+        keep.append(copy)
+        if name in unbounded:
+            copy.removeMin()
+            copy.removeMax()
+        if value is not None:
+            assign(copy, float(value), name)
+        return copy
     try:
         ws = source.Get('w')
         floating, constant, initial = R.RooArgList(), R.RooArgList(), R.RooArgList()
@@ -45,20 +64,16 @@ def fit_result(R, generation, summary, matrices, output):
             variable = ws.var(name)
             if not variable:
                 raise ValueError('Fitted parameter is not a workspace variable: '+name)
-            start, final = variable.clone(name), variable.clone(name)
-            keep += [start, final]
+            final = clone(variable, name, value)
             final.setConstant(False)
-            final.setVal(float(value))
             final.setError(float(error))
-            initial.add(start)
+            initial.add(clone(variable, name))
             floating.add(final)
         for name, value in zip(matrices['constant_names'], matrices['constant_values']):
             variable = ws.var(str(name))
             if variable:
-                held = variable.clone(str(name))
-                held.setVal(float(value))
+                held = clone(variable, str(name), value)
                 held.setConstant(True)
-                keep.append(held)
                 constant.add(held)
         matrix = R.TMatrixDSym(len(names), np.ascontiguousarray(covariance).ravel())
         result = R.RooFitResult(NAME, NAME)
@@ -84,13 +99,12 @@ def fit_result(R, generation, summary, matrices, output):
     try:
         saved = check.Get(NAME)
         final = saved.floatParsFinal()
-        if final.getSize() != len(names) or saved.covQual() != int(summary['covariance_quality']):
-            raise RuntimeError('Fit result differs on reopen')
-        for k in sorted({0, len(names)//2, len(names)-1}):
-            if not math.isclose(saved.covarianceMatrix()[k][k], float(covariance[k, k]), rel_tol=1e-12):
-                raise RuntimeError('Covariance differs on reopen')
-            if final.at(k).getVal() != float(values[k]):
-                raise RuntimeError('Fitted value differs on reopen: '+names[k])
+        if ([p.GetName() for p in final] != names or [p.getVal() for p in final] != [float(v) for v in values]
+                or saved.covQual() != int(summary['covariance_quality'])):
+            raise RuntimeError('Fitted values differ on reopen')
+        stored = np.frombuffer(saved.covarianceMatrix().GetMatrixArray(), dtype=np.float64, count=covariance.size)
+        if not np.array_equal(stored.reshape(covariance.shape), covariance):
+            raise RuntimeError('Covariance differs on reopen')
     finally:
         check.Close()
     return dict(status='saved', file=str(output), object=NAME, floating_parameters=len(names),

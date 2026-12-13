@@ -46,6 +46,7 @@ def save_fit_result(driver, path):
     free = np.asarray(jax.device_get(curvature['free']))
     point = np.asarray(jax.device_get(driver.global_point))
     covariance = np.asarray(jax.device_get(curvature['covariance']), dtype=np.float64)
+    covariance = (covariance+covariance.T)/2
     constant = np.setdiff1d(np.arange(len(driver.names)), free)
     record = next(r for r in reversed(driver.records) if r.get('kind') == 'global')
     edm = record.get('hessian_edm')

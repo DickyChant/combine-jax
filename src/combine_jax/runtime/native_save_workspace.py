@@ -27,6 +27,15 @@ def digest(path):
     return result.hexdigest()
 
 
+def assign(variable, value, name):
+    """Give a workspace variable, or a clone of it, a fitted value: finite, in its range, taken exactly."""
+    if not math.isfinite(value) or not variable.getMin() <= value <= variable.getMax():
+        raise ValueError('Fitted value outside the workspace range: '+name)
+    variable.setVal(value)
+    if variable.getVal() != value:
+        raise ValueError('Workspace variable did not take the fitted value: '+name)
+
+
 def save_workspace(R, generation, fit, output):
     """Add workspace `w` with the fitted snapshot to an existing output ROOT file."""
     if digest(generation['workspace']) != generation['workspace_sha256']:
@@ -46,11 +55,7 @@ def save_workspace(R, generation, fit, output):
             variable = ws.var(name)
             if not variable:
                 raise ValueError('Fitted parameter is not a workspace variable: '+name)
-            if not math.isfinite(value) or not variable.getMin() <= value <= variable.getMax():
-                raise ValueError('Fitted value outside the workspace range: '+name)
-            variable.setVal(value)
-            if variable.getVal() != value:
-                raise ValueError('Workspace variable did not take the fitted value: '+name)
+            assign(variable, value, name)
         state = R.RooArgSet(ws.allVars())
         state.add(ws.allCats())
         ws.saveSnapshot(SNAPSHOT, state)
