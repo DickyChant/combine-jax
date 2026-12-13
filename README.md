@@ -66,8 +66,8 @@ no CMSSW, CVMFS or LCG view.
 
 ```bash
 python3 -m venv cj && source cj/bin/activate
-pip install "combine-jax @ git+https://github.com/DickyChant/combine-jax.git"           # CPU
-pip install "combine-jax[cuda] @ git+https://github.com/DickyChant/combine-jax.git"     # or with CUDA 12 JAX
+pip install "combine-jax[standalone] @ git+https://github.com/DickyChant/combine-jax.git"        # CPU
+pip install "combine-jax[standalone,cuda] @ git+https://github.com/DickyChant/combine-jax.git"   # or with CUDA 12 JAX
 combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParameters r=1 \
   --algo grid --points 30 --setParameterRanges r=0,3 --backend cpu
 ```
@@ -89,6 +89,38 @@ runs in the venv's interpreter, each in its own process as before:
 The importer follows ROOT 6.40's conventions here: its RooCBShape formula, and rejecting an
 analytic Barlow-Beeston solution outside its bounds, where ROOT 6.30 clips it. The ROOT
 distribution on PyPI is still labelled alpha by the ROOT project.
+
+## Install with pip in a CMSSW area
+
+In a CMSSW release with Python 3.11 or later and a CUDA build, pip installs combine-jax into the
+area's scram-venv, and native Combine is the area's own build on the release's ROOT. Tested with
+CMSSW_17_0_0 (Python 3.12, ROOT 6.36.13, CUDA 12.9.2) and Combine v11.1.0:
+
+```bash
+export SCRAM_ARCH=el9_amd64_gcc13
+cmsrel CMSSW_17_0_0
+cd CMSSW_17_0_0/src
+cmsenv
+git -c advice.detachedHead=false clone --depth 1 --branch v11.1.0 \
+  https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit.git HiggsAnalysis/CombinedLimit
+scram b -j4
+scram-venv
+cmsenv
+pip install --ignore-installed "combine-jax[jax] @ git+https://github.com/DickyChant/combine-jax.git"   # CPU
+pip install --ignore-installed "combine-jax[cuda] @ git+https://github.com/DickyChant/combine-jax.git"  # or GPU
+combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParameters r=1 \
+  --algo grid --points 30 --setParameterRanges r=0,3 --backend cpu
+```
+
+`--ignore-installed` puts JAX 0.12.0 with its own numpy 2, scipy and pandas in the venv: the
+release's jax 0.9.0.1 needs numpy 2 but CMSSW_17_0_0 ships numpy 1.26.4, and its jitted programs
+fail (`jax.jit(lambda x: jnp.zeros(x.shape[0]) + x)(jnp.ones(3))` raises
+`asarray() got an unexpected keyword argument 'copy'`). The venv's packages come first in the
+area's Python, so its other numpy-1 externals (TensorFlow, for instance) do not import there.
+ROOT and Combine are the release's and the area's; `[cuda]` adds NVIDIA's CUDA 12.9 libraries
+from pip. CMSSW_16_0_0, Combine v11.1.0's documented release, has Python 3.9, too old for JAX
+0.12. Combine v11.1.0 lacks the createHistogram fix (#1345): the native stage applies it to the
+pre-fit Asimov as a recorded deviation (see below).
 
 ## Install an isolated runtime
 
@@ -112,6 +144,15 @@ source /your/scratch/combine-jax-runtime/setup.sh
 Native Combine v11.1.0 (CMSSW_16_0_0, ROOT 6.36) is taken with `--native-version 11.1.0
 --native-cmssw /your/software/CMSSW_16_0_0`; the import then follows ROOT 6.36's RooCBShape formula
 and clips analytic-profile values at their bounds, as ROOT 6.30.
+
+Deviation from native Combine v11.1.0: since ROOT 6.36, `createHistogram` returns bin yields, and
+v11.1.0 multiplies them by the bin volume again
+([#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345), not in v11.1.0).
+For channels whose observable has variable bin widths, the native stage recomputes the pre-fit
+Asimov rows with the fix (`RooFit::Scaling(false)`), as v10.3.3 and the 11.1.0.post1 wheel generate
+them, and records it as `native_deviation` in the run's JSON. A (Fast)VerticalInterpHistPdf on such
+an axis is refused: v11.1.0 builds its templates with the same double volume (text2workspace stores
+them for FastVerticalInterpHistPdf2), which combine-jax does not correct.
 
 The installer builds `higgs-combine-tool` from a pinned public source revision
 in an isolated Python 3.13 importer venv, with pip ROOT 6.40. It packages the code,
@@ -653,7 +694,7 @@ and limit validation are still in progress.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e '.[test,output]'
+pip install -e '.[standalone,test,output]'
 # ROOT-dependent tests additionally need the pinned public Combine importer.
 source scripts/env.sh
 pytest -q tests/test_asymptotic_statistics.py tests/test_runtime_limits.py

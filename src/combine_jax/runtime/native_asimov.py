@@ -504,7 +504,7 @@ def generate(request_path, directory):
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
         root_version=R.gROOT.GetVersion(), combine_version=version,
-        version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'installer declaration')
+        version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')
                        +', bound to native library SHA256', library_sha256=digest(library),
         native_mode=config.get('native_mode', 'cmssw'), cmssw=str(include.parent), runtime_flags=flags,discrete=discrete,
         native_deviation=deviation,

@@ -111,9 +111,10 @@ class CmsswRuntime:
 
 
 class PipRuntime:
-    """``pip install combine-jax``: every stage runs in this interpreter's installation, native Combine
-    from the higgs-combine-tool wheel (``native_library.PIP_NATIVE``) with pip ROOT, still each stage in
-    its own process, the JAX stages without ROOT."""
+    """``pip install combine-jax``: every stage runs in this interpreter's installation, still each stage in
+    its own process, the JAX stages without ROOT. Native Combine is the higgs-combine-tool wheel
+    (``native_library.PIP_NATIVE``) with pip ROOT, else, in a CMSSW environment (cmsenv, e.g. its
+    scram-venv), the area's Combine build (``native_library.CMSSW_NATIVE``) with the release's ROOT."""
     mode = 'pip'
     # As run_lcg.sh: one BLAS thread and XLA's single-threaded Eigen unless the caller sets them. pip
     # JAX 0.12's XLA no longer has run_lcg.sh's --xla_gpu_enable_llvm_module_compilation_parallelism.
@@ -123,18 +124,31 @@ class PipRuntime:
     def __init__(self):
         import sys
         from importlib.metadata import PackageNotFoundError, version
-        from .native_library import PIP_NATIVE
+        from .native_library import CMSSW_NATIVE, PIP_NATIVE, cmssw_combine_version
         try:
             import cms_combine
         except ImportError:
+            cms_combine = None
+        base = os.environ.get('CMSSW_BASE')
+        if cms_combine is None and base:
+            self.mode = 'cmssw'
+            native_version = cmssw_combine_version(base)
+            if native_version not in CMSSW_NATIVE:
+                raise RuntimeError(f'The CMSSW area {base} has Combine {native_version}; combine-jax takes '
+                                   +' or '.join(CMSSW_NATIVE))
+            library = Path(base)/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
+        elif cms_combine is None:
             raise RuntimeError('No runtime: pass --runtime (or set DHI_COMBINE_JAX) to a CMSSW runtime from '
-                               'scripts/setup_runtime.py, or install the pip dependencies with '
-                               '`pip install combine-jax` (higgs-combine-tool, root, jax)') from None
-        if cms_combine.__version__ not in PIP_NATIVE:
+                               'scripts/setup_runtime.py, run in a CMSSW area with Combine (cmsenv), or install '
+                               'the pip stack with `pip install "combine-jax[standalone]"` (higgs-combine-tool, root, '
+                               'jax)')
+        elif cms_combine.__version__ not in PIP_NATIVE:
             raise RuntimeError(f'pip Combine {cms_combine.__version__} is not supported; combine-jax needs '
                                +' or '.join(PIP_NATIVE)+' (it carries the createHistogram fix of '
                                'cms-analysis/HiggsAnalysis-CombinedLimit#1345)')
-        package = Path(cms_combine.__file__).resolve().parent
+        else:
+            native_version = cms_combine.__version__
+            library = Path(cms_combine.__file__).resolve().parent/'lib'/'libHiggsAnalysisCombinedLimit.so'
         self.python = sys.executable
         self.module = Path(__file__).resolve().parent
         def installed(name):
@@ -142,9 +156,9 @@ class PipRuntime:
                 return version(name)
             except PackageNotFoundError:
                 return None
-        self.record = dict(mode='pip', python=self.python, combine_jax=installed('combine-jax'),
-            native_version=cms_combine.__version__,
-            native_library_sha256=sha(package/'lib'/'libHiggsAnalysisCombinedLimit.so'),
+        self.record = dict(mode=self.mode, python=self.python, combine_jax=installed('combine-jax'),
+            native_version=native_version, native_library_sha256=sha(library),
+            cmssw=base if self.mode == 'cmssw' else None,
             root=installed('root'), jax=installed('jax'), jaxlib=installed('jaxlib'), code=str(self.module.parent))
 
     def text2workspace(self):
@@ -152,19 +166,20 @@ class PipRuntime:
         if not script.is_file():
             found = shutil.which('text2workspace.py')
             if not found:
-                raise RuntimeError('text2workspace.py of the higgs-combine-tool wheel not found')
+                raise RuntimeError('text2workspace.py of the native Combine not found')
             script = Path(found)
         return script
 
     def native(self, command, environment):
-        # The wheel's own launcher environment: ROOTSYS, its library and include paths, CMSSW_BASE.
-        from cms_combine.cli import runtime_environment
-        wheel = runtime_environment()
         env = dict(environment, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
                    PYTHONDONTWRITEBYTECODE='1')
-        for key in ('ROOTSYS', 'COMBINE_SRC', 'CMSSW_BASE', 'PATH', 'LD_LIBRARY_PATH', 'ROOT_INCLUDE_PATH'):
-            if key in wheel:
-                env[key] = wheel[key]
+        if self.mode == 'pip':
+            # The wheel's own launcher environment: ROOTSYS, its library and include paths, CMSSW_BASE.
+            from cms_combine.cli import runtime_environment
+            wheel = runtime_environment()
+            for key in ('ROOTSYS', 'COMBINE_SRC', 'CMSSW_BASE', 'PATH', 'LD_LIBRARY_PATH', 'ROOT_INCLUDE_PATH'):
+                if key in wheel:
+                    env[key] = wheel[key]
         return list(command), env
 
     def native_script(self, name, *arguments):
