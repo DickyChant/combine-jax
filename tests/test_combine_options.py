@@ -238,11 +238,18 @@ def test_float_other_pois_and_save_inactive_poi_defaults_as_combine(name, given,
 @pytest.mark.parametrize('command, fixed', [
     ('--algo impact -P lumi', []), ('--algo impact -P lumi --floatOtherPOIs 0', ['r']),
     ('--algo batch-impacts -P lumi,bkg --floatOtherPOIs 0', ['r']),
-    # Without -P batch-impacts takes the POI, and singles has it in -P: nothing is fixed.
-    ('--algo batch-impacts --floatOtherPOIs 0', []), ('--algo singles --floatOtherPOIs 0', [])])
+    # singles has the POI in -P: nothing is fixed.
+    ('--algo singles --floatOtherPOIs 0', [])])
 def test_float_other_pois_0_fixes_the_pois_not_in_p(command, fixed):
     config = parse(f'-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 {command}')
     assert config['fixed_pois'] == fixed
+
+
+def test_float_other_pois_0_stops_batch_impacts_without_p():
+    # Without -P batch-impacts fits the POI too: there is no other POI to fix, so 0 is refused, not ignored.
+    with pytest.raises(ValueError, match='--floatOtherPOIs 0 has no POI to fix'):
+        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r --setParameters r=1 '
+              '--algo batch-impacts --floatOtherPOIs 0')
 
 
 def edm_tolerances(monkeypatch, counting_path, **tolerance):

@@ -269,6 +269,9 @@ def request(args):
     # MultiDimFit::runSpecific: with --floatOtherPOIs 0 the POIs not in -P are constant in every fit.
     # Without -P, batch-impacts takes the POI first.
     listed = scanned if args.algo in ('grid', 'none') else parameters
+    if listed is None and args.floatOtherPOIs == 0:
+        raise ValueError('--floatOtherPOIs 0 has no POI to fix: without -P batch-impacts fits the POI too; '
+                         'name the parameters with -P to fix the POI in every fit')
     fixed_pois = [] if float_other_pois or listed is None else [p for p in pois if p not in listed]
     for option in ('saveSpecifiedNuis', 'saveSpecifiedIndex'):
         if getattr(args, option) and args.algo not in ('grid', 'none'):
