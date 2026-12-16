@@ -263,7 +263,7 @@ def test_discrete_fits_keep_the_identity_metric(multipdf_path):
 
 
 def test_seed_batch_width_halves_when_the_memory_guard_trips(monkeypatch):
-    """The seed compiles at first use; a guard trip halves its width, and the seed stays the same."""
+    """The seed compiles with the fits; a guard trip halves its width, and the seed stays the same."""
     from combine_jax.tensor import model as model_module
     from combine_jax.tensor.profile_compiler import ProfileCompiler
     covariance = correlated_covariance(4)
@@ -284,9 +284,8 @@ def test_seed_batch_width_halves_when_the_memory_guard_trips(monkeypatch):
 
     monkeypatch.setattr(ProfileCompiler, '_compile', guarded)
     driver = MultiDimProfiler(model, conditional_parameters=[], seed_batch_size=8)
-    assert 'seed_scale' not in driver.executables  # compiled lazily, never in the eager batch
+    assert widths == [8, 4, 2] and driver.seed_batch_size == 2 and 'seed_scale' in driver.executables
     driver.global_minimum()
-    assert widths == [8, 4, 2] and driver.seed_batch_size == 2
     np.testing.assert_allclose(np.asarray(driver.global_seed_scale), np.asarray(reference.global_seed_scale),
                                rtol=1e-12)
     np.testing.assert_allclose(np.asarray(driver.global_point), np.asarray(reference.global_point), atol=1e-9)

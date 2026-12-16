@@ -74,6 +74,20 @@ def test_constant_category_preserves_frozen_import(multipdf_path):
         np.testing.assert_array_equal(frozen.arrays[name],profiled.arrays[name])
 
 
+def test_an_index_outside_discreteParams_keeps_its_stored_choice(multipdf_path):
+    # Combine.cc profiles the categories of the workspace set discreteParams (the card's discrete lines)
+    # that are not constant; a RooMultiPdf whose index is not listed keeps its stored choice.
+    with open_workspace(multipdf_path) as workspace:
+        workspace.cat('pdf_index').setIndex(1)
+        frozen=from_workspace(workspace)
+        workspace.genobj('discreteParams').removeAll()
+        unlisted=from_workspace(workspace,discrete_policy='profile')
+    choices=unlisted.metadata['provenance']['discrete_choices']
+    assert [c['index'] for c in choices.values()]==[1] and not any(c.get('profiled') for c in choices.values())
+    assert unlisted.metadata['parameter_names']==frozen.metadata['parameter_names']
+    assert 'binned__discrete_indices' not in unlisted.arrays
+
+
 def test_native_boundary_records_stored_penalties_without_changing_indices(multipdf_path):
     from combine_jax.runtime.native_asimov import discrete_snapshot
     from combine_jax.runtime.import_model import verify_discrete_penalties
@@ -170,3 +184,17 @@ def test_baseline_diagnostics_restore_discrete_choices(multipdf_path):
     np.testing.assert_allclose(diagnostic['points'][0]['seed_nll'],minimum,rtol=0,atol=1e-10)
     np.testing.assert_array_equal(profiler._global_indices,global_indices)
     np.testing.assert_array_equal(profiler.arrays['binned__discrete_indices'],later)
+
+
+def test_the_multipdf_index_is_found_without_the_root_640_accessor():
+    from types import SimpleNamespace
+    from combine_jax.discrete import index_category
+    def node(category):
+        return SimpleNamespace(InheritsFrom=lambda name: category and name == 'RooAbsCategory')
+    index = node(True)
+    # Combine's RooMultiPdf on ROOT 6.36: the category is protected, the only category among its servers.
+    combine = SimpleNamespace(servers=lambda: [node(False), index, node(False)], GetName=lambda: 'multipdf')
+    assert index_category(combine) is index
+    # ROOT 6.40's RooMultiPdf.
+    root640 = SimpleNamespace(indexCategory=lambda: SimpleNamespace(arg=lambda: index))
+    assert index_category(root640) is index

@@ -57,8 +57,11 @@ def profile_solution(mean,error,observed,global_observed,lower,upper,xp=np,*,cli
     return xp.where(valid,solution,xp.nan)
 
 
-def template_terms(histograms,scalar_values,arrays,xp=np,*,return_floor_input=False):
-    """All channels at once; no per-bin, per-process or per-profile Python loop."""
+def template_terms(histograms,scalar_values,arrays,xp=np,*,return_floor_input=False,profiles=None):
+    """All channels at once; no per-bin, per-process or per-profile Python loop.
+
+    ``profiles`` gives the analytic Barlow-Beeston parameters instead of their solution: the NLL in all
+    parameters, as Combine's Hesse sees it with the analytic minimization off."""
     process_mask=arrays['process_mask']
     values=xp.where(process_mask[:,:,None],histograms[arrays['histogram_indices']],0.)
     coefficients=xp.where(process_mask,scalar_values[arrays['coefficient_indices']],0.)
@@ -66,7 +69,7 @@ def template_terms(histograms,scalar_values,arrays,xp=np,*,return_floor_input=Fa
     variance=xp.sum((coefficients[:,:,None]*arrays['errors'])**2,axis=1)
     error=xp.where(variance>0,xp.sqrt(xp.where(variance>0,variance,1.)),0.)
     pc,pb=arrays['profile_channels'],arrays['profile_bins']
-    profiles=profile_solution(total[pc,pb]*arrays['profile_widths'],
+    if profiles is None:profiles=profile_solution(total[pc,pb]*arrays['profile_widths'],
         error[pc,pb]*arrays['profile_widths'],arrays['profile_observed'],arrays['profile_globals'],
         arrays['profile_minimum'],arrays['profile_maximum'],xp,clip_to_bounds=arrays.get('profile_clip',False))
     combined=xp.concatenate((scalar_values,profiles))
@@ -421,7 +424,7 @@ def make_template_function(bundle):
     import jax.numpy as jnp
     validate_templates(bundle)
     schedule=tuple(dict(b) for b in bundle.metadata['schedule'][:-1]);size=len(bundle.metadata['scalar_names'])
-    def evaluate(scalar_values,arrays):
+    def evaluate(scalar_values,arrays,profiles=None):
         if scalar_values.shape!=(size,):raise ValueError('Scalar vector shape mismatch')
         histograms=arrays['histogram_values']
         for batch in schedule:
@@ -429,5 +432,5 @@ def make_template_function(bundle):
             values=morph_batch(batch['mode'],scalar_values[arrays[batch['inputs']]],buffers,jnp,
                 segment_sum=lambda v,i,n:jax.ops.segment_sum(v,i,num_segments=n,indices_are_sorted=True))
             histograms=histograms.at[arrays[batch['outputs']]].set(values)
-        return template_terms(histograms,scalar_values,arrays,jnp)
+        return template_terms(histograms,scalar_values,arrays,jnp,profiles=profiles)
     return evaluate

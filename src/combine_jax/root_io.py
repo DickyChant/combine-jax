@@ -2,7 +2,9 @@
 
 from contextlib import contextmanager
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 import json
+import os
 from pathlib import Path
 
 
@@ -19,10 +21,18 @@ REFERENCE_FLAGS = {
 
 @lru_cache(maxsize=1)
 def load_root():
-    from cms_combine.cli import runtime_environment
+    """ROOT with Combine's library: the higgs-combine-tool wheel's, else, in a CMSSW environment
+    (cmsenv, e.g. its scram-venv), the release's ROOT and the area's Combine build."""
+    try:
+        from cms_combine.cli import runtime_environment
+    except ImportError:
+        if not os.environ.get("CMSSW_BASE"):
+            raise
+        env = os.environ
+    else:
+        env = runtime_environment()
     import ROOT
 
-    env = runtime_environment()
     # Headers must be available before Cling loads the dictionary.
     for directory in env["ROOT_INCLUDE_PATH"].split(":"):
         ROOT.gInterpreter.AddIncludePath(directory)
@@ -33,6 +43,15 @@ def load_root():
         raise RuntimeError("Cannot load the installed Combine dictionary; no workspace opened")
     ROOT.gROOT.SetBatch(True)
     return ROOT
+
+
+def combine_version():
+    """The version of the Combine load_root loads: the wheel's, else the CMSSW area's."""
+    try:
+        return version("higgs-combine-tool")
+    except PackageNotFoundError:
+        from .runtime.native_library import cmssw_combine_version
+        return cmssw_combine_version(os.environ["CMSSW_BASE"])
 
 
 @contextmanager

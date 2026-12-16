@@ -59,8 +59,14 @@ def walk_roots(roots, *, observables=()):
                 expected = geometry[name]
                 if expected is not None and _observable_geometry(node) == expected:
                     return
+            # Combined workspaces keep one RooConstVar per input card (e.g. several named "1").
+            # A constant carries only its value, so equal-valued copies are one node.
+            first = nodes.get(name)
+            if (first is not None and node.ClassName() == "RooConstVar" and first.ClassName() == "RooConstVar"
+                    and float(node.getVal()) == float(first.getVal())):
+                return
             raise ValueError(f"Distinct graph nodes share the name {name!r}; "
-                             "only equivalent data observables may alias")
+                             "only equivalent data observables or equal constants may alias")
         if name in visiting:
             raise ValueError(f"Cycle at {name} ({node.ClassName()})")
         if name in nodes:

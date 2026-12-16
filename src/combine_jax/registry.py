@@ -54,9 +54,18 @@ class Registry:
                 inputs, attrs = self.translators[root.ClassName()].extract(root)
             except UnsupportedModelError as exc:
                 raise UnsupportedModelError(f"{name} ({root.ClassName()}): {exc}") from exc
+            class_name = str(root.ClassName())
+            if "lowered_class" in attrs:
+                # The extractor lowered the node to the class whose RooFit
+                # evaluation it equals; keep the native class as provenance.
+                lowered = attrs["lowered_class"]
+                if lowered not in self.translators:
+                    raise UnsupportedModelError(f"{name} ({class_name}): lowered to untranslated {lowered}")
+                attrs = {**{k: v for k, v in attrs.items() if k != "lowered_class"}, "native_class": class_name}
+                class_name = lowered
             if name in observables:
                 attrs = {**attrs, "observable": True}
-            result[name] = Node(name, str(root.ClassName()), tuple(inputs), MappingProxyType(attrs))
+            result[name] = Node(name, class_name, tuple(inputs), MappingProxyType(attrs))
         return MappingProxyType(result)
 
 

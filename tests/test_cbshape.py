@@ -77,8 +77,38 @@ def test_cbshape_native_near_one_integral_and_derivative(root,power):
 def test_cbshape_conventions_are_explicit_and_differ(root):
     f=make_cbshape(root,(-12.,-6.));f['variables'][3].setRange(.1,5.);f['variables'][3].setVal(1.+5e-6)
     results=[]
-    for convention in ('root630','root640'):
+    for convention in ('root630','root636','root640'):
         registry=default_registry(cbshape_convention=convention);nodes=registry.export([f['pdf']])
         assert nodes['cbshape'].attrs['convention']==convention
         results.append(float(Evaluation(nodes,registry,(),()).integral('cbshape',('cbx',))))
-    assert abs(results[0]-results[1])>1e-7
+    assert abs(results[0]-results[2])>1e-7
+    # ROOT 6.36's near-n=1 logarithm has no second-order term, as 6.30's; only the arithmetic differs.
+    assert abs(results[1]-results[0])<=4e-16*abs(results[0])
+
+
+# ROOT 6.36.07 RooCBShape integrals (MathFuncs.h cbShapeIntegral), measured: m0 = 0.3, sigma = 1.2,
+# x in [-9, 1] (core and tail) and [-9, -4] (tail only); two near n = 1, where 6.36 differs from 6.40.
+ROOT636_INTEGRALS = [
+    (1.1, 1.000004, ('0x1.828c9cced9903p+1', '0x1.e8bfbe7ee17a6p-2')),
+    (-0.7, 0.999993, ('0x1.1546da4f7d3b8p+1', '0x1.0b7e8e9caa1f4p-11')),
+    (1.1, 1.7, ('0x1.609fa99f5e9c4p+1', '0x1.28ba23efe3081p-2')),
+    (2.5, 3.0, ('0x1.16cb857efb2a8p+1', '0x1.f4dbe0dd1a76ep-8')),
+]
+
+
+@pytest.mark.parametrize('alpha,power,expected',ROOT636_INTEGRALS)
+def test_cbshape_root636_integral_is_root_6_36(alpha,power,expected):
+    from scipy.special import erf
+    from combine_jax import cbshape_math
+    from combine_jax.tensor.analytic_shapes import analytic_operation, pack_analytic_query
+    node=('RooCBShape',('x','m0','sigma','alpha','n'),dict(convention='root636'))
+    for (low,high),value in zip(((-9.,1.),(-9.,-4.)),expected):
+        result=cbshape_math.integral(np.float64(low),np.float64(high),.3,1.2,alpha,power,np,erf,
+                                     legacy=False,second_order=False)
+        assert float(result)==float.fromhex(value)
+        # The tensor kernel of the same convention.
+        nodes={'x':('RooRealVar',(),dict(minimum=low,maximum=high))}
+        op,fields,_=pack_analytic_query('cb',node,'integral',('x',),{'x':np.zeros(1)},nodes,
+            {'m0':0,'sigma':1,'alpha':2,'n':3},lambda name,axis:False,1)
+        batch={k:np.asarray(v)[None] for k,v in fields.items()}
+        assert analytic_operation(op,np.array([.3,1.2,alpha,power]),batch)[0,0]==float.fromhex(value)

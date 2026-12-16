@@ -1,5 +1,4 @@
 """Public workspace-to-tensor import with explicit data and fit configuration."""
-from importlib.metadata import version
 from pathlib import Path
 import time
 
@@ -7,21 +6,7 @@ from .datasets import dataset_selection
 from .runtime.resources import save_json, sha
 
 
-def hig_kl_options():
-    """Published HIG-23-006 fixed-coupling scan settings, without input paths."""
-    fixed='r r_gghh r_qqhh r_vhh kt kF CV C2V kc ktau ks kmu kb'.split()
-    return dict(snapshot='MultiDimFit',poi='kl',mass=125.38,
-        parameters={n:1. for n in fixed},freeze=[*fixed,'MH'],
-        ranges={'kl':[-15.,26.]},freeze_attributes=['all'],
-        runtime_defines={'MINIMIZER_MaxCalls':9999999,'MINIMIZER_analytic':1,
-            'FAST_VERTICAL_MORPH':1,'OPTIMIZE_BOUNDS':0,'SIMNLL_GROUPCONSTRAINTS':10,
-            'CACHINGPDF_NOCLONE':1,'MINIMIZER_freezeDisassociatedParams':1,
-            'MINIMIZER_multiMin_hideConstants':1,'MINIMIZER_multiMin_maskConstraints':1,
-            'MINIMIZER_multiMin_maskChannels':2},
-        template_convention='v10_density',cbshape_convention='root630',profile_bounds_policy='clip')
-
-
-def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspace_name='w',
+def import_workspace(path, output, *, data, dataset_kind=None, workspace_name='w',
                      snapshot=None, poi=None, parameters=None, freeze=(), ranges=None,
                      freeze_attributes=(), mass=None, runtime_defines=None, discrete='fixed',
                      template_convention='v10_density',cbshape_convention='native',
@@ -51,8 +36,8 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
     path=Path(path);output=Path(output)
     if output.exists():raise FileExistsError('Preserve existing imported model')
     kind=dataset_kind or ('observed' if data=='data_obs' else 'asimov')
-    selection=dataset_selection(data,analysis=analysis,kind=kind)
-    from .root_io import load_caching_nll,REFERENCE_FLAGS
+    selection=dataset_selection(data,kind=kind)
+    from .root_io import combine_version,load_caching_nll,REFERENCE_FLAGS
     from .tensor.model import from_workspace
     start=time.perf_counter();root=load_caching_nll()
     flags={**REFERENCE_FLAGS,**(runtime_defines or {})}
@@ -63,8 +48,6 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
     try:
         w=handle.Get(workspace_name)
         if not w:raise ValueError('Workspace not found: '+workspace_name)
-        selection=dataset_selection(data,analysis=analysis,kind=kind,
-            parameter_names=[str(v.GetName()) for v in w.allVars()])
         if snapshot:
             if not w.getSnapshot(snapshot):raise ValueError('Snapshot not found: '+snapshot)
             w.loadSnapshot(snapshot)
@@ -105,7 +88,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
             if w.data(imported_name):raise ValueError('Reserved dataset alias already exists')
             if getattr(w,'import')(selected,root.RooFit.Rename(imported_name),root.RooFit.Silence()):
                 raise RuntimeError('Cannot import external dataset into memory')
-        model=from_workspace(w,data=imported_name,analysis=analysis,dataset_kind=kind,
+        model=from_workspace(w,data=imported_name,dataset_kind=kind,
             discrete_policy=discrete,template_convention=template_convention,
             cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
             discrete_profile_mode=discrete_profile_mode,compact_density_storage=compact_density)
@@ -130,8 +113,7 @@ def import_workspace(path, output, *, data, analysis, dataset_kind=None, workspa
             template_convention=template_convention,
             cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
             density_storage=density_storage,
-            root_version=str(root.gROOT.GetVersion()),combine_version=version('higgs-combine-tool'),
-            validation='Import only; native NLL, gradient and method gates are separate')
+            root_version=str(root.gROOT.GetVersion()),combine_version=combine_version())
         model.metadata['workflow_import']=receipt
         model.save(output)
         report=dict(status='imported',**receipt,model_sha256={n:sha(output/n) for n in ('model.json','arrays.npz')},

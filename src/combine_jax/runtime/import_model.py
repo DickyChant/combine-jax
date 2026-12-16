@@ -1,5 +1,4 @@
 """Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected)."""
-from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -7,7 +6,7 @@ import resource
 import sys
 import time
 
-from .native_asimov import PIP_NATIVE
+from .native_library import IMPORTER
 
 
 def verify_discrete_penalties(choices,native_discrete):
@@ -28,13 +27,29 @@ def native_conventions(root_version):
     """(RooCBShape convention, analytic-profile bounds policy) of the native reference's ROOT.
 
     Its RooCBShape formula, and what RooRealVar::setVal does with an analytic
-    Barlow-Beeston solution outside its bounds: ROOT 6.30 clips it, 6.40 throws.
-    CMSSW runtime: v10.3.3 on ROOT 6.30; pip mode: the higgs-combine-tool wheel on ROOT 6.40.
+    Barlow-Beeston solution outside its bounds: ROOT 6.30 and 6.36 clip it, 6.40 throws.
+    CMSSW runtime: v10.3.3 on ROOT 6.30 or v11.1.0 on ROOT 6.36; pip mode: the
+    higgs-combine-tool wheel on ROOT 6.40.
     """
-    conventions = {'6.30': ('root630', 'clip'), '6.40': ('root640', 'reject')}.get(root_version[:4])
+    conventions = {'6.30': ('root630', 'clip'), '6.36': ('root636', 'clip'),
+                   '6.40': ('root640', 'reject')}.get(root_version[:4])
     if conventions is None:
-        raise RuntimeError('Native reference must be ROOT 6.30 or 6.40; got '+root_version)
+        raise RuntimeError('Native reference must be ROOT 6.30, 6.36 or 6.40; got '+root_version)
     return conventions
+
+
+def check_importer(importer, native):
+    """The importer's Combine reads the native release's workspace: same minor release or later.
+
+    Class layouts change between minor releases: the 11.0 library reads the
+    RooBernsteinFast<N> of a v11.1 workspace with empty object names.
+    """
+    def release(text):
+        return tuple(int(part) for part in text.split('.')[:2])
+    if release(importer) < release(native):
+        raise RuntimeError('A workspace written by native Combine '+native+' needs an importer with Combine '
+                           +'.'.join(native.split('.')[:2])+' or later; this runtime imports with higgs-combine-tool '
+                           +importer+'. Rebuild the runtime with scripts/setup_runtime.py.')
 
 
 def main(request_path, generation_path, directory):
@@ -47,7 +62,7 @@ def main(request_path, generation_path, directory):
     import jax
     if not jax.config.x64_enabled or any(d.platform != 'cpu' for d in jax.devices()):
         raise RuntimeError('Importer requires float64 CPU JAX')
-    from ..root_io import load_caching_nll, open_workspace
+    from ..root_io import combine_version, load_caching_nll, open_workspace
     from ..tensor.model import from_workspace
     from ..dataset_identity import workspace_dataset_identity
     from ..methods.workspace import digest
@@ -55,17 +70,20 @@ def main(request_path, generation_path, directory):
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
     selected = config.get('dataset') is not None
-    assert generation['status'] == ('selected_native_v10_dataset' if selected else
-                                    'generated_native_v10_nominal_asimov' if multidim
-                                    else 'generated_native_v10_background_asimov')
+    assert generation['status'] == ('selected_dataset' if selected else
+                                    'generated_nominal_asimov' if multidim
+                                    else 'generated_background_asimov')
     assert generation['config'] == config
     if not multidim:
         assert generation['signal_strength'] == 0.
     assert digest(generation['workspace']) == generation['workspace_sha256']
     root = load_caching_nll()
-    # The CMSSW runtime's importer venv has 11.0.0; pip mode imports with its native wheel (PIP_NATIVE).
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') not in ('11.0.0', *PIP_NATIVE):
-        raise RuntimeError('Importer must use pip Combine 11.0.0, '+', '.join(PIP_NATIVE)+' / ROOT 6.40.00')
+    importer = combine_version()
+    # Pip ROOT 6.40 with its Combine, or, in a CMSSW environment, the native stack itself.
+    if ((root.gROOT.GetVersion() != '6.40.00' or importer not in IMPORTER)
+            and (importer, root.gROOT.GetVersion()) != (generation['combine_version'], generation['root_version'])):
+        raise RuntimeError('Importer must use pip Combine '+', '.join(IMPORTER)+' / ROOT 6.40.00, or the native stack')
+    check_importer(importer, generation['combine_version'])
     cbshape, bounds = native_conventions(generation['root_version'])
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
@@ -85,6 +103,9 @@ def main(request_path, generation_path, directory):
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':
         raise NotImplementedError('RooMultiPdf requires explicit --discrete-policy profile or fixed')
+    if config.get('save_workspace') and any(c.get('profiled') for c in choices.values()):
+        raise NotImplementedError('--saveWorkspace does not yet record profiled RooMultiPdf choices: freeze the '
+                                  'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(
@@ -101,14 +122,14 @@ def main(request_path, generation_path, directory):
         conditional_fit=None,
         discrete_policy=config['discrete_policy'] if choices else 'profile',
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
-        native_discrete=generation.get('discrete',{}))
+        native_discrete=generation.get('discrete',{}), native_deviation=generation.get('native_deviation'))
     model.save(directory/'model')
-    report = dict(status='imported_native_v10_selected_dataset' if selected else
-        'imported_native_v10_nominal_asimov' if multidim else 'imported_native_v10_background_asimov',
+    report = dict(status='imported_selected_dataset' if selected else
+        'imported_nominal_asimov' if multidim else 'imported_background_asimov',
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
         dataset=dict(name=name, identity=identity), generation=generation,
-        import_root_version=root.gROOT.GetVersion(), import_combine_version=version('higgs-combine-tool'),
+        import_root_version=root.gROOT.GetVersion(), import_combine_version=importer,
         template_convention='v10_density', channels=len(model.metadata['channel_names']),
         parameters=len(model.metadata['parameter_names']), array_bytes=sum(a.nbytes for a in model.arrays.values()),
         import_seconds=time.perf_counter()-start,

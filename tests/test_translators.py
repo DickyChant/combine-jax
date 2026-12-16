@@ -120,3 +120,15 @@ def test_distinct_nodes_with_same_name_are_rejected_across_roots(root):
     second = root.RooRealVar("duplicate", "", 2., 0., 3.)
     with pytest.raises(ValueError, match="Distinct graph nodes.*duplicate"):
         default_registry().export([first, second])
+
+
+def test_equal_constants_with_same_name_are_one_node(root):
+    x = root.RooRealVar("x", "", 1., 0., 3.)
+    one, copy = root.RooConstVar("1", "1", 1.), root.RooConstVar("1", "1", 1.)
+    first, second = root.RooProduct("first", "", root.RooArgList(x, one)), root.RooProduct("second", "", root.RooArgList(x, copy))
+    nodes = default_registry().export([first, second])
+    assert nodes["first"].inputs == nodes["second"].inputs and "1" in nodes["first"].inputs
+    different = root.RooConstVar("1", "1", 2.)
+    third = root.RooProduct("third", "", root.RooArgList(x, different))
+    with pytest.raises(ValueError, match="Distinct graph nodes.*'1'"):
+        default_registry().export([first, third])

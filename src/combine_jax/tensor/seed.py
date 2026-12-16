@@ -195,6 +195,22 @@ def make_compressed_seed_scale(terms, free, colours, *, batch_size=1):
     return evaluate
 
 
+def direct_seed_function(driver):
+    """The jitted direct seed, ``((point, inputs), arrays) -> scale``, at the driver's batch width."""
+    import jax
+    from .multidim_profile import make_seed_scale
+    evaluate = make_seed_scale(driver._function, driver._seed_free, batch_size=driver.seed_batch_size)
+    return jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays))
+
+
+def halve_seed_batch(driver):
+    """After a guard trip: ``seed_batch_size`` evaluations at a time, halved as the Hessian columns are."""
+    if driver.seed_batch_size == 1:
+        return False
+    driver.seed_batch_size //= 2
+    return True
+
+
 def seed_scale(driver, point, arrays):
     """Migrad's seed scales at ``point`` for a profile driver, compiled on first use.
 
@@ -220,17 +236,13 @@ def seed_scale(driver, point, arrays):
             function = jax.jit(lambda q, arrays: evaluate((q[1][0].at[0].set(q[0]), q[1][1]), arrays))
             arguments = ((point, (driver._seed_inputs, driver._seed_plan)), arrays)
         else:
-            from .multidim_profile import make_seed_scale
-            evaluate = make_seed_scale(driver._function, driver._seed_free, batch_size=driver.seed_batch_size)
-            function = jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays))
+            function = direct_seed_function(driver)
             arguments = ((point, driver._seed_inputs), arrays)
         try:
             driver.executables[name] = driver._compile(function, arguments, name, driver._compiler_memory_limit_gib)
         except MemoryError:
-            # ``seed_batch_size`` evaluations at a time: halve as the Hessian columns do.
-            if driver.seed_batch_size == 1:
+            if not halve_seed_batch(driver):
                 raise
-            driver.seed_batch_size //= 2
     start = time.perf_counter()
     inputs = (driver._seed_inputs, driver._seed_plan) if compressed else driver._seed_inputs
     scale = jax.block_until_ready(driver.executables[name]((point, inputs), arrays))

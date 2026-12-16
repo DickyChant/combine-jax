@@ -10,6 +10,9 @@ from .graph import UnsupportedModelError
 def extract_exponential(root):
     from .root_io import load_root
     axis = root.variable()
+    if axis.isDerived():
+        from .generic_pdf import extract_function_exponential
+        return extract_function_exponential(root)
     # Combine's optimized cache selects the sole leaf parameter, rather than
     # coefficient(). Preserve this information separately from RooFit math.
     cache_parameters = None

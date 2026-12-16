@@ -103,10 +103,19 @@ def operation(op,values,scalars,b,xp=np,*,spec=None):
         last=xp.where(last>0,last,1e-6)
         selected=xp.take_along_axis(coefs,b['data_bins'],axis=1)
         return xp.where(b['data_valid'],xp.where(b['last_bin'],last[:,None],selected),0.)
-    if op in ('mixture_yields','mixture_fractions'):
-        if op=='mixture_yields':weights=coefs/xp.sum(coefs,axis=1)[:,None]
+    if op in ('mixture_yields','mixture_fractions','separable_mixture_yields','separable_mixture_fractions'):
+        if op.endswith('yields'):weights=coefs/xp.sum(coefs,axis=1)[:,None]
         else:weights=coefs+b['last_component']*(1.-xp.sum(coefs,axis=1))[:,None]
-        return xp.sum(xp.where(b['child_mask'][:,:,None],values[b['children']],0.)*weights[:,:,None],axis=1)
+        if op.startswith('mixture_'):
+            return xp.sum(xp.where(b['child_mask'][:,:,None],values[b['children']],0.)*weights[:,:,None],axis=1)
+        # sum_k w_k P_k(x) Q_k(y) on the target cells; padded components and grid cells are zero.
+        x=xp.where(b['child_mask'][:,:,None]&b['mask_x'][:,None,:],values[b['children_x']],0.)
+        y=xp.where(b['child_mask'][:,:,None]&b['mask_y'][:,None,:],values[b['children_y']],0.)
+        if (spec or {}).get('contraction')=='dense':
+            table=xp.matmul(xp.swapaxes(x*weights[:,:,None],1,2),y)
+            return xp.take_along_axis(table.reshape(table.shape[0],-1),b['cell_x']*y.shape[2]+b['cell_y'],axis=1)
+        return xp.sum(weights[:,:,None]*xp.take_along_axis(x,b['cell_x'][:,None,:],axis=2)
+                      *xp.take_along_axis(y,b['cell_y'][:,None,:],axis=2),axis=1)
     if op.startswith('vertical_'):
         table=values[b['children']];central=table[:,0,:]
         high,low=table[:,1::2,:],table[:,2::2,:]
@@ -167,10 +176,24 @@ def _stack_records(records):
     return fields
 
 
-def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
+def pack_binned_channels(nodes,channels,scalars,*,compact_data=True,separable=True):
+    """Pack channel densities as batched operators on observable grids.
+
+    Every density request lives on the distinct data points of the observables
+    it depends on (a grid), and an operator runs on the union of its inputs'
+    grids; the per-row layout is the general fallback. A RooAddPdf whose
+    components factor over disjoint groups of observables (products of
+    factors that each depend on one group) is contracted as
+    sum_k w_k P_k(x) Q_k(y) without materializing the products
+    (``separable_mixture_*``); ``separable=False`` keeps the materialized
+    mixture. Both give the same density up to floating-point reassociation.
+    """
     from ..cbshape import reject_untranslated_cache_routes
     reject_untranslated_cache_routes(nodes, [c['pdf'] for c in channels if not c.get('masked',False)])
-    channels,data_layouts,data_arrays=prepare_shape_data(channels,compact=compact_data)
+    # Rows and grids pad to a multiple of 1/16 of the next power of two (at most
+    # 1/8 extra above 16): shapes stay few for batching without doubling work.
+    row_padding='sixteenths'
+    channels,data_layouts,data_arrays=prepare_shape_data(channels,compact=compact_data,padding=row_padding)
     lookup,dynamic,constant=scalar_bindings(scalars)
     scalar_initial=np.array([constant.get(n,0.) for n in scalars.metadata['output_names']])
     add_contexts={}
@@ -215,32 +238,87 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
         nonlocal initial_size
         start=initial_size;initial_size+=rows;initial_chunks.append(np.zeros(rows))
         return np.arange(start,initial_size,dtype=np.int32)
-    def emit(op,rows,fields,children=(),coef_names=(),label='',*,spec=None):
+    def emit(op,rows,fields,children=(),coef_names=(),label='',*,spec=None,stack_children=True):
         output=allocate(rows);depth=1+max((c[2] for c in children),default=-1)
         is_dynamic=op=='select_pdf' or any(c[1] for c in children) or any(n in dynamic for n in coef_names)
-        if children:fields['children']=np.stack([c[0] for c in children])
+        if children and stack_children:fields['children']=np.stack([c[0] for c in children])
         records.append(dict(op=op,rows=rows,fields=fields,outputs=output,dynamic=is_dynamic,depth=depth,label=label,spec=spec))
         return output,is_dynamic,depth
     def fixed(values,label):
         values=np.asarray(values,dtype=np.float64).reshape(-1);output=allocate(len(values))
         initial_chunks[-1][:]=values
         folded.append(label);return output,False,-1
-    def coordinate_grid(channel_index,ch,name,mode,axes):
+    # Grids: key (channel key, axes) for the distinct data points over sorted
+    # observables, or (channel key, 'rows') for the data rows themselves.
+    # grid_info[key] = (cells, row -> cell, cell -> representative row, channel key).
+    grid_info={};projections={}
+    def axis_grid(channel_index,ch,data_axes):
         # Compress actual data coordinates, not an approximate integration grid.
-        data_axes=tuple(sorted(v for v in ch['observables'] if depends(name,v) and (mode!='integral' or v not in axes)))
         key=channel_index,data_axes
         if key not in grids:
             R=len(ch['weights'])
             if data_axes:
-                points,inverse=np.unique(np.stack([ch['coordinates'][v] for v in data_axes],axis=1),axis=0,return_inverse=True)
-                distinct=len(points);count=padded_size(distinct) if compact_data else distinct
-                if count>distinct:points=np.concatenate((points,np.repeat(points[:1],count-distinct,axis=0)))
+                points,first,inverse=np.unique(np.stack([ch['coordinates'][v] for v in data_axes],axis=1),axis=0,
+                                               return_index=True,return_inverse=True)
+                inverse=inverse.reshape(-1);distinct=len(points);count=padded_size(distinct,row_padding) if compact_data else distinct
+                if count>distinct:
+                    points=np.concatenate((points,np.repeat(points[:1],count-distinct,axis=0)))
+                    first=np.concatenate((first,np.repeat(first[:1],count-distinct)))
                 coords=dict(zip(data_axes,points.T,strict=True))
-            else:coords={};count=distinct=min(R,1);inverse=np.zeros(R,dtype=np.int32)
+            else:coords={};count=distinct=1;inverse=np.zeros(R,dtype=np.int64);first=np.zeros(1,dtype=np.int64)
             builder=GridBuilder(nodes,coords,count,lookup,dynamic,constant,emit,fixed,f'{ch["name"]}:grid:{data_axes}')
             grids[key]=(builder,coords,count,distinct,inverse)
+            grid_info[key]=(count,np.asarray(inverse,dtype=np.int64),np.asarray(first,dtype=np.int64),channel_index)
         builder,coords,count,distinct,inverse=grids[key]
         return builder,coords,count,distinct,inverse,data_axes
+    def coordinate_grid(channel_index,ch,name,mode,axes):
+        data_axes=tuple(sorted(v for v in ch['observables'] if depends(name,v) and (mode!='integral' or v not in axes)))
+        return axis_grid(channel_index,ch,data_axes)
+    def rows_grid(channel_index,ch):
+        key=channel_index,'rows'
+        if key not in grid_info:
+            index=np.arange(len(ch['weights']),dtype=np.int64);grid_info[key]=(len(index),index,index,channel_index)
+        return key
+    def scalar_grid(channel_index,ch):
+        axis_grid(channel_index,ch,());return channel_index,()
+    def project(target,source):
+        """Cell of ``source`` for every cell of ``target``; None for the identity.
+
+        A source on a subset of the target's observables (or a single cell)
+        takes one value per target cell; a target on the data rows maps each
+        row through the source's row -> cell table.
+        """
+        if target==source:return None
+        if (target,source) not in projections:
+            count,_,first,channel=grid_info[target];cells,inverse,_,source_channel=grid_info[source]
+            if cells==1:projections[target,source]=np.zeros(count,dtype=np.int64)
+            elif (source_channel!=channel or source[1]=='rows'
+                  or (target[1]!='rows' and not set(source[1])<=set(target[1]))):
+                raise UnsupportedModelError(f'Cannot project the density grid {source} onto {target}')
+            else:projections[target,source]=inverse[first]
+        return projections[target,source]
+    def on_grid(reference,target):
+        cells=project(target,reference[3])
+        return (reference[0] if cells is None else reference[0][cells],reference[1],reference[2],target)
+    def align(channel_index,ch,children):
+        """One grid for an operator: the union of its inputs' observables, or the rows."""
+        axes=set();rows=False
+        for c in children:
+            count,_,_,channel=grid_info[c[3]]
+            if channel!=channel_index:
+                if count!=1:raise UnsupportedModelError(f'{ch["name"]}: density input from another channel')
+            elif c[3][1]=='rows':rows=True
+            else:axes.update(c[3][1])
+        if rows:target=rows_grid(channel_index,ch)
+        else:target=(channel_index,tuple(sorted(axes)));axis_grid(channel_index,ch,target[1])
+        return target,[on_grid(c,target) for c in children]
+    def emit_on(channel_index,ch,op,fields,children,coef_names=(),label='',*,spec=None):
+        target,aligned=align(channel_index,ch,children)
+        return (*emit(op,grid_info[target][0],fields,aligned,coef_names,label,spec=spec),target)
+    def fixed_scalar(channel_index,ch,value,label):
+        return (*fixed(np.array([value],dtype=np.float64),label),scalar_grid(channel_index,ch))
+    def fixed_rows(channel_index,ch,values,label):
+        return (*fixed(values,label),rows_grid(channel_index,ch))
     def analytic_grid(channel_index,ch,name,mode,axes,label):
         builder,coords,count,distinct,inverse,data_axes=coordinate_grid(channel_index,ch,name,mode,axes)
         coordinates={**coords,**{v:np.zeros(count) for v in axes if v not in coords}}
@@ -256,7 +334,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
             fields['child_mask']=np.ones(len(parameters),dtype=bool)
             result=emit(op,count,fields,[builder.reference(v) for v in parameters],label=label)
         grid_queries.append(dict(name=label,coordinate_axes=data_axes,grid_rows=count,distinct_grid_rows=distinct,data_rows=len(inverse),folded=not result[1]))
-        return result[0][inverse],result[1],result[2]
+        return (*result,(channel_index,data_axes))
     def numeric_query(channel_index,ch,name,mode,axes,label):
         cls,inputs,a=nodes[name];rows=len(ch['weights'])
         if cls=='RooGenericPdf' and mode=='value':
@@ -265,7 +343,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
             result=builder.reference(value)
             grid_queries.append(dict(name=label,coordinate_axes=data_axes,grid_rows=count,distinct_grid_rows=distinct,
                 data_rows=len(inverse),folded=not result[1]))
-            return result[0][inverse],result[1],result[2]
+            return (*result,(channel_index,data_axes))
         if mode=='integral':
             if len(axes)!=1:raise UnsupportedModelError(f'{label}: numerical normalization requires one axis')
             axis=axes[0]
@@ -276,7 +354,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
         if not math.isfinite(low+high) or high<=low:raise UnsupportedModelError(f'{label}: invalid numerical bounds')
         if cls=='RooGenericPdf':
             folded=a['fixed_normalizations'].get(axis)
-            if folded and tuple(folded['bounds'])==(low,high):return fixed(np.full(rows,folded['value']),label)
+            if folded and tuple(folded['bounds'])==(low,high):return fixed_scalar(channel_index,ch,folded['value'],label)
             if axis not in inputs or any(depends(n,axis) for n in inputs if n!=axis):
                 raise UnsupportedModelError(f'{label}: numerical GenericPdf requires a direct axis and independent arguments')
             names=tuple(n for n in inputs if n!=axis)
@@ -299,63 +377,146 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
         if mode=='value':fields['data']=np.asarray(ch['coordinates'][axis],dtype=np.float64)
         count=1 if mode=='integral' else rows
         result=emit(op,count,fields,coef_names=tuple(n for n in names if n),label=label,spec=spec)
-        return (np.broadcast_to(result[0],(rows,)),result[1],result[2]) if mode=='integral' else result
+        return (*result,scalar_grid(channel_index,ch) if mode=='integral' else rows_grid(channel_index,ch))
+    def product_parts(channel_index,ch,name,mode,axes):
+        """RooProdPdf factors as ('request', name, mode, axes) or ('unit', name) and a constant; None for joint normalizations."""
+        _,inputs,a=nodes[name];label=f'{ch["name"]}:{name}:{mode}:{axes}'
+        joint=a.get('joint_spline_cheby') or a.get('joint_numeric_product')
+        if mode=='density' and axes and joint:return None
+        factor=1.;parts=[]
+        if mode=='density' and axes:
+            normalizations=product_normalizations(name,nodes[name],axes,depends)
+            parts=[('request',n,'density',norm) for n,norm in zip(inputs,normalizations,strict=True) if norm]
+        elif mode=='integral':
+            used=set()
+            for n in inputs:
+                selected=tuple(v for v in axes if depends(n,v))
+                if used&set(selected) and not (joint and axes==(joint['axis'],)):
+                    raise UnsupportedModelError(f'{label}: overlapping raw product integral')
+                used.update(selected)
+                parts.append(('unit',n) if joint and axes==(joint['axis'],) and n in joint.get('unit_integral_factors',())
+                             else ('request',n,'integral',selected))
+            factor=math.prod(nodes[v][2]['maximum']-nodes[v][2]['minimum'] for v in set(axes)-used)
+        else:parts=[('request',n,'value',()) for n in inputs]
+        return parts,factor
+    def factor_refs(channel_index,ch,name,mode,axes):
+        """Grid references whose product is request(name, mode, axes), leaving RooProdPdf products unmaterialized."""
+        axes=tuple(sorted(axes))
+        if mode=='integral' and not axes:mode='value'
+        cls,_,a=nodes[name]
+        if cls=='RooMultiPdf' and not a.get('profiled'):return factor_refs(channel_index,ch,a['selected'],mode,axes)
+        if cls=='RooProdPdf':
+            parts=product_parts(channel_index,ch,name,mode,axes)
+            if parts is not None:
+                specs,factor=parts
+                refs=[r for spec in specs if spec[0]=='request' for r in factor_refs(channel_index,ch,*spec[1:])]
+                if factor!=1.:refs.append(fixed_scalar(channel_index,ch,factor,f'{ch["name"]}:{name}:{mode}:{axes}:factor'))
+                return refs
+        return [request(channel_index,ch,name,mode,axes)]
+    def separable_mixture(channel_index,ch,specs,fields,coefs,kind,label):
+        """sum_k w_k P_k(x) Q_k(y) when the components' factors split the observables into independent groups.
+
+        Observables are linked when one factor depends on both; with two or
+        more groups, X is the first group and Y the others. P_k is the product
+        of component k's factors on X (and its constants), Q_k on Y. A dense
+        contraction forms the full X x Y table when it is no larger than twice
+        the target grid; otherwise each cell takes its row of P and Q.
+        """
+        if not separable:return None
+        components=[factor_refs(channel_index,ch,*spec) for spec in specs]
+        parent={}
+        def find(v):
+            while parent.setdefault(v,v)!=v:v=parent[v]
+            return v
+        for refs in components:
+            for r in refs:
+                count,_,_,channel=grid_info[r[3]]
+                if channel!=channel_index:
+                    if count!=1:return None
+                    continue
+                if r[3][1]=='rows':return None
+                for v in r[3][1]:parent[find(v)]=find(r[3][1][0])
+        groups=defaultdict(list)
+        for v in list(parent):groups[find(v)].append(v)
+        if len(groups)<2:return None
+        groups=sorted(tuple(sorted(g)) for g in groups.values())
+        X=groups[0];Y=tuple(sorted(v for g in groups[1:] for v in g));T=tuple(sorted(X+Y))
+        for axes in (X,Y,T):axis_grid(channel_index,ch,axes)
+        gx,gy,gt=((channel_index,axes) for axes in (X,Y,T))
+        nx,ny,nt=(grid_info[g][0] for g in (gx,gy,gt))
+        def product(refs,grid,side):
+            if not refs:return on_grid(fixed_scalar(channel_index,ch,1.,f'{label}:{side}:unit'),grid)
+            if len(refs)==1:return on_grid(refs[0],grid)
+            reference=emit_on(channel_index,ch,'product',dict(child_mask=np.ones(len(refs),dtype=bool),factor=np.array(1.)),
+                              refs,label=f'{label}:{side}')
+            return on_grid(reference,grid)
+        xs=[];ys=[]
+        for k,refs in enumerate(components):
+            in_x=[r for r in refs if grid_info[r[3]][3]!=channel_index or set(r[3][1])<=set(X)]
+            xs.append(product(in_x,gx,f'x{k}'));ys.append(product([r for r in refs if not any(r is s for s in in_x)],gy,f'y{k}'))
+        # The table shape is part of the batching key: instances batch only with
+        # the same X x Y table, so padding never enlarges a dense contraction.
+        dense=nx*ny<=2*nt and nx*ny<2**31
+        fields={**fields,'children_x':np.stack([r[0] for r in xs]).astype(np.int32),
+                'children_y':np.stack([r[0] for r in ys]).astype(np.int32),
+                'mask_x':np.ones(nx,dtype=bool),'mask_y':np.ones(ny,dtype=bool),
+                'cell_x':project(gt,gx).astype(np.int32),'cell_y':project(gt,gy).astype(np.int32)}
+        result=emit('separable_'+kind,nt,fields,xs+ys,coefs,label,
+                    spec=dict(contraction='dense',table=[nx,ny]) if dense else dict(contraction='rows'),stack_children=False)
+        return (*result,gt)
     def request(channel_index,ch,name,mode,axes):
         axes=tuple(sorted(axes));key=channel_index,name,mode,axes
         if key in cache:return cache[key]
         cls,inputs,a=nodes[name];R=len(ch['weights']);coords=ch['coordinates'];label=f'{ch["name"]}:{name}:{mode}:{axes}'
         if mode=='integral' and not axes:mode='value'
+        def divide():
+            children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
+            return emit_on(channel_index,ch,'divide',{},children,label=label)
         if cls in FAST_CLASSES:
             output=allocate(R);query_name=f'q{len(fast_requests)}'
             fast_requests.append(dict(name=query_name,pdf=name,mode=mode,axes=axes,coordinates=coords))
-            fast_bindings.append((output,query_name));result=output,name not in fixed_histograms,0
+            fast_bindings.append((output,query_name));result=output,name not in fixed_histograms,0,rows_grid(channel_index,ch)
         elif cls=='RooMultiPdf':
             if a.get('profiled'):
                 children=[request(channel_index,ch,n,mode,axes) for n in a['alternatives']]
-                result=emit('select_pdf',R,dict(category=np.array(category_lookup[a['category']],dtype=np.int32)),
+                result=emit_on(channel_index,ch,'select_pdf',dict(category=np.array(category_lookup[a['category']],dtype=np.int32)),
                     children,label=label)
             else:result=request(channel_index,ch,a['selected'],mode,axes)
         elif cls in ANALYTIC_CLASSES:
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+            if mode=='density':result=divide()
             else:
                 op,fields,coefs=pack_analytic_query(name,nodes[name],mode,axes,coords,nodes,lookup,depends,R,allow_grid=True)
                 if compact_data or any(n and n not in lookup for n in coefs):result=analytic_grid(channel_index,ch,name,mode,axes,label)
-                else:result=emit(op,R,fields,coef_names=coefs,label=label)
+                else:result=(*emit(op,R,fields,coef_names=coefs,label=label),rows_grid(channel_index,ch))
         elif cls in NUMERIC_CLASSES:
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+            if mode=='density':result=divide()
             else:result=numeric_query(channel_index,ch,name,mode,axes,label)
         elif cls=='RooAddPdf':
             context_mode='density' if mode=='density' and axes else 'raw'
             if add_contexts.setdefault(name,context_mode)!=context_mode:
                 raise UnsupportedModelError(f'{label}: mixed raw/normalized RooAddPdf contexts require native cache resolution')
-            children=[]
-            for n in a['pdfs']:
-                selected=tuple(axis for axis in axes if depends(n,axis)) if mode=='integral' else axes
-                child=request(channel_index,ch,n,mode,selected)
-                children.append(child)
-            coefs=a['coefs'];fields=scalar_fields(coefs,minimum=len(children))
-            fields['child_mask']=np.ones(len(children),dtype=bool)
+            specs=[(n,mode,tuple(axis for axis in axes if depends(n,axis)) if mode=='integral' else axes) for n in a['pdfs']]
+            coefs=a['coefs'];fields=scalar_fields(coefs,minimum=len(specs))
+            fields['child_mask']=np.ones(len(specs),dtype=bool)
             if not a['extended']:
-                last=np.zeros(len(children));last[-1]=1.;fields['last_component']=last
-            if len(coefs)!=(len(children) if a['extended'] else len(children)-1):raise UnsupportedModelError(f'{label}: invalid mixture layout')
-            result=emit('mixture_yields' if a['extended'] else 'mixture_fractions',R,fields,children,coefs,label)
+                last=np.zeros(len(specs));last[-1]=1.;fields['last_component']=last
+            if len(coefs)!=(len(specs) if a['extended'] else len(specs)-1):raise UnsupportedModelError(f'{label}: invalid mixture layout')
+            kind='mixture_yields' if a['extended'] else 'mixture_fractions'
+            result=separable_mixture(channel_index,ch,specs,fields,coefs,kind,label)
+            if result is None:
+                children=[request(channel_index,ch,*spec) for spec in specs]
+                result=emit_on(channel_index,ch,kind,fields,children,coefs,label)
         elif cls=='SimpleProdPdf':
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+            if mode=='density':result=divide()
             else:
                 selected=(simple_product_axes(inputs,a['settings'],axes,depends) if mode=='integral' else [()]*len(inputs))
                 children=[request(channel_index,ch,n,mode,chosen) for n,chosen in zip(inputs,selected,strict=True)]
-                result=(emit('product',R,dict(child_mask=np.ones(len(children),dtype=bool),factor=np.array(1.)),children,label=label)
-                    if children else fixed(np.ones(R),label))
+                result=(emit_on(channel_index,ch,'product',dict(child_mask=np.ones(len(children),dtype=bool),factor=np.array(1.)),children,label=label)
+                    if children else fixed_scalar(channel_index,ch,1.,label))
         elif cls=='RooProdPdf':
-            factor=1.;children=[]
-            joint=a.get('joint_spline_cheby') or a.get('joint_numeric_product')
-            if mode=='density' and axes and joint:
+            parts=product_parts(channel_index,ch,name,mode,axes)
+            if parts is None:
+                joint=a.get('joint_spline_cheby') or a.get('joint_numeric_product')
                 if axes!=(joint['axis'],) or tuple(nodes[joint['axis']][2][n] for n in ('minimum','maximum'))!=tuple(joint['bounds']):
                     raise UnsupportedModelError(f'{label}: joint product normalization axis/range changed')
                 raw=request(channel_index,ch,name,'value',())
@@ -373,32 +534,19 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                     op='numeric_linear_basis_integral'
                     if len(joint.get('coefficient_groups',()))>1:
                         op='numeric_product_basis_integral';spec['coefficient_groups']=joint['coefficient_groups']
-                denominator=emit(op,1,fields,coef_names=tuple(n for n in joint['coefs'] if n),label=label+':joint_denominator',spec=spec)
-                denominator=(np.broadcast_to(denominator[0],(R,)),*denominator[1:])
-                result=emit('divide',R,{},[raw,denominator],label=label)
-                cache[key]=result;return result
-            if mode=='density' and axes:
-                normalizations=product_normalizations(name,nodes[name],axes,depends)
-                children=[request(channel_index,ch,n,'density',norm) for n,norm in zip(inputs,normalizations,strict=True) if norm]
-            elif mode=='integral':
-                used=set()
-                for n in inputs:
-                    selected=tuple(v for v in axes if depends(n,v))
-                    if used&set(selected) and not (joint and axes==(joint['axis'],)):
-                        raise UnsupportedModelError(f'{label}: overlapping raw product integral')
-                    used.update(selected)
-                    children.append(fixed(np.ones(R),label+':unit:'+n) if joint and axes==(joint['axis'],) and n in joint.get('unit_integral_factors',())
-                                    else request(channel_index,ch,n,'integral',selected))
-                factor=math.prod(nodes[v][2]['maximum']-nodes[v][2]['minimum'] for v in set(axes)-used)
-            else:children=[request(channel_index,ch,n,'value',()) for n in inputs]
-            result=(emit('product',R,dict(child_mask=np.ones(len(children),dtype=bool),factor=np.array(factor)),children,label=label)
-                if children else fixed(np.full(R,factor),label))
-        elif cls=='VerticalInterpPdf':
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+                denominator=(*emit(op,1,fields,coef_names=tuple(n for n in joint['coefs'] if n),label=label+':joint_denominator',spec=spec),
+                             scalar_grid(channel_index,ch))
+                result=emit_on(channel_index,ch,'divide',{},[raw,denominator],label=label)
             else:
-                child_index,child_channel,rows=channel_index,ch,R
+                specs,factor=parts
+                children=[request(channel_index,ch,*spec[1:]) if spec[0]=='request' else fixed_scalar(channel_index,ch,1.,label+':unit:'+spec[1])
+                          for spec in specs]
+                result=(emit_on(channel_index,ch,'product',dict(child_mask=np.ones(len(children),dtype=bool),factor=np.array(factor)),children,label=label)
+                    if children else fixed_scalar(channel_index,ch,factor,label))
+        elif cls=='VerticalInterpPdf':
+            if mode=='density':result=divide()
+            else:
+                child_index,child_channel=channel_index,ch
                 if mode=='integral' and R and not any(depends(name,v) for v in ch['observables'] if v not in axes):
                     # Match RooRealIntegral's full-normalization cache at the
                     # first positive row, before/after optional row compaction.
@@ -407,19 +555,16 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                     child_index=(channel_index,'normalization',axes)
                     child_channel={**ch,'weights':np.ones(1),
                         'coordinates':{v:np.asarray(x)[anchor:anchor+1] for v,x in coords.items()}}
-                    rows=1
                 children=[request(child_index,child_channel,n,mode,axes) for n in a['functions']]
                 if len(children)!=2*len(a['coefs'])+1 or a['algorithm']<0 or a['region']<0:raise UnsupportedModelError(f'{label}: invalid vertical interpolation')
                 fields=scalar_fields(a['coefs'],minimum=0)
                 fields.update(region=np.array(a['region'],dtype=np.float64),pdf_floor=np.array(a['pdf_floor'],dtype=np.float64),
                     second_floor=np.array(a['integral_floor'] if mode=='integral' else a['pdf_floor'],dtype=np.float64))
                 op=f'vertical_{a["algorithm"]}' if a['algorithm'] in (0,1) else 'vertical_polynomial'
-                result=emit(op,rows,fields,children,a['coefs'],label)
-                if rows!=R:result=(np.broadcast_to(result[0],(R,)),*result[1:])
+                result=emit_on(child_index,child_channel,op,fields,children,a['coefs'],label)
+                if child_index!=channel_index:result=(*result[:3],scalar_grid(channel_index,ch))
         elif cls=='RooParametricHist':
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+            if mode=='density':result=divide()
             else:
                 names=(*a['coefs'],*a['morphs']);fields=scalar_fields(names)
                 count=len(a['coefs']);morph_count=len(a['morphs'])
@@ -428,24 +573,22 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                     diffs=np.asarray(a['diffs']),sums=np.asarray(a['sums']),region=np.array(a['region'],dtype=np.float64))
                 if mode=='integral':
                     if tuple(axes)!=tuple(a['axes']):raise UnsupportedModelError(f'{label}: parametric histogram requires its full axis integral')
-                    result=emit('parametric1d_sum',R,{**fields,'broadcast':np.zeros(R)},coef_names=names,label=label)
+                    result=(*emit('parametric1d_sum',1,{**fields,'broadcast':np.zeros(1)},coef_names=names,label=label),scalar_grid(channel_index,ch))
                 else:
                     edge=np.asarray(a['edges'][0]);width=np.asarray(a['widths'][0]);x=np.asarray(coords[a['axes'][0]])
                     if len(edge)!=count+1 or width.shape!=(count,) or np.any(np.diff(edge)<=0):
                         raise UnsupportedModelError(f'{label}: invalid parametric histogram geometry')
                     index=np.clip(np.searchsorted(edge,x,side='right')-1,0,count-1).astype(np.int32)
                     fields.update(data_bins=index,data_valid=(x>=edge[0])&(x<edge[-1]),volume=width[index])
-                    result=emit('parametric1d_bins',R,fields,coef_names=names,label=label)
+                    result=(*emit('parametric1d_bins',R,fields,coef_names=names,label=label),rows_grid(channel_index,ch))
         elif cls in ('RooParametricHist2D','RooParametricStepFunction'):
-            if mode=='density':
-                children=[request(channel_index,ch,name,m,axes) for m in ('value','integral')]
-                result=emit('divide',R,{},children,label=label)
+            if mode=='density':result=divide()
             else:
                 coefs=a['coefs'];fields=scalar_fields(coefs)
                 if mode=='integral':
                     if set(axes)!=set(a['axes']):raise UnsupportedModelError(f'{label}: parametric template requires a full joint integral')
-                    result=(fixed(np.ones(R),label) if cls=='RooParametricStepFunction'
-                        else emit('coef_sum',R,{**fields,'broadcast':np.zeros(R)},coef_names=coefs,label=label))
+                    result=(fixed_scalar(channel_index,ch,1.,label) if cls=='RooParametricStepFunction'
+                        else (*emit('coef_sum',1,{**fields,'broadcast':np.zeros(1)},coef_names=coefs,label=label),scalar_grid(channel_index,ch)))
                 elif cls=='RooParametricStepFunction':
                     e=np.asarray(a['edges']);x=np.asarray(coords[a['axes'][0]])
                     if len(coefs)!=len(e)-2 or np.any(np.diff(e)<=0):raise UnsupportedModelError(f'{label}: invalid step geometry')
@@ -453,7 +596,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                     widths=np.zeros(len(fields['coefs']));widths[:len(coefs)]=np.diff(e)[:-1]
                     fields.update(data_bins=np.minimum(index,max(0,len(coefs)-1)).astype(np.int32),last_bin=index==len(coefs),
                         data_valid=(x>=e[0])&(x<e[-1]),widths=widths,last_width=np.array(e[-1]-e[-2],dtype=np.float64))
-                    result=emit('step_bins',R,fields,coef_names=coefs,label=label)
+                    result=(*emit('step_bins',R,fields,coef_names=coefs,label=label),rows_grid(channel_index,ch))
                 else:
                     indices=[];valid=np.ones(R,dtype=bool);volume=np.ones(R)
                     if len(coefs)!=math.prod(a['shape']) or len(a['axes'])!=2:raise UnsupportedModelError(f'{label}: invalid parametric grid')
@@ -461,11 +604,11 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                         x=np.asarray(coords[axis]);idx=np.clip(np.searchsorted(e,x,side='right')-1,0,len(e)-2)
                         indices.append(idx);valid&=(x>=e[0])&(x<e[-1]);volume*=np.asarray(width)[idx]
                     fields.update(data_bins=(indices[1]*a['shape'][0]+indices[0]).astype(np.int32),data_valid=valid,volume=volume)
-                    result=emit('parametric_bins',R,fields,coef_names=coefs,label=label)
+                    result=(*emit('parametric_bins',R,fields,coef_names=coefs,label=label),rows_grid(channel_index,ch))
         elif cls=='RooUniform':
             if mode!='value' and not set(axes)<=set(inputs):raise UnsupportedModelError(f'{label}: incompatible uniform normalization')
             volume=math.prod(nodes[v][2]['maximum']-nodes[v][2]['minimum'] for v in axes)
-            result=fixed(np.full(R,1. if mode=='value' else volume if mode=='integral' else 1./volume),label)
+            result=fixed_scalar(channel_index,ch,1. if mode=='value' else volume if mode=='integral' else 1./volume,label)
         elif cls=='RooHistPdf':
             if mode!='value':
                 remaining,edges,table=integral_table(label,a,axes,
@@ -473,13 +616,13 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
                 indices=tuple(np.clip(np.searchsorted(edge,np.asarray(coords[axis]),side='right')-1,0,len(edge)-2)
                               for axis,edge in zip(remaining,edges,strict=True))
                 denominator=np.broadcast_to(table[indices] if remaining else table,(R,))
-            if mode=='integral':result=fixed(denominator,label)
+            if mode=='integral':result=fixed_rows(channel_index,ch,denominator,label)
             else:
                 index=[];valid=np.ones(R,dtype=bool)
                 for axis,e in zip(a['axes'],a['edges'],strict=True):
                     x=np.asarray(coords[axis]);index.append(np.clip(np.searchsorted(e,x,side='right')-1,0,len(e)-2));valid&=(x>=e[0])&(x<=e[-1])
                 value=np.where(valid,np.maximum(np.asarray(a['values'])[tuple(index)],0.),0.)
-                result=fixed(value if mode=='value' else value/denominator,label)
+                result=fixed_rows(channel_index,ch,value if mode=='value' else value/denominator,label)
         else:raise UnsupportedModelError(f'{label}: unsupported binned PDF {cls}')
         cache[key]=result;return result
     channel_records=[]
@@ -501,7 +644,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
         if weights.ndim!=1 or not np.all(np.isfinite(weights)) or np.any(weights<0):raise UnsupportedModelError(f'{ch["name"]}: invalid weights')
         if any(n not in ch['coordinates'] or np.shape(ch['coordinates'][n])!=weights.shape or not np.all(np.isfinite(ch['coordinates'][n])) for n in ch['observables']):
             raise UnsupportedModelError(f'{ch["name"]}: invalid data coordinates')
-        density=request(i,ch,ch['pdf'],'density',ch['observables']);fields=scalar_fields(a['coefs'])
+        density=on_grid(request(i,ch,ch['pdf'],'density',ch['observables']),rows_grid(i,ch));fields=scalar_fields(a['coefs'])
         correction_table=np.zeros((len(discrete),max_choices))
         fixed_correction=correction(ch['pdf'],correction_table)
         fields=dict(densities=density[0],weights=weights,rates=fields['coefs'],rate_mask=fields['coef_mask'],correction=np.array(fixed_correction))
@@ -509,7 +652,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
         channel_records.append(dict(name=ch['name'],masked=False,fields=fields,dynamic=density[1] or any(n in dynamic for n in a['coefs'])))
     if len({r['name'] for r in channel_records})!=len(channel_records):raise ValueError('Duplicate channel name')
     queries=pack_fast_queries(histograms,fast_requests);query_lookup={q['name']:q for q in queries.metadata['queries']}
-    fast_requests.clear();cache.clear();grids.clear()
+    fast_requests.clear();cache.clear();grids.clear();grid_info.clear();projections.clear()
     initial=np.concatenate(initial_chunks) if initial_chunks else np.empty(0);initial_chunks.clear()
     fast_outputs=[];fast_inputs=[]
     for output,label in fast_bindings:
@@ -557,7 +700,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True):
             dict(component='densities',schedule=schedule),dict(component='nll',schedule=nll_schedule)],
         histograms=histograms.metadata,queries=queries.metadata,program=schedule,nll_program=nll_schedule,
         scalar_names=scalars.metadata['output_names'],names=[r['name'] for r in channel_records],folded_queries=folded,folded_channels=folded_channels,
-        analytic_grid_queries=grid_queries,compact_shape_data=bool(compact_data),data_layouts=data_layouts,
+        analytic_grid_queries=grid_queries,compact_shape_data=bool(compact_data),data_layouts=data_layouts,row_padding=row_padding,
         active_pdf_classes=sorted({nodes[n][0] for n in active_pdfs}),discrete_categories=discrete,
         scope='All supplied binned channels, with explicit normalization requests, fixed folding and batched density/NLL reductions.'),arrays)
     validate_binned_channels(result)
@@ -569,11 +712,12 @@ def unpack_binned(bundle):
 
 
 def _claim_outputs(values,seen):
-    """Certify disjoint scatter destinations without Python objects per index."""
+    """Certify disjoint scatter destinations in linear time: no index already claimed or repeated."""
     flat=values.reshape(-1)
-    if np.any(seen[flat]) or np.unique(flat).size!=flat.size:
-        raise ValueError('Repeated binned outputs')
-    seen[flat]=True
+    if not flat.size:return
+    if np.any(seen[flat]):raise ValueError('Repeated binned outputs')
+    before=np.count_nonzero(seen);seen[flat]=True
+    if np.count_nonzero(seen)-before!=flat.size:raise ValueError('Repeated binned outputs')
 
 
 def validate_binned_channels(bundle):
@@ -609,7 +753,7 @@ def validate_binned_channels(bundle):
             b={k:a[n] for k,n in batch['buffers'].items()}
             op=batch['operation']
             allowed=ANALYTIC_OPERATIONS|GRID_ANALYTIC_OPERATIONS|GRID_OPERATIONS|NUMERIC_OPERATIONS|{'divide','product','coef_sum','parametric_bins','parametric1d_bins','parametric1d_sum','step_bins','mixture_yields','mixture_fractions',
-                     'vertical_0','vertical_1','vertical_polynomial','select_pdf'}
+                     'vertical_0','vertical_1','vertical_polynomial','select_pdf','separable_mixture_yields','separable_mixture_fractions'}
             if op not in ({'extended_binned_mixture'} if is_nll else allowed):raise ValueError('Unknown binned operation')
             indices(b['outputs'],len(m['names']) if is_nll else N,'outputs')
             if b['outputs'].ndim!=(1 if is_nll else 2):raise ValueError('Invalid binned output rank')
@@ -623,7 +767,21 @@ def validate_binned_channels(bundle):
                 if n in b:
                     indices(b[n],N,n)
                     if b[n].ndim!=(3 if n=='children' else 2) or b[n].shape[0]!=H or b[n].shape[-1]!=R:raise ValueError('Invalid density gather shape')
-            if 'child_mask' in b and (b['child_mask'].dtype!=bool or b['child_mask'].shape!=b['children'].shape[:2]):raise ValueError('Invalid child mask')
+            if 'children' in b and 'child_mask' in b and (b['child_mask'].dtype!=bool or b['child_mask'].shape!=b['children'].shape[:2]):raise ValueError('Invalid child mask')
+            if op.startswith('separable_mixture_'):
+                K=b['coefs'].shape[1]
+                if b['child_mask'].dtype!=bool or b['child_mask'].shape!=(H,K) or (batch.get('spec') or {}).get('contraction') not in ('dense','rows'):
+                    raise ValueError('Invalid separable mixture layout')
+                for side in ('x','y'):
+                    children,mask,cell=b['children_'+side],b['mask_'+side],b['cell_'+side]
+                    indices(children,N,'children_'+side);indices(cell,max(children.shape[2],1),'cell_'+side)
+                    if (children.ndim!=3 or children.shape[:2]!=(H,K) or mask.dtype!=bool or mask.shape!=(H,children.shape[2])
+                            or cell.shape!=(H,R) or not np.all(np.take_along_axis(mask,cell,axis=1))):
+                        raise ValueError('Invalid separable mixture grids')
+                if batch['spec']['contraction']=='dense':
+                    table=[b['children_x'].shape[2],b['children_y'].shape[2]]
+                    if batch['spec'].get('table')!=table or table[0]*table[1]>=2**31:
+                        raise ValueError('Invalid dense separable mixture table')
             if 'data_bins' in b:
                 indices(b['data_bins'],b['coefs'].shape[1],'data_bins')
                 if b['data_bins'].shape!=(H,R) or b['data_valid'].shape!=(H,R) or b['data_valid'].dtype!=bool:raise ValueError('Invalid data gather')
@@ -648,6 +806,7 @@ def validate_binned_channels(bundle):
                 if not discrete or b['correction_table'].shape!=(H,len(discrete),max(entry['count'] for entry in discrete)):
                     raise ValueError('Invalid discrete correction table')
             if op.startswith('mixture_') and b['children'].shape[1]!=b['coefs'].shape[1]:raise ValueError('Mixture component/rate mismatch')
+            if op.startswith('separable_mixture_') and 'children' in b:raise ValueError('Separable mixture takes grid children only')
             if op.startswith('vertical_') and b['children'].shape[1]!=2*b['coefs'].shape[1]+1:raise ValueError('Vertical component/morph mismatch')
             if op in ANALYTIC_OPERATIONS|GRID_ANALYTIC_OPERATIONS:validate_analytic_fields(op,b,R)
             if op in GRID_OPERATIONS:validate_grid_fields(op,b,R)

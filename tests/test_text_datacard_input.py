@@ -69,7 +69,7 @@ def test_a_text_datacard_is_converted_before_the_native_stage(tmp_path, monkeypa
         controller.run_limits(args, method=method)
     model = tmp_path/'work/text2workspace.root'
     assert list(calls) == ['device_check', 'text2workspace', 'native_asimov']
-    assert calls['text2workspace'] == [str(script), '-m', '125.000000', '--verbose', '2', *for_fits, str(CARD),
+    assert calls['text2workspace'] == [str(script), '-m', '120.000000', '--verbose', '2', *for_fits, str(CARD),
                                        '-b', '-o', str(model), '--X-allow-no-signal', '-P', 'a b']
     assert json.loads((tmp_path/'work/request.json').read_text())['workspace'] == str(model)
     receipt = json.loads((tmp_path/'out.json').read_text())

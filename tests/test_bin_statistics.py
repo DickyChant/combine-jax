@@ -196,3 +196,29 @@ def test_zero_error_profile_is_history_dependent_in_combine(root, template_path)
         nodes[name] = replace(node, attrs={**node.attrs, "errors": np.zeros_like(node.attrs["errors"])})
     context = Evaluation(nodes, likelihood.registry, likelihood.parameter_names, likelihood.initial)
     assert np.isnan(likelihood.profiles[0].evaluate(context)["prop_binch_bin0"])
+
+
+def test_profile_values_are_combines_analytic_solution(template_path):
+    # Outputs that name an autoMCStats parameter (--saveSpecifiedNuis) take the analytic Barlow-Beeston
+    # solution at the fit, the value Combine's CMSHistErrorPropagator sets at every NLL evaluation.
+    from combine_jax.tensor.model import from_workspace as tensor_import, make_profile_values
+    root = load_caching_nll()
+    with open_workspace(template_path) as w:
+        model = tensor_import(w)
+        names, solve = make_profile_values(model)
+        assert names and all(n.startswith('prop_binch_bin') for n in names)
+        config = w.obj('ModelConfig')
+        nll = root.cacheutils.CachingSimNLL(config.GetPdf(), w.data('data_obs'), config.GetNuisanceParameters())
+        nll.setAnalyticBarlowBeeston(True)
+        arrays = jax.device_put(dict(model.arrays))
+        try:
+            for rate in (.5, 1., 1.7):
+                point = model.arrays['scalars__parameter_initial'].copy()
+                point[model.metadata['parameter_names'].index('r')] = rate
+                for name, x in zip(model.metadata['parameter_names'], point):
+                    w.var(name).setVal(float(x))
+                nll.getVal()
+                np.testing.assert_allclose(solve(point, arrays), [w.var(n).getVal() for n in names],
+                                           rtol=0., atol=1e-12)
+        finally:
+            nll.setAnalyticBarlowBeeston(False)

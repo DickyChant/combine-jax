@@ -8,9 +8,8 @@ def add_commands(commands):
     from .runtime.cpu_threads import add_threads_option
     p=commands.add_parser('import',help='Import a selected workspace dataset into a neutral model directory')
     p.add_argument('workspace',type=Path);p.add_argument('-o','--output',type=Path,required=True)
-    p.add_argument('--data',required=True);p.add_argument('--analysis',choices=('hig23006','hhvv','blind','synthetic'),required=True)
+    p.add_argument('--data',required=True)
     p.add_argument('--dataset-kind',choices=('asimov','observed'))
-    p.add_argument('--preset',choices=('hig23006-kl',))
     p.add_argument('--workspace-name',default='w');p.add_argument('--snapshot');p.add_argument('--poi')
     p.add_argument('--set',default='');p.add_argument('--freeze',default='');p.add_argument('--ranges',default='')
     p.add_argument('--freeze-attributes',default='');p.add_argument('--mass',type=float)
@@ -46,9 +45,8 @@ def run(args):
     os.environ['XLA_PYTHON_CLIENT_PREALLOCATE']='false'
     os.environ['JAX_PLATFORMS']='cuda' if getattr(args,'device','cpu')=='gpu' else 'cpu'
     if args.command=='import':
-        from .workspace_import import import_workspace,hig_kl_options
-        options=hig_kl_options() if args.preset else {}
-        if args.preset and args.analysis!='hig23006':raise ValueError('HIG preset requires --analysis hig23006')
+        from .workspace_import import import_workspace
+        options={}
         for name in ('snapshot','poi','mass','template_convention','cbshape_convention','profile_bounds_policy'):
             if getattr(args,name) is not None:options[name]=getattr(args,name)
         options['parameters']={**options.get('parameters',{}),**assignments(getattr(args,'set'))}
@@ -58,7 +56,7 @@ def run(args):
         flags=options.setdefault('runtime_defines',{})
         for text in args.X_rtd:
             name,_,value=text.partition('=');flags[name]=int(value or 1)
-        _,result=import_workspace(args.workspace,args.output,data=args.data,analysis=args.analysis,
+        _,result=import_workspace(args.workspace,args.output,data=args.data,
             dataset_kind=args.dataset_kind,workspace_name=args.workspace_name,discrete=args.discrete,
             discrete_profile_mode=args.discrete_profile_mode.replace('-','_'),
             compact_density=not args.no_compact_density,**options)

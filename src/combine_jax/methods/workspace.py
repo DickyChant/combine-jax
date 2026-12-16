@@ -13,18 +13,19 @@ def digest(path):
 
 
 def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
-                               no_fit_asimov=False, data='data_obs', asimov_report=None,
+                               no_fit_asimov=False, data='data_obs',
                                r_max=None, parameters=None, freeze=(), mass=125., template_convention='v10_density'):
     """Generate native Asimov rows/globals; conditional nuisance fits use JAX.
 
-    No original ROOT file is written. HHVV posterior-expected input requires a
-    hash-bound Asimov generation report, never just a renamed observed dataset.
+    No original ROOT file is written.
     """
     if run not in ('blind', 'expected'):
         raise ValueError('Only blind/expected limits are supported')
     from ..template_conventions import check_convention
     check_convention(template_convention)
-    if any('/lcg/views/' in p for p in sys.path):
+    # The CMSSW runtime's importer venv runs on the LCG view's interpreter: its standard library is
+    # under /lcg/views/, the view's packages are not on its path.
+    if any('/lcg/views/' in p and 'site-packages' in p for p in sys.path):
         raise RuntimeError('Prepare workspaces in the isolated Combine v11/ROOT 6.40 environment; GPU workers load the neutral artifact')
     from ..root_io import load_caching_nll, open_workspace
     from ..dataset_identity import workspace_dataset_identity
@@ -35,14 +36,16 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
     directory.mkdir(parents=True)
     start = time.perf_counter()
     root = load_caching_nll()
-    if root.gROOT.GetVersion() != '6.40.00' or version('higgs-combine-tool') != '11.0.0':
+    from ..runtime.native_library import IMPORTER
+    combine_version = version('higgs-combine-tool')
+    if root.gROOT.GetVersion() != '6.40.00' or combine_version not in IMPORTER:
         raise RuntimeError('Expected the isolated Combine v11 / ROOT 6.40 reference stack')
     if not root.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"'):
         raise RuntimeError('Cannot load Combine Asimov generation declarations')
     prefit = run == 'blind' or no_fit_asimov
     report = dict(status='preparing', method='AsymptoticLimits', run=run, no_fit_asimov=prefit,
         workspace=str(path), workspace_sha256=digest(path), card=str(card), card_sha256=digest(card),
-        combine_version='11.0.0', root_version='6.40.00', signal_strength=0.,template_convention=template_convention)
+        combine_version=combine_version, root_version='6.40.00', signal_strength=0.,template_convention=template_convention)
     with open_workspace(path) as workspace:
         mc = workspace.obj('ModelConfig')
         from ..graph import names, walk
@@ -83,18 +86,6 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
         from .template_asimov import variable_bin_channels, correct_asimov
         affected = variable_bin_channels(workspace) if template_convention == 'v10_density' else {}
         if not prefit:
-            if workspace.var('r_hhvv'):
-                if asimov_report is None:
-                    raise ValueError('HHVV --run expected requires a verified Asimov input report, or --noFitAsimov/--run blind')
-                proof = json.loads(Path(asimov_report).read_text())
-                if (proof.get('workspace_sha256') != report['workspace_sha256']
-                        or proof.get('dataset', {}).get('name') != data
-                        or not str(proof.get('generation_kind', '')).startswith('combine_')
-                        or 'asimov' not in str(proof.get('generation_kind', ''))):
-                    raise ValueError('Input is not a verified Asimov workspace/dataset')
-                if workspace_dataset_identity(workspace, data) != proof['dataset']['identity']:
-                    raise ValueError('Asimov input identity mismatch')
-                report['input_asimov_report_sha256'] = digest(asimov_report)
             if not workspace.data(data):
                 raise ValueError(f'Workspace has no input dataset {data}')
             if affected:
@@ -153,7 +144,7 @@ def prepare_expected_workspace(path, card, directory, *, poi=None, run='blind',
             fit_bounds_policy='workspace_ranges_asymptotic_v11',
             dataset_identity=identity, source_workspace_sha256=report['workspace_sha256'],
             conditional_fit=conditional, globals={str(v.GetName()): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
-            root_version='6.40.00', combine_version='11.0.0',template_convention=template_convention,
+            root_version='6.40.00', combine_version=combine_version,template_convention=template_convention,
             generation_correction=generation_correction)
         model.save(directory / 'model')
         report.update(status='prepared_expected_asimov', dataset=dict(name=name, identity=identity),

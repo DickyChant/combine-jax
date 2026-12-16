@@ -8,10 +8,8 @@ import sys
 import time
 
 from .fit import verify
+from .multidim_options import MAX_GLOBAL_RESTARTS
 from .resources import Resources, provenance, save_json, sha
-
-# Global refits allowed after conditional fits that went below the global fit.
-MAX_GLOBAL_RESTARTS = 3
 
 
 def resolve_impact_method(driver, config):
@@ -34,6 +32,84 @@ def resolve_impact_method(driver, config):
     return method, None
 
 
+def minuit_hesse(hessian):
+    """Minuit2's Hesse on the exact second-derivative matrix: (covariance, quality, global correlations).
+
+    MnHesse fails on a second derivative that is not positive ("2nd derivative zero"): no covariance,
+    quality 0, written as zeros, as in Combine's fit_mdf after a failed Hesse. A Hessian that is not
+    finite or not symmetric is no second-derivative matrix either. Otherwise MnPosDef
+    (``minuit_posdef``) multiplies the diagonal by 1 + 0.001 lambda_max - lambda_min when the
+    smallest eigenvalue of the correlation form is at most 1e-6 times the largest, and the inverse
+    is the covariance: quality 2 (forced positive definite) if it did, else 3
+    (Minuit2Minimizer::CovMatrixStatus). The global correlations are MnGlobalCorrelationCoeff's.
+    """
+    import numpy as np
+    from ..tensor.fitting import minuit_posdef
+    h = np.asarray(hessian, dtype=np.float64)
+    n = len(h)
+    if (not np.all(np.isfinite(h)) or not np.all(np.diag(h) > 0)
+            or np.max(np.abs(h-h.T), initial=0.) > 1e-8*max(1., np.max(np.abs(h), initial=0.))):
+        return np.zeros((n, n)), 0, np.zeros(n)
+    fixed, made = minuit_posdef((h+h.T)/2)
+    fixed = np.asarray(fixed)
+    s = 1/np.sqrt(np.diag(fixed))
+    covariance = s[:, None]*np.linalg.inv(s[:, None]*fixed*s[None, :])*s[None, :]
+    covariance = (covariance+covariance.T)/2
+    product = np.diag(covariance)*np.diag(fixed)
+    correlations = np.where((product > 0) & (product < 1), 0., np.sqrt(1-1/np.maximum(product, 1.)))
+    return covariance, 2 if bool(made) else 3, correlations
+
+
+# Minuit2's status after a failed Hesse following Migrad: 100 x 3 from Minuit2Minimizer::Hesse and
+# Migrad's 2, whose own Hesse failed at the same point; Combine's fit_mdf holds it.
+HESSE_FAILED_STATUS = 302
+
+
+def save_fit_result(driver, path, intervals=None, robust=False):
+    """--saveFitResult: the global fit and Minuit's Hesse of its exact Hessian, for RooFitResult fit_mdf.
+
+    The floating parameters are those of the global Hessian: with profiled RooMultiPdf indices, the
+    parameters of the chosen alternatives. The analytic Barlow-Beeston parameters of autoMCStats float
+    too, at their solution, as Combine's Hesse runs with the analytic minimization off
+    (``MultiDimProfiler.hesse_hessian``). The model's other parameters, such as the shape parameters
+    of the alternatives not chosen (flat at the global fit), are constant parameters, with the chosen
+    RooMultiPdf indices (``category_names``, ``category_indices``). The covariance,
+    its quality and the global correlations are ``minuit_hesse``'s; a Hessian that is no covariance
+    gives a lower quality and never stops the run, as Combine writes fit_mdf after a failed Hesse.
+    ``intervals`` (name: profile interval, as ``impacts`` gives) are the POIs' crossings, which fit_mdf
+    holds as asymmetric errors and range err68 (``minos``) where Combine's Minos (FitterAlgoBase.cc:356-360)
+    sets both ends or, failing, neither, and its --robustFit search (``robust``, FitterAlgoBase.cc:390-391)
+    puts a side it did not find at the best fit.
+    """
+    import jax
+    import numpy as np
+    hesse = driver.hesse_hessian()
+    active = hesse['active']
+    covariance, quality, correlations = minuit_hesse(jax.device_get(hesse['hessian']))
+    point = np.asarray(jax.device_get(driver.global_point))
+    constant = np.setdiff1d(np.arange(len(driver.names)), active)
+    record = next(r for r in reversed(driver.records) if r.get('kind') == 'global')
+    edm = record.get('hessian_edm')
+    if edm is None or not np.isfinite(edm):
+        edm = record.get('corrected_estimated_edm', float('nan'))
+    minos = {}
+    for name, interval in (intervals or {}).items():
+        ends = [None if interval[side]['status'] == 'unresolved' else interval[side]['value']
+                for side in ('lower', 'upper')]
+        if robust or None not in ends:
+            minos[name] = [interval['center'] if end is None else end for end in ends]
+    np.savez(path, names=np.array([driver.names[i] for i in active]+list(driver.profile_names)),
+             values=np.concatenate((point[active], hesse['profiles'])), covariance=covariance,
+             global_correlations=correlations,
+             constant_names=np.array([driver.names[i] for i in constant], dtype=str), constant_values=point[constant],
+             category_names=np.array(driver.categories, dtype=str),
+             category_indices=np.asarray(jax.device_get(driver.global_indices) if driver.categories else [], dtype=int))
+    return dict(npz=str(path), npz_sha256=sha(path), floating_parameters=int(len(active)+len(hesse['profiles'])),
+                covariance_quality=quality, status=0 if quality else HESSE_FAILED_STATUS,
+                nll=float(driver.global_value), edm=float(edm),
+                curvature_status=(driver.curvature_record or {}).get('covariance_status'), minos=minos)
+
+
 def with_global_restarts(driver, run, pois, report, save=lambda: None, max_restarts=MAX_GLOBAL_RESTARTS):
     """``run()``, refitting globally whenever a conditional fit goes below the global fit.
 
@@ -41,12 +117,18 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
     flat or multimodal direction), so nothing measured from it may be
     reported. The global fit restarts from that conditional fit's point and
     ``run`` starts again. Each restart, with the POIs before and after, is
-    listed in report['global_restarts'].
+    listed in report['global_restarts']. With ``max_restarts`` 0
+    (--jax-global-restarts 0) nothing restarts: as in Combine, such a point is
+    written as it is, and listed in report['below_global_minimum'].
     """
     import jax
     from ..methods.multidim import BelowGlobalMinimum, BELOW_GLOBAL_TOLERANCE
     restarts = report['global_restarts'] = []
+    pois = [n for n in pois if n in driver.names]  # not a POI fixed by --floatOtherPOIs 0
     ids = [driver.names.index(n) for n in pois]
+    if max_restarts == 0:
+        # below_global lists such a fit instead of raising, so run() returns once.
+        driver.below_global = report['below_global_minimum'] = []
     while True:
         report['global_values'] = dict(zip(driver.names, jax.device_get(driver.global_point).tolist()))
         try:
@@ -83,13 +165,13 @@ def main(request_path, preparation_path, output):
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
     from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking, adaptive_top_impacts,
-                                    floating_parameters, DELTA68)
+                                    default_impact_parameters, DELTA68)
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
     if preparation['generation']['config'] != config:
         raise ValueError('Generation request differs from the fit request')
-    expected_status = ('imported_native_v10_selected_dataset' if config['run'] == 'selected'
-                       else 'imported_native_v10_nominal_asimov')
+    expected_status = ('imported_selected_dataset' if config['run'] == 'selected'
+                       else 'imported_nominal_asimov')
     if preparation['status'] != expected_status:
         raise ValueError('Expected a '+expected_status+' preparation')
     path = Path(preparation['model'])
@@ -125,8 +207,13 @@ def main(request_path, preparation_path, output):
     driver = None
     try:
         method = config.get('impact_method', 'profile')
-        groups = ([tuple(config['pois'])] if config['algo'] == 'grid'
-                  else [(n,) for n in config['impact_parameters'] or ()])
+        # The POIs -P names for grid and none (all by default); the others float or are constant.
+        scanned = config.get('scan_pois') or config['pois']
+        # MultiDimFit.cc:201-203: with --saveFitResult the initial fit runs Minos, or the --robustFit
+        # search, on each POI of the list; fit_mdf holds the intervals. singles computes them anyway.
+        minos_pois = list(scanned) if config['algo'] == 'none' and config.get('save_fit_result') else []
+        groups = ([tuple(scanned)] if config['algo'] == 'grid'
+                  else [(n,) for n in [*(config['impact_parameters'] or ()), *minos_pois]])
         if config['algo'] != 'grid' and method != 'profile':
             # Batched lanes and Hesse need no conditional executable; a failed
             # lane compiles one on demand for its sequential retry.
@@ -144,25 +231,47 @@ def main(request_path, preparation_path, output):
             seed_method=config.get('seed_method', 'direct'),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
+        # Concurrent compilations stay within the RSS limit the controller enforces.
+        driver.host_memory_limit_gib = config.get('host_memory_limit_gib', 11.)
+        generation = preparation['generation']
+        # Start values of what rows name but the model does not fit (it holds them constant).
+        driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),
+                            **(generation.get('fixed_pois') or {})}
         release_compilation_cache()
         driver.compile()
         begin = time.perf_counter()
         driver.global_minimum()
         nll0 = preparation['generation']['native_initial_offset_nll']
 
+        def interval_delta():
+            # Combine's Minos crossing, or the --robustFit threshold.
+            return DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
+
         def run_method():
             if config['algo'] in ('none', 'grid'):
                 # --algo none has no points: the best-fit row only, as Combine writes it.
-                report['rows'] = scan(driver, config['pois'], config['points'], nll0=nll0)
+                # --saveInactivePOI 1 writes the POIs not scanned at each fit.
+                saved = list(generation.get('saved_nuisances') or ())
+                if config.get('save_inactive_poi'):
+                    saved += [p for p in config['pois'] if p not in scanned]
+                report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved,
+                                      categories=list(generation.get('saved_indices') or ()),
+                                      other_floating=len(config['pois'])-len(scanned)
+                                      if config.get('float_other_pois') else 0)
+                if minos_pois:
+                    report['poi_intervals'] = {p: impacts(driver, p, [p], nll0=nll0, delta_nll=interval_delta(),
+                                                          search=config['robust_fit'])[p]['interval']
+                                               for p in minos_pois}
                 return
-            delta = DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
-            if delta is None:
-                raise NotImplementedError('Native Minos error definition has not been audited for this PDF type')
+            delta = interval_delta()
             poi = config['poi']
             parameters = config['impact_parameters']
             if parameters is None:
-                parameters = floating_parameters(driver, poi)
-                report['impact_parameters'] = parameters
+                parameters, skipped = default_impact_parameters(driver, poi)
+                report.update(impact_parameters=parameters, impact_parameters_skipped=skipped)
+                if report['impact_parameters_skipped']:
+                    print('batch-impacts skips', len(report['impact_parameters_skipped']),
+                          'RooMultiPdf shape parameters; see impact_parameters_skipped', flush=True)
             ranking = None
             if config.get('impact_top'):
                 # Rank every parameter by its Hesse impact; the chosen method then runs on the leaders.
@@ -182,11 +291,12 @@ def main(request_path, preparation_path, output):
                     # Every --jax-impact-top call is padded to one lane count: one executable.
                     width = getattr(driver, 'impact_batch_size', None) or config['impact_batch']
                     output = batched_impacts(driver, poi, names, nll0=nll0, delta_nll=delta, batch_size=width,
+                                             search=config['robust_fit'],
                                              lane_count=2*chunk if ranking is not None else None)
                     report.update(impact_batch_used=driver.impact_batch_size, failed_lanes=driver.failed_lanes,
                                   impact_seed_covariance=driver.impact_seed_covariance)
                     return output
-                return impacts(driver, poi, names, nll0=nll0, delta_nll=delta)
+                return impacts(driver, poi, names, nll0=nll0, delta_nll=delta, search=config['robust_fit'])
             if ranking is None:
                 result = run(parameters)
             else:
@@ -206,7 +316,14 @@ def main(request_path, preparation_path, output):
 
         with_global_restarts(driver, run_method,
                              config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
-                             report, save)
+                             report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
+        if config.get('save_fit_result'):
+            # The POIs' intervals, as Combine's Minos or --robustFit search sets them in fit_mdf.
+            intervals = ({n: r['interval'] for n, r in report['impact_results'].items()}
+                         if config['algo'] == 'singles' else report.get('poi_intervals'))
+            report['fit_result'] = save_fit_result(driver, Path(output).with_name('fit_result.npz'), intervals,
+                                                   robust=config['robust_fit'])
+            save()
         # Fits abandoned by an unresolved interval side (reported at the range edge, as Combine's
         # robust search does) are listed, not counted as a failed run.
         unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})

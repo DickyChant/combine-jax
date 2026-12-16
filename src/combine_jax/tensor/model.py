@@ -129,20 +129,25 @@ def make_model_function(model, *, binned_gradient='ad', row_chunk_size=1024):
         tf=make_template_function(components['templates']) if 'templates' in components else None
         bf=make_binned_function(components['binned'],gradient=binned_gradient,
                                 row_chunk_size=row_chunk_size) if 'binned' in components else None
-        def function(theta,buffers):
+        def function(theta,buffers,given=None):
             values=sf(theta,buffers['scalars'])
             profiles=jnp.empty((0,),dtype=jnp.float64)
             result=jnp.sum(chf(values,buffers['channels']))+buffers['offset']
             if tf is not None:
-                template_nll,profiles,_=tf(values,buffers['templates']);result=result+jnp.sum(template_nll)
+                template_nll,profiles,_=tf(values,buffers['templates'],given);result=result+jnp.sum(template_nll)
             if bf is not None:result=result+jnp.sum(bf(values,buffers['binned']))
             return result+jnp.sum(cf(values,profiles,buffers['constraints']))
     names={key:tuple(component.arrays) for key,component in components.items()}
-    def nll(theta,arrays):
+    def nll(theta,arrays,profiles=None):
+        # ``profiles``: the analytic Barlow-Beeston parameters (make_profile_values' names) given, not solved.
         buffers={key:{n:arrays[key+'__'+n] for n in fields} for key,fields in names.items()}
         buffers['offset']=arrays['offset']
-        return function(theta,buffers)
-    return nll
+        return function(theta,buffers) if profiles is None else function(theta,buffers,profiles)
+    # Jitted: a fit evaluates the NLL at several sites (start, line search, EDM
+    # checks, discrete passes), and a jitted callee is traced and lowered once
+    # for all of them (once per argument signature) instead of at every site.
+    import jax
+    return jax.jit(nll)
 
 
 LIKELIHOOD_KINDS=('counting_likelihood','template_likelihood','binned_likelihood')
@@ -200,10 +205,11 @@ def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
         profiles=tf(values,b['templates'])[1] if tf is not None else jnp.empty((0,),dtype=jnp.float64)
         return cf(values,profiles,b['constraints'])
 
-    blocks=[('counting',counting)]
-    if tf is not None:blocks.append(('templates',templates))
-    if bf is not None:blocks.append(('binned',binned))
-    blocks.append(('constraints',constraints))
+    import jax  # each block and the term vector traced once (``make_model_function``)
+    blocks=[('counting',jax.jit(counting))]
+    if tf is not None:blocks.append(('templates',jax.jit(templates)))
+    if bf is not None:blocks.append(('binned',jax.jit(binned)))
+    blocks.append(('constraints',jax.jit(constraints)))
 
     def terms(theta,arrays):
         b=buffers(arrays);values=sf(theta,b['scalars'])
@@ -213,7 +219,29 @@ def make_model_terms(model, *, binned_gradient='ad', row_chunk_size=1024):
         if bf is not None:parts.append(bf(values,b['binned']))
         parts.append(cf(values,profiles,b['constraints']))
         return jnp.concatenate([jnp.reshape(p,(-1,)) for p in parts])
-    return terms,tuple(blocks)
+    return jax.jit(terms),tuple(blocks)
+
+
+def make_profile_values(model):
+    """The analytic Barlow-Beeston parameters (autoMCStats bins of a CMSHistErrorPropagator) solved at
+    ``theta``, the values Combine sets at every NLL evaluation: ``(names, function(theta, arrays))``.
+    A model without them gives no names and None: only template channels have them."""
+    if 'templates' not in model.metadata.get('components',{}):
+        return (),None
+    components=unpack_model(model)
+    names=tuple(components['constraints'].metadata['profile_names'])
+    if not names:
+        return names,None
+    import jax
+    from .jax_scalar import make_function
+    from .templates import make_template_function
+    sf=make_function(components['scalars']);tf=make_template_function(components['templates'])
+    fields={key:tuple(components[key].arrays) for key in ('scalars','templates')}
+
+    def solve(theta,arrays):
+        scalars,templates=({n:arrays[key+'__'+n] for n in fields[key]} for key in ('scalars','templates'))
+        return tf(sf(theta,scalars),templates)[1]
+    return names,jax.jit(solve)
 
 
 def evaluate_model_numpy(model,theta):
@@ -235,7 +263,14 @@ def evaluate_model_numpy(model,theta):
     return np.sum(constraints)+np.sum(channels)+template_sum+model.arrays['offset']
 
 
-def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',analysis=None,dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
+def profiled_categories(workspace):
+    """The RooMultiPdf indices Combine profiles: the categories in the workspace set discreteParams, which
+    text2workspace fills from the card's discrete lines (Combine.cc). The others keep their stored index."""
+    registered=workspace.genobj('discreteParams')
+    return frozenset(str(c.GetName()) for c in registered) if registered else frozenset()
+
+
+def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
     """Complete supported workspace+card import; other shapes fail by name.
 
     Existing extraction is reused once at the boundary, including exact native
@@ -261,16 +296,15 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
                 compact_shape_data=compact_shape_data,compact_density_storage=compact_density_storage,
                 template_convention=template_convention,discrete_policy=discrete_policy,
                 cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
-                analysis=analysis,dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode)
+                dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode)
         return attach_fit_policy(model,state,ranges)
     from optparse import OptionParser
     from pathlib import Path
     import hashlib
-    from importlib.metadata import version
     from HiggsAnalysis.CombinedLimit.DatacardParser import parseCard,addDatacardParserOptions
     from ..graph import walk
     from ..likelihood import from_workspace as oracle_export
-    from ..root_io import load_root
+    from ..root_io import combine_version,load_root
     parser=OptionParser();addDatacardParserOptions(parser)
     options,_=parser.parse_args([])
     datacard=Path(datacard) if datacard is not None else None
@@ -278,14 +312,13 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     if datacard is not None:
         with datacard.open() as stream:card=parseCard(stream,options)
     selection = None
-    if analysis is not None or dataset_kind is not None:
+    if dataset_kind is not None:
         from ..datasets import dataset_selection
-        selection = dataset_selection(data, analysis=analysis, kind=dataset_kind,
-                                      parameter_names=[str(v.GetName()) for v in workspace.allVars()])
+        selection = dataset_selection(data, kind=dataset_kind)
     from ..translators import default_registry
     exported=oracle_export(workspace,data=data,analytic_barlow_beeston=analytic_barlow_beeston,
-        registry=default_registry(template_convention=template_convention,profile_multipdf=discrete_policy=='profile',
-            cbshape_convention=cbshape_convention),validate_initial=False,profile_bounds_policy=profile_bounds_policy)
+        registry=default_registry(template_convention=template_convention,profile_multipdf=profiled_categories(workspace)
+            if discrete_policy=='profile' else frozenset(),cbshape_convention=cbshape_convention),validate_initial=False,profile_bounds_policy=profile_bounds_policy)
     if card is not None and set(card.bins) != {c.name for c in exported.channels}:
         raise ValueError('Datacard/workspace channel sets differ')
     nodes={n:(v.class_name,v.inputs,dict(v.attrs)) for n,v in exported.nodes.items()}
@@ -314,7 +347,7 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     channels=pack_counting_channels(nodes,counting_rows,scalars)
     provenance=dict(card=str(datacard) if datacard is not None else None,
             card_sha256=hashlib.sha256(datacard.read_bytes()).hexdigest() if datacard is not None else None,
-            combine_version=version('higgs-combine-tool'),root_version=str(root.gROOT.GetVersion()),
+            combine_version=combine_version(),root_version=str(root.gROOT.GetVersion()),
             workspace_name=str(workspace.GetName()),all_card_channels_imported=True if card is not None else None,
             channel_source='workspace_modelconfig' if card is None else 'workspace_and_datacard',
             template_convention=template_convention,
@@ -344,9 +377,8 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
         if discrete_profile_mode=='native_batched':
             registered=workspace.genobj('discreteParams')
             categories=model.metadata['components'].get('binned',{}).get('discrete_categories',[])
+            # Every profiled category is in discreteParams (profiled_categories).
             required={c['name'] for c in categories}
-            if required and not registered:
-                raise ValueError('Native discrete order is missing from workspace discreteParams')
             native_order=[str(c.GetName()) for c in registered if str(c.GetName()) in required] if registered else []
         model=attach_discrete_profile(model,nodes,rows,scalars,
             constraint_names=exported.constraints,compact_data=compact_shape_data,

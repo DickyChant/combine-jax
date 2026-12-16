@@ -23,12 +23,12 @@ def lower_cached_exponentials(nodes, channels):
     cache = {}
     audit = []
 
-    def alias(node, inputs, attrs, axes):
+    def alias(node, inputs, attrs, axes, class_name=None):
         key = node.name + '\0' + '\0'.join(axes)
         name = '__combine_jax_cached_' + hashlib.sha256(key.encode()).hexdigest()[:24]
         if name in result:
             raise UnsupportedModelError(f'{node.name}: generated cache alias collides with a graph node')
-        result[name] = replace(node, name=name, inputs=tuple(inputs),
+        result[name] = replace(node, name=name, inputs=tuple(inputs), class_name=class_name or node.class_name,
             attrs=MappingProxyType({**attrs, 'native_source_name': node.name}))
         return name
 
@@ -55,6 +55,20 @@ def lower_cached_exponentials(nodes, channels):
                     audit.append(dict(pdf=name, alias=answer, observable=axes[0],
                         coefficient=node.inputs[1], coefficient_sign=node.attrs['sign'],
                         cached_parameter=parameter, evaluator='VectorizedExponential'))
+        elif node.attrs.get('native_class') == 'RooExponential':
+            # An exponential of a function, lowered to a GenericPdf. Combine's cache
+            # sees a RooExponential: with one parameter it evaluates exp(lambda*x) over
+            # the channel observable, ignoring the function; else RooFit's own value.
+            parameters = [p for p in attrs['cache_parameters'] if p[0] not in axes]
+            if len(parameters) == 1:
+                parameter, cls = parameters[0]
+                if cls != 'RooRealVar' or len(axes) != 1:
+                    raise UnsupportedModelError(f'{name}: unvalidated optimized exponential observable/parameter binding')
+                attrs = dict(sign=1., cache_parameters=((parameter, cls),), cache_evaluator='VectorizedExponential',
+                    original_expression=node.attrs['expression'], native_source_class='RooGenericPdf')
+                answer = alias(node, (axes[0], parameter), attrs, axes, class_name='RooExponential')
+                audit.append(dict(pdf=name, alias=answer, observable=axes[0], coefficient=node.attrs['expression'],
+                    coefficient_sign=1., cached_parameter=parameter, evaluator='VectorizedExponential'))
         elif node.class_name in ('RooAddPdf', 'RooRealSumPdf', 'RooProduct'):
             field = {'RooAddPdf':'pdfs', 'RooRealSumPdf':'functions'}.get(node.class_name)
             children = tuple(attrs[field]) if field else node.inputs

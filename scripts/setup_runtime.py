@@ -9,7 +9,12 @@ import subprocess
 import sys
 import tarfile
 
-IMPORTER = 'git+https://github.com/DickyChant/combine_pypi.git@4d7101c7318394f7da6e849a642bf72c77558972'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'/'combine_jax'/'runtime'))
+from native_library import CMSSW_NATIVE  # noqa: E402
+
+# higgs-combine-tool 11.1.0.post1: Combine v11.1.0 with the createHistogram fix (#1345) and two PyROOT 6.40
+# fixes; it reads workspaces written by Combine v11.0 and v11.1.
+IMPORTER = 'git+https://github.com/DickyChant/combine_pypi.git@55603f517dec800764d3e79be337d8ab16290304'
 VIEW = '/cvmfs/sft.cern.ch/lcg/views/LCG_110a_cuda/x86_64-el9-gcc13-opt/setup.sh'
 
 
@@ -17,14 +22,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, required=True)
     parser.add_argument('--native-cmssw', type=Path, required=True)
-    parser.add_argument('--native-version', choices=('10.3.3',), default='10.3.3',
+    parser.add_argument('--native-version', choices=tuple(CMSSW_NATIVE), default='10.3.3',
                         help='Declared native release; its library hash is verified on workers')
     parser.add_argument('--refresh-code', action='store_true', help='Reuse installed dependencies')
     args = parser.parse_args()
     prefix = args.prefix.resolve()
     source = Path(__file__).resolve().parents[1]
     if not (args.native_cmssw/'src/HiggsAnalysis/CombinedLimit').is_dir():
-        parser.error('--native-cmssw must contain an installed Combine v10.3.3')
+        parser.error('--native-cmssw must contain an installed Combine ('+', '.join(CMSSW_NATIVE)+')')
     if not args.refresh_code and prefix.exists():
         parser.error('Prefix already exists; choose a new directory or --refresh-code')
     prefix.mkdir(parents=True, exist_ok=True)
@@ -82,7 +87,7 @@ def main():
     subprocess.run([python,'-c',
         'import ROOT,jax,cms_combine; from importlib.metadata import version; '
         'assert ROOT.gROOT.GetVersion()=="6.40.00"; '
-        'assert version("higgs-combine-tool")=="11.0.0"; '
+        'assert version("higgs-combine-tool")=="11.1.0.post1"; '
         'print("Importer verified",ROOT.gROOT.GetVersion(),jax.__version__)'], env=clean, check=True)
     archive = prefix/'runtime.tar.gz'
     with tarfile.open(archive.with_suffix('.tmp'),'w:gz',compresslevel=1) as output:

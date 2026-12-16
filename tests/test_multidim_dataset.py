@@ -4,7 +4,7 @@ import argparse
 import numpy as np
 import pytest
 
-from combine_jax.methods.multidim import floating_parameters, hesse_impacts, hesse_ranking
+from combine_jax.methods.multidim import default_impact_parameters, hesse_impacts, hesse_ranking
 from combine_jax.root_io import open_workspace
 from combine_jax.tensor.model import from_workspace
 from combine_jax.tensor.multidim_profile import MultiDimProfiler
@@ -30,23 +30,15 @@ def test_selected_dataset_and_snapshot(parse):
                     '--freezeWithAttributes', 'all'])
     # The POI starts from the snapshot: no --setParameters value is needed.
     assert config['run'] == 'selected' and not config['no_fit_asimov'] and config['signal_strength'] is None
-    assert config['dataset'] == dict(name='toys/toy_asimov', kind='asimov', analysis='blind',
-                                     observed_data_accessed=False, authorization='blinded Asimov')
+    assert config['dataset'] == dict(name='toys/toy_asimov', kind='asimov', observed_data_accessed=False)
     assert config['snapshot'] == 'MultiDimFit' and config['freeze_attributes'] == ['all']
     # batch-impacts without -P: the POI and every floating parameter, resolved after import.
     assert config['impact_parameters'] is None and config['impact_top'] is None
     generated = parse(['--algo', 'grid', '-t', '-1', '--setParameters', 'kl=1', '--setParameterRanges', 'kl=0,2'])
     assert generated['run'] == 'expected' and generated['dataset'] is None and generated['snapshot'] is None
-    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
-        parse(['--algo', 'singles', '-D', 'data_obs'])
-    observed = parse(['--algo', 'singles', '-D', 'data_obs', '--jax-analysis', 'hig23006'])
+    observed = parse(['--algo', 'singles', '-D', 'data_obs'])
     assert observed['dataset']['kind'] == 'observed' and observed['dataset']['observed_data_accessed']
-    published = parse(['-D', 'data_obs', '--jax-analysis', 'hig21012'])
-    assert published['dataset']['authorization'] == 'SQ published HIG-21-012'
-    from combine_jax.datasets import dataset_selection
-    with pytest.raises(ValueError, match='prohibited for this blind analysis'):
-        dataset_selection('data_obs', analysis='hig21012', kind='observed', parameter_names=('r_hhvv',))
-    with pytest.raises(ValueError, match='not yet supported with -D'):
+    with pytest.raises(ValueError, match='not yet supported on a workspace dataset'):
         parse(['--algo', 'singles', '-D', 'toys/toy_asimov', '--saveWorkspace'])
 
 
@@ -60,7 +52,7 @@ def test_native_runtime_definitions(parse):
         MINIMIZER_skipDiscreteIterations=1)
     assert config['discrete_definitions']['MINIMIZER_multiMin_maskChannels'] == 2
     assert config['runtime_definitions'] == {}
-    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'reject'
+    assert parse(words)['optimize_bounds'] is True and parse(words)['discrete_policy'] == 'profile'
     for bad in ('MINIMIZER_MaxCalls=0', 'MINIMIZER_MaxCalls=many', 'OPTIMIZE_BOUNDS=2', 'FAST_VERTICAL_MORPH=2'):
         with pytest.raises(ValueError, match='Unsupported MultiDimFit runtime definition'):
             parse(words+['--X-rtd', bad])
@@ -113,7 +105,7 @@ def test_optimize_bounds_zero_keeps_the_stored_nuisance_ranges(counting_path):
 def test_hesse_ranking_orders_every_floating_parameter(counting_path):
     driver = MultiDimProfiler(load(counting_path), conditional_parameters=[], edm_validation='estimated')
     driver.global_minimum()
-    names = floating_parameters(driver, 'r')
+    names = default_impact_parameters(driver, 'r')[0]
     assert names[0] == 'r' and len(names) == len(set(names)) > 2
     result, ranking = hesse_ranking(driver, 'r', names, nll0=0.)
     assert result.keys() == set(names) and sorted(r['parameter'] for r in ranking) == sorted(names[1:])
@@ -127,7 +119,7 @@ def test_hesse_ranking_orders_every_floating_parameter(counting_path):
         assert entry['hesse_poi_shift'] == pytest.approx(
             max(abs(rows[k]['parameters']['r']-center) for k in (1, 2)), rel=1e-12)
     with pytest.raises(ValueError, match='not floating'):
-        floating_parameters(driver, 'not_a_parameter')
+        default_impact_parameters(driver, 'not_a_parameter')
 
 
 def test_hessian_column_batches_give_the_same_covariance(counting_path, monkeypatch):
@@ -164,7 +156,10 @@ def test_hessian_column_batches_give_the_same_covariance(counting_path, monkeypa
 
 def test_hessian_batch_option(parse):
     base = ['--algo', 'batch-impacts', '-D', 'toys/toy_asimov']
-    assert parse(base)['hessian_batch'] == 16 and parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
+    assert parse(base+['--backend', 'gpu'])['hessian_batch'] == 16
+    assert parse(base+['--backend', 'cpu'])['hessian_batch'] == 1
+    # --backend auto (the default): set once the controller knows the device.
+    assert parse(base)['hessian_batch'] is None and parse(base)['backend'] == 'auto'
     assert parse(base+['--jax-hessian-batch', '4'])['hessian_batch'] == 4
     with pytest.raises(ValueError, match='--jax-hessian-batch must be positive'):
         parse(base+['--jax-hessian-batch', '0'])
@@ -215,3 +210,14 @@ def test_failed_covariance_reports_its_diagnosis(counting_path, monkeypatch):
     assert np.all(np.abs(covariance[0, 1:]) <= 1e-9*np.sqrt(covariance[0, 0]*np.diag(covariance)[1:]))
     np.testing.assert_allclose(covariance[1:, 1:], c[1:, 1:]-np.outer(c[1:, 0], c[0, 1:])/c[0, 0],
                                rtol=1e-6, atol=1e-9*np.max(np.abs(c)))
+
+
+def test_without_t_or_d_the_fit_takes_data_obs_as_combine(parse):
+    # Combine's default dataset is the observed data_obs; combine-jax takes it the same way.
+    config = parse(['--algo', 'singles'])
+    assert config['dataset'] == dict(name='data_obs', kind='observed', observed_data_accessed=True)
+    assert config['run'] == 'selected' and config['toys'] is None
+    assert parse(['-D', 'data_obs'])['dataset'] == config['dataset']
+    assert config['mass'] == 120.  # -m defaults to 120, as in Combine (combine.cpp)
+    with pytest.raises(ValueError, match='at most one of -t -1'):
+        parse(['-t', '-1', '-D', 'toys/toy_asimov'])

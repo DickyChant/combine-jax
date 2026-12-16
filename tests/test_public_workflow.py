@@ -47,15 +47,15 @@ def workspace_path(tmp_path_factory):
 def test_public_import_scan_matches_poisson(workspace_path,tmp_path,dataset,kind,total):
     from combine_jax.tensor.bundle import TensorBundle,file_hash
     original=file_hash(workspace_path);model=tmp_path/'model'
-    result=cli('import',workspace_path,'--data',dataset,'--analysis','synthetic',
+    result=cli('import',workspace_path,'--data',dataset,
         '--snapshot','start','--poi','mu','-o',model)
     assert result.returncode==0,result.stdout+result.stderr
     assert file_hash(workspace_path)==original
     m=TensorBundle.load(model)
     storage=m.metadata['workflow_import']['density_storage']
     assert storage['enabled'] and storage['model_array_bytes_after']==sum(a.nbytes for a in m.arrays.values())
-    assert m.metadata['workflow_import']['dataset']==dict(name=dataset,kind=kind,analysis='synthetic',
-        observed_data_accessed=kind=='observed',authorization='synthetic fixture')
+    assert m.metadata['workflow_import']['dataset']==dict(name=dataset,kind=kind,
+        observed_data_accessed=kind=='observed')
     output=tmp_path/'scan.json'
     result=cli('scan',model,'--device','cpu','--set','mu=2','--poi','mu','--points','.7','1','1.4',
         '--threads','2','--host-memory-limit-gib','30','-o',output)
@@ -86,14 +86,9 @@ def test_public_import_scan_matches_poisson(workspace_path,tmp_path,dataset,kind
         np.testing.assert_array_equal(np.load(fit_report['fits'][0]['capture'])['values'],[1.2])
 
 
-def test_blind_import_refuses_observed_before_opening(tmp_path):
-    result=cli('import',tmp_path/'nonexistent.root','--data','data_obs','--analysis','hhvv','-o',tmp_path/'model')
-    assert result.returncode!=0 and 'Observed data are prohibited' in result.stderr
-
-
 def test_public_scan_reports_named_iteration_failure(workspace_path,tmp_path):
     model=tmp_path/'model'
-    result=cli('import',workspace_path,'--data','toys/toy_asimov','--analysis','synthetic',
+    result=cli('import',workspace_path,'--data','toys/toy_asimov',
         '--snapshot','start','--poi','mu','-o',model)
     assert result.returncode==0,result.stdout+result.stderr
     output=tmp_path/'failed.json'
@@ -156,7 +151,7 @@ def test_fixed_scan_recovers_a_false_global_minimum_and_preserves_freezes(tmp_pa
     mc.SetGlobalObservables(r.RooArgSet(w.var('global_mu')));getattr(w,'import')(mc)
     data=r.RooDataSet('data_obs','',cols);data.add(cols);getattr(w,'import')(data)
     w.writeToFile(str(path));model=tmp_path/'model'
-    result=cli('import',path,'--analysis','synthetic','--data','data_obs','--poi','mu','-o',model)
+    result=cli('import',path,'--data','data_obs','--poi','mu','-o',model)
     assert result.returncode==0,result.stdout+result.stderr
     output=tmp_path/'scan.json'
     result=cli('scan',model,'--freeze','eta','--poi','mu','--points','-2',str(seed),'2.5',
@@ -194,19 +189,10 @@ def test_fixed_scan_recovers_a_false_global_minimum_and_preserves_freezes(tmp_pa
         assert row['deltaNLL']==row['raw_nll']-recovered['value']
 
 
-def test_published_preset_contains_no_paths():
-    from combine_jax.workspace_import import hig_kl_options
-    options=hig_kl_options()
-    assert options['mass']==125.38 and options['ranges']=={'kl':[-15.,26.]}
-    assert options['poi']=='kl' and 'kl' not in options['parameters']
-    assert options['runtime_defines']['MINIMIZER_multiMin_maskChannels']==2
-    assert all(x not in json.dumps(options) for x in ('/afs/','/eos/','/tmp/','private_tools'))
-
-
 @pytest.mark.parametrize('assignment,selected',[(None,'multi_slope'),('pdf_index=1','multi_c1')])
 def test_public_import_sets_multipdf_index_like_combine(multipdf_path,tmp_path,assignment,selected):
     from combine_jax.tensor.bundle import TensorBundle
-    result=cli('import',multipdf_path,'--analysis','synthetic','--data','data_obs','--discrete','fixed',
+    result=cli('import',multipdf_path,'--data','data_obs','--discrete','fixed',
         *(['--set',assignment] if assignment else []),'-o',tmp_path/'model')
     assert result.returncode==0,result.stdout+result.stderr
     names=TensorBundle.load(tmp_path/'model').metadata['parameter_names']
@@ -215,7 +201,7 @@ def test_public_import_sets_multipdf_index_like_combine(multipdf_path,tmp_path,a
 
 
 def test_public_import_rejects_unknown_multipdf_index(multipdf_path,tmp_path):
-    result=cli('import',multipdf_path,'--analysis','synthetic','--data','data_obs','--discrete','fixed',
+    result=cli('import',multipdf_path,'--data','data_obs','--discrete','fixed',
         '--set','pdf_index=5','-o',tmp_path/'model')
     assert result.returncode!=0 and 'Invalid category index: pdf_index' in result.stdout+result.stderr
 
@@ -227,7 +213,7 @@ def test_public_density_compaction_is_default_and_byte_identical_at_26_points(mu
     models=[]
     for compact in (False,True):
         output=tmp_path/str(compact)
-        result=cli('import',multipdf_path,'--analysis','synthetic','--data','data_obs',
+        result=cli('import',multipdf_path,'--data','data_obs',
             '--freeze','multi_slope,multi_c1,multi_c2','--discrete','profile','-o',output,
             *([] if compact else ['--no-compact-density']))
         assert result.returncode==0,result.stdout+result.stderr
@@ -303,7 +289,7 @@ def shared_workspace_path(tmp_path_factory):
 @pytest.mark.parametrize('candidate_batch_size',[1,4])
 def test_public_shared_profile_scan_preserves_native_endpoint_and_category_restarts(shared_workspace_path,tmp_path,candidate_batch_size):
     model=tmp_path/'model'
-    result=cli('import',shared_workspace_path,'--analysis','synthetic','--data','toys/toy_asimov',
+    result=cli('import',shared_workspace_path,'--data','toys/toy_asimov',
         '--snapshot','MultiDimFit','--poi','kl','--discrete','profile',
         '--discrete-profile-mode','native-batched','-o',model)
     assert result.returncode==0,result.stdout+result.stderr
@@ -339,7 +325,7 @@ def test_public_shared_profile_scan_preserves_native_endpoint_and_category_resta
 
 
 def test_native_batched_import_requires_profile_selection(tmp_path):
-    result=cli('import',tmp_path/'absent.root','--analysis','synthetic','--data','toys/toy_asimov',
+    result=cli('import',tmp_path/'absent.root','--data','toys/toy_asimov',
         '--discrete-profile-mode','native-batched','-o',tmp_path/'model')
     assert result.returncode!=0 and 'requires discrete profiling' in result.stderr
 
@@ -350,7 +336,7 @@ def test_invalid_candidate_width_is_rejected_before_model_load(tmp_path):
 
 
 def test_native_batched_import_rejects_different_native_masking(tmp_path):
-    result=cli('import',tmp_path/'absent.root','--analysis','synthetic','--data','toys/toy_asimov',
+    result=cli('import',tmp_path/'absent.root','--data','toys/toy_asimov',
         '--discrete','profile','--discrete-profile-mode','native-batched',
         '--X-rtd','MINIMIZER_multiMin_maskChannels=1','-o',tmp_path/'model')
     assert result.returncode!=0 and 'requires MINIMIZER_multiMin_maskChannels=2' in result.stderr

@@ -24,12 +24,20 @@ def test_public_cli_blinding_and_combine_options():
     assert config['no_fit_asimov'] and config['signal_strength']==0.
     assert config['float64'] and config['static_guard_gib']==8.
     assert config['host_memory_limit_gib']==11.
+    # -m defaults to 120, as in Combine (combine.cpp).
+    assert request(parse())['mass']==120.
     assert request(parse('--host-memory-limit-gib','30'))['host_memory_limit_gib']==30.
     assert request(parse('--backend','cpu','--threads','2'))['cpu_threads']==2
+    # The compiler guard goes up to 16 GiB on either backend, as for MultiDimFit.
+    for backend in ('cpu', 'gpu'):
+        assert request(parse('--backend',backend,'--jax-static-memory-limit-gib','16'))['static_guard_gib']==16.
+    with pytest.raises(SystemExit):
+        parse('--jax-static-memory-limit-gib','17')
     with pytest.raises(ValueError,match='pre-fit only'):
         request(parse('--run','expected'))
-    with pytest.raises(SystemExit):
-        parse('--run','observed')
+    for run in ('observed', 'both'):
+        with pytest.raises(ValueError, match='observed AsymptoticLimits are not implemented'):
+            request(parse('--run', run))
     with pytest.raises(ValueError,match='exactly one POI'):
         request(parse('--poi','r,r2'))
 
@@ -54,8 +62,11 @@ def test_root_output_is_standard_expected_ttree_and_unresolved_is_nan(tmp_path):
         assert np.isnan(arrays['limit'][0])
         np.testing.assert_array_equal(arrays['quantileExpected'],np.array(QUANTILES,np.float32))
         assert all(arrays['iSeed']==4) and all(arrays['mh']==125)
-    with pytest.raises(FileExistsError):
-        write_limit_tree(output,rows)
+    # As Combine, writing again replaces the file.
+    write_limit_tree(output,rows,mass=120,seed=5,wall_seconds=1.)
+    with output.open('rb') as stream, uproot.open(stream) as handle:
+        arrays = handle['limit'].arrays(library='np')
+        assert all(arrays['iSeed']==5) and all(arrays['mh']==120)
 
 
 def test_workspace_only_import_matches_card_checked_import(counting_path):
@@ -143,3 +154,47 @@ def test_memory_guard_preserves_parent_and_child_attribution(tmp_path):
     assert any(row['parent_pid'] in {p['pid'] for p in rows} for row in rows)
     assert evidence['detailed_process_sample'] and evidence['returncode'] != 0
     assert all('pss_mib' in row or 'smaps_error' in row for row in evidence['detailed_process_sample'])
+
+
+def test_limit_profiler_takes_the_16_gib_guard(counting_path):
+    from combine_jax.root_io import open_workspace
+    from combine_jax.tensor.limit_profile import LimitProfiler
+    from combine_jax.tensor.model import from_workspace
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace)
+    LimitProfiler(model, 'r', compiler_memory_limit_gib=16., defer_compile=True)
+    with pytest.raises(ValueError, match='must not exceed 16 GiB'):
+        LimitProfiler(model, 'r', compiler_memory_limit_gib=17., defer_compile=True)
+
+
+def test_cpu_compiler_guard_stays_below_the_rss_guard():
+    # On the CPU an executable's memory is host memory: a guard at or above the RSS limit passes executables
+    # the RSS monitor kills before the guard can economize them. The controller checks it once the backend is known.
+    from combine_jax.runtime.options import check_cpu_memory_guards
+    with pytest.raises(ValueError, match='must stay below --host-memory-limit-gib 11 on the CPU'):
+        check_cpu_memory_guards(request(parse('--backend','cpu','--jax-static-memory-limit-gib','12')))
+    check_cpu_memory_guards(request(parse('--backend','cpu','--jax-static-memory-limit-gib','12',
+                                          '--host-memory-limit-gib','30')))
+    check_cpu_memory_guards(request(parse('--backend','gpu','--jax-static-memory-limit-gib','16')))
+
+
+def test_limits_compile_within_the_rss_limit(monkeypatch):
+    # The limit runtime hands its RSS limit to the LimitProfiler's concurrent compilations, as MultiDimFit does.
+    from types import SimpleNamespace
+    from combine_jax.methods import runner
+    from combine_jax.tensor import limit_profile
+
+    class Stop(Exception):
+        pass
+
+    class Profiler:
+        def __init__(self, model, poi, **kwargs):
+            pass
+
+        def compile(self):
+            raise Stop(self.host_memory_limit_gib)
+    monkeypatch.setattr(runner, 'validate_expected_model', lambda *a, **k: {})
+    monkeypatch.setattr(limit_profile, 'LimitProfiler', Profiler)
+    with pytest.raises(Stop) as stopped:
+        runner.run_expected_model(SimpleNamespace(metadata={}), 'r', host_memory_limit_gib=7.)
+    assert stopped.value.args == (7.,)

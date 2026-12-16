@@ -91,7 +91,7 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
     receipt=model.metadata.get('workflow_import')
     if not receipt:raise ValueError('Model requires explicit public import dataset provenance')
     selected=receipt['dataset']
-    dataset_selection(selected['name'],analysis=selected['analysis'],kind=selected['kind'],parameter_names=names)
+    dataset_selection(selected['name'],kind=selected['kind'])
     point=info.arrays['initial'].copy()
     for name,value in (initial or {}).items():
         if name not in names:raise ValueError('Unknown initial parameter: '+name)
@@ -140,9 +140,7 @@ def run_model(path, output, *, device='cpu',initial=None,freeze=(),poi=None,poin
         discrete_implementation=('native-order maskChannels=2 replay; physical NLL and native rank offset separate'
             if discrete_mode=='native_batched' else 'independent-shape sequential native ordering' if profiled else None),
         cache=cache_info,compiler_static_guard_bytes=8*2**30,
-        host_memory_limit_gib=host_memory_limit_gib,compilations=[],fits=[],timings={},
-        validation='Method agreement must be established separately against native Combine',
-        native_gradient_gate='OPEN at unchanged tolerances' if selected['analysis']=='hig23006' else 'Not evaluated by this command')
+        host_memory_limit_gib=host_memory_limit_gib,compilations=[],fits=[],timings={})
     monitor=Resources(device=='gpu',output,rss_limit_mib=host_memory_limit_gib*1024)
     def save(stage):
         report.update(stage=stage,resources=monitor.snapshot(),total_wall_s=time.perf_counter()-started)

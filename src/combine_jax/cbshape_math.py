@@ -1,7 +1,8 @@
-"""RooCBShape formulas with explicit ROOT 6.30/6.40 tail conventions.
+"""RooCBShape formulas with explicit ROOT 6.30/6.36/6.40 tail conventions.
 
 Source definitions: ROOT RooCBShape.cxx (v630) and RooFit/Detail/MathFuncs.h
-(6.40). The near-n=1 integral changed; neither convention substitutes the
+(6.36, 6.40). The near-n=1 integral changed: 6.36 has 6.40's formulas without
+the second-order term of its logarithm. No convention substitutes the
 mathematically exact power-law integral for ROOT's advertised branch.
 """
 
@@ -21,7 +22,7 @@ def value(x, mean, sigma, alpha, power, xp, *, legacy):
     return xp.where(in_tail,tail,xp.exp(-.5*t*t))
 
 
-def integral(low, high, mean, sigma, alpha, power, xp, erf, *, legacy):
+def integral(low, high, mean, sigma, alpha, power, xp, erf, *, legacy, second_order=True):
     sig=xp.abs(sigma);t0=(low-mean)/sig;t1=(high-mean)/sig
     lower=xp.where(alpha<0,-t1,t0);upper=xp.where(alpha<0,-t0,t1)
     magnitude=xp.abs(alpha);has_tail=lower < -magnitude;tail_only=upper <= -magnitude
@@ -39,7 +40,10 @@ def integral(low, high, mean, sigma, alpha, power, xp, erf, *, legacy):
     else:
         factor=r*xp.exp(-.5*a*a)
         regular=factor*sig/q*(xp.power(r/left,n-1.)-xp.where(tail_only,xp.power(r/right,n-1.),1.))
-        near=factor*xp.power(r,n-1.)*sig*(log_left-log_right+.5*(1.-n)*(log_left**2-log_right**2))
+        logarithm=log_left-log_right
+        if second_order:
+            logarithm=logarithm+.5*(1.-n)*(log_left**2-log_right**2)
+        near=factor*xp.power(r,n-1.)*sig*logarithm
     tail=xp.where(has_tail,xp.where(logarithmic,near,regular),0.)
     def approx_erf(z):
         return xp.where(z>5.,1.,xp.where(z < -5.,-1.,erf(z)))

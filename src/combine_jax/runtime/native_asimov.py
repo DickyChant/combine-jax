@@ -1,14 +1,14 @@
 """Standalone native Combine data preparation (CMSSW Python 3.9 compatible).
 
-Native Combine is a CMSSW release (v10.3.3 on ROOT 6.30), or in pip mode the
-higgs-combine-tool wheel installed beside combine-jax (``PIP_NATIVE``).
+Native Combine is a CMSSW release, or in pip mode the higgs-combine-tool wheel
+installed beside combine-jax (``native_library``).
 
 Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 (-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
 freeze handling as Combine, and records the native initial NLL.
 """
 import fnmatch
-import hashlib
+import itertools
 import json
 import math
 import os
@@ -19,23 +19,10 @@ import subprocess
 import sys
 import time
 
-
-# Pip mode's native Combine: the higgs-combine-tool wheel version and its ROOT. 11.0.0.post1
-# is Combine v11.0.0 with the createHistogram fix (cms-analysis/HiggsAnalysis-CombinedLimit#1345):
-# without it ROOT 6.36+ scales the pre-fit Asimov of variable-width RooHistPdf shapes, and the
-# vertical-morphing template caches, by the bin width. With it they follow v10.3.3. 11.0.0.post2
-# adds Python-only fixes for ROOT 6.40's null-pointer comparisons: text2workspace.py no longer stops
-# on formula rateParams that name a later parameter, nor combineTool.py -M Impacts on parameters
-# without a constraint pdf. Its native library is post1's.
-PIP_NATIVE = {'11.0.0.post1': '6.40', '11.0.0.post2': '6.40'}
-
-
-def digest(path):
-    result = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(8*1024**2), b''):
-            result.update(block)
-    return result.hexdigest()
+if __package__:
+    from .native_library import CMSSW_NATIVE, digest, load_library
+else:  # Run by the native stack's Python, beside native_library.py.
+    from native_library import CMSSW_NATIVE, digest, load_library
 
 
 def regex(text, prefix='rgx'):
@@ -48,26 +35,52 @@ def regex(text, prefix='rgx'):
 def freeze_targets(pattern, variables, nuisances, categories=()):
     """The names one --freezeParameters entry freezes, as Combine.cc's parseRegex.
 
-    rgx{regex}: the ModelConfig nuisance parameters it matches in full (after
-    --redefineSignalPOIs). var{regex}: the workspace RooRealVars it matches in
-    full; a RooCategory match stops, as freezing an index is not implemented.
-    An expression matching nothing freezes nothing, as in Combine. Any other
-    entry is an fnmatch pattern over the RooRealVars that must match one
-    (Combine reads it literally and only warns when it is missing).
+    allConstrainedNuisances: the ModelConfig nuisance parameters (after
+    --redefineSignalPOIs). rgx{regex}: those it matches in full. var{regex}:
+    the workspace RooRealVars and RooCategory indices it matches in full. An
+    expression matching nothing freezes nothing, as in Combine. Any other entry
+    is an fnmatch pattern over the RooRealVars and RooCategory indices that
+    must match one (Combine reads it literally and only warns when it is missing).
     """
+    if pattern == 'allConstrainedNuisances':
+        return list(nuisances)
     expression = regex(pattern)
     if expression:
         return [name for name in nuisances if expression.fullmatch(name)]
+    names = list(variables)+list(categories)
     expression = regex(pattern, 'var')
     if expression:
-        indices = [name for name in categories if expression.fullmatch(name)]
-        if indices:
-            raise ValueError(pattern+' matches RooCategory '+indices[0]+'; freezing an index is not implemented')
-        return [name for name in variables if expression.fullmatch(name)]
-    found = [name for name in variables if fnmatch.fnmatchcase(name, pattern)]
+        return [name for name in names if expression.fullmatch(name)]
+    found = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
     if not found:
         raise ValueError('Freeze pattern matches no variable: '+pattern)
     return found
+
+
+def freeze_parameters(ws, config, nuisances, pois):
+    """Set constant what --freezeParameters, --freezeNuisanceGroups and --freezeWithAttributes name.
+
+    RooRealVars and RooCategory indices, as Combine's utils::setAllConstant: a
+    frozen RooMultiPdf index keeps its value (--setParameters or the
+    workspace's) and is not profiled. Returns the frozen names.
+    """
+    variables = {v.GetName(): v for v in ws.allVars()}
+    categories = [c.GetName() for c in ws.allCats()]
+    frozen = set()
+    for pattern in config['freeze']:
+        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
+    for group in config['freeze_groups']:
+        members = ws.set('group_'+group)
+        if not members:
+            raise ValueError('Unknown nuisance group '+group)
+        frozen.update(v.GetName() for v in members)
+    for attribute in config.get('freeze_attributes', []):
+        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
+    if set(pois) & frozen:
+        raise ValueError('Cannot freeze a requested POI')
+    for name in frozen:
+        (variables[name] if name in variables else ws.cat(name)).setConstant(True)
+    return frozen
 
 
 def assignment_targets(name, variables, categories):
@@ -85,6 +98,58 @@ def assignment_targets(name, variables, categories):
     if name in categories:
         return [], [name]
     raise ValueError('Unknown assigned parameter '+name)
+
+
+def fix_pois(ws, names):
+    """--floatOtherPOIs 0: these POIs stay constant at their current values in every fit; returns them."""
+    values = {}
+    for name in names:
+        variable = ws.var(name)
+        variable.setConstant(True)
+        values[name] = float(variable.getVal())
+    return values
+
+
+def saved_outputs(ws, config, nuisances, pois):
+    """--saveSpecifiedNuis and --saveSpecifiedIndex as MultiDimFit::initOnce, with start values.
+
+    'all' (or allConstrainedNuisances, Combine's --freezeParameters keyword for
+    the same set) names every ModelConfig nuisance parameter in ``nuisances``
+    (frozen ones are not: Combine removes them); otherwise each comma-separated
+    entry is a group (its group_<name> set) or a nuisance parameter, and a POI
+    is skipped. Returns ({nuisance: value}, {category: index}); the fit stage
+    writes the values of those its model does not fit.
+    """
+    text = config.get('save_specified_nuisances') or ''
+    if text in ('all', 'allConstrainedNuisances'):
+        names = list(nuisances)
+    else:
+        names = []
+        for token in filter(None, text.split(',')):
+            group = ws.set('group_'+token)
+            names += [v.GetName() for v in group] if group else [token]
+    values = {}
+    for name in names:
+        if name in pois or name in values:
+            continue
+        if name not in nuisances:
+            raise ValueError('Nuisance parameter '+name+' not in model.')
+        values[name] = float(ws.var(name).getVal())
+    indices = {}
+    for name in config.get('save_specified_index') or ():
+        category = ws.cat(name)
+        if not category:
+            raise ValueError(name+' not a RooCategory.')
+        indices[name] = int(category.getIndex())
+    return values, indices
+
+
+def apply_expect_signal(ws, value):
+    """--expectSignal X with -t -1: Combine.cc generates the Asimov at r = X, over --setParameters."""
+    r = ws.var('r')
+    if not r.getMin() <= value <= r.getMax():
+        raise ValueError('--expectSignal outside the range of r')
+    r.setVal(value)
 
 
 def discrete_snapshot(workspace):
@@ -125,6 +190,182 @@ def discrete_snapshot(workspace):
     return result
 
 
+# Flat pdfs on bins of width 1, 1, 2, 2, 4 through the two code paths of native Combine that take a
+# histogram of a pdf (cms-analysis/HiggsAnalysis-CombinedLimit#1345): the pre-fit Asimov and the
+# vertical-morphing template cache. Each gives its largest over its smallest value per unit width.
+CREATEHISTOGRAM_PROBE = r'''
+#include "HiggsAnalysis/CombinedLimit/interface/ToyMCSamplerOpt.h"
+#include "HiggsAnalysis/CombinedLimit/interface/VerticalInterpHistPdf.h"
+#include "RooBinning.h"
+#include "RooDataSet.h"
+#include "RooExtendPdf.h"
+#include "RooRealVar.h"
+#include "RooUniform.h"
+#include <algorithm>
+#include <memory>
+#include <vector>
+std::vector<double> combine_jax_createhistogram_probe() {
+    RooRealVar x("combine_jax_probe_x", "", 0., 10.);
+    const double edges[] = {0., 1., 2., 4., 6., 10.};
+    x.setBinning(RooBinning(5, edges));
+    RooUniform flat("combine_jax_probe_flat", "", RooArgSet(x));
+    RooRealVar events("combine_jax_probe_events", "", 10.);
+    RooExtendPdf extended("combine_jax_probe_extended", "", flat, events);
+    toymcoptutils::SinglePdfGenInfo info(extended, RooArgSet(x), true);
+    RooRealVar *weight = nullptr;
+    std::unique_ptr<RooDataSet> data(info.generateAsimov(weight, 1., 0));
+    delete weight;
+    std::vector<double> asimov, morphing;
+    for (int i = 0; i < data->numEntries(); ++i) {
+        double value = data->get(i)->getRealValue("combine_jax_probe_x");
+        asimov.push_back(data->weight() / x.getBinning().binWidth(x.getBinning().binNumber(value)));
+    }
+    FastVerticalInterpHistPdf morph("combine_jax_probe_morph", "", x, RooArgList(flat), RooArgList());
+    RooArgSet norm(x);
+    for (double value : {.5, 1.5, 3., 5., 8.}) {
+        x.setVal(value);
+        morphing.push_back(morph.getVal(&norm));
+    }
+    auto spread = [](const std::vector<double> &v) {
+        auto range = std::minmax_element(v.begin(), v.end());
+        return v.size() == 5 && *range.first > 0 ? *range.second / *range.first : -1.;
+    };
+    return {spread(asimov), spread(morphing)};
+}
+'''
+
+
+def createhistogram_probe(R):
+    """Whether native Combine applies the bin volume twice where it takes a histogram of a pdf.
+
+    Since ROOT 6.36 RooAbsReal::createHistogram returns bin yields; Combine without
+    cms-analysis/HiggsAnalysis-CombinedLimit#1345 multiplies them by the bin volume again in the
+    pre-fit Asimov (SinglePdfGenInfo::generateWithHisto) and in the vertical-morphing template caches.
+    The library is asked, not its version: a release built with the fix needs no deviation. A flat pdf
+    gives a ratio of 1 with the fix and 4, the widest over the narrowest bin, without.
+    """
+    if not hasattr(R, 'combine_jax_createhistogram_probe') and not R.gInterpreter.Declare(CREATEHISTOGRAM_PROBE):
+        raise RuntimeError('Cannot compile the createHistogram probe against native Combine')
+    result = {}
+    for path, ratio in zip(('asimov', 'morphing'), R.combine_jax_createhistogram_probe()):
+        if abs(ratio-1.) > 1e-9 and abs(ratio-4.) > 1e-9:
+            raise RuntimeError(f'createHistogram probe of the {path} path gives {ratio}, neither 1 nor 4')
+        result.update({path+'_width_ratio': float(ratio), path+'_bin_volume_twice': abs(ratio-4.) <= 1e-9})
+    return result
+
+
+def variable_width_channels(mc, refuse_morphing=True):
+    """{channel: its observables of variable bin widths}, refusing vertical morphing on them.
+
+    Native Combine whose createHistogram probe (``createhistogram_probe``) finds the bin volume applied
+    twice does so wherever it takes a histogram of a pdf: the pre-fit Asimov rows of these channels
+    (SinglePdfGenInfo::generateWithHisto; density_asimov corrects them) and, with ``refuse_morphing``,
+    the templates of the vertical-morphing pdfs, built at evaluation or, for FastVerticalInterpHistPdf2
+    and 2D2, stored by text2workspace (not corrected).
+    """
+    pdf, observables = mc.GetPdf(), mc.GetObservables()
+    channels = ({str(label): pdf.getPdf(label) for label, _ in pdf.indexCat().states()}
+                if pdf.InheritsFrom('RooSimultaneous') else {'': pdf})
+    def uniform(channel, variable):
+        # createHistogram takes a binned pdf's own bin boundaries, else the observable's binning.
+        binning = variable.getBinning()
+        edges = channel.binBoundaries(variable, variable.getMin(), variable.getMax())
+        for widths in ([binning.binWidth(i) for i in range(binning.numBins())],
+                       [high-low for low, high in zip(list(edges), list(edges)[1:])] if edges else [1.]):
+            if max(widths)-min(widths) > 1e-12*max(widths):
+                return False
+        return True
+    result = {}
+    for label, channel in channels.items():
+        names = [str(v.GetName()) for v in channel.getObservables(observables)
+                 if v.InheritsFrom('RooRealVar') and not uniform(channel, v)]
+        if not names:
+            continue
+        if not label:
+            raise NotImplementedError('Variable bin widths need a RooSimultaneous model')
+        for component in (channel.getComponents() if refuse_morphing else ()):
+            if ('VerticalInterpHistPdf' in component.ClassName()
+                    and any(v.GetName() in names for v in component.getObservables(observables))):
+                raise NotImplementedError(
+                    component.ClassName()+' '+component.GetName()+' morphs templates on the variable-width axis '
+                    +', '.join(names)+': native Combine without cms-analysis/HiggsAnalysis-CombinedLimit#1345 '
+                    'applies the bin volume twice to them (text2workspace stores those of '
+                    'FastVerticalInterpHistPdf2), which combine-jax does not correct. Use a Combine build '
+                    'with the fix (see the README), pip mode (higgs-combine-tool 11.1.0.post1) or native v10.3.3.')
+        result[label] = names
+    return result
+
+
+def density_asimov(R, mc, data, channels):
+    """The pre-fit Asimov with the createHistogram fix (#1345) for ``channels``: a stated deviation.
+
+    The rows of those channels are recomputed as Combine's generateWithHisto with
+    createHistogram(..., RooFit::Scaling(false)), the upstream fix; the other rows are kept.
+    Returns the dataset and, per channel, rows, native and corrected sums and weight ratios.
+    """
+    if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/utils.h"'):
+        raise RuntimeError('Cannot load native factorizePdf declarations')
+    simultaneous, observables = mc.GetPdf(), mc.GetObservables()
+    rows = {}
+    for label in channels:
+        # As SimPdfGenInfo: the channel without its constraint terms, its observables in their order.
+        pdf = R.utils.factorizePdf(observables, simultaneous.getPdf(label), R.RooArgList())
+        axes = list(pdf.getObservables(observables))
+        if not 1 <= len(axes) <= 3:
+            raise NotImplementedError('Asimov histogram of '+label+' needs 1-3 observables')
+        options = [R.RooFit.YVar(axes[1])] if len(axes) > 1 else []
+        options += [R.RooFit.ZVar(axes[2])] if len(axes) > 2 else []
+        histogram = pdf.createHistogram('htemp', axes[0], *options, R.RooFit.Scaling(False))
+        R.SetOwnership(histogram, True)
+        histogram.SetDirectory(R.nullptr)
+        histogram.Scale(pdf.expectedEvents(R.RooArgSet(*axes))/histogram.Integral('width'))
+        taxes = (histogram.GetXaxis(), histogram.GetYaxis(), histogram.GetZaxis())[:len(axes)]
+        rows[label] = ([str(a.GetName()) for a in axes], [])
+        # x outer, z inner, each row at its bin centers with weight volume * content.
+        for bins in itertools.product(*(range(1, axis.GetNbins()+1) for axis in taxes)):
+            width = 1.
+            for axis, index in zip(taxes, bins):
+                width *= axis.GetBinWidth(index)
+            rows[label][1].append(([axis.GetBinCenter(index) for axis, index in zip(taxes, bins)],
+                                   width*histogram.GetBinContent(*bins)))
+    category = simultaneous.indexCat().GetName()
+    corrected = data.emptyClone()
+    R.SetOwnership(corrected, True)
+    report = {label: dict(rows=0, native_sum_weights=0., corrected_sum_weights=0.) for label in channels}
+    ratios = {label: [] for label in channels}
+    for i in range(data.numEntries()):
+        row = data.get(i)
+        weight = data.weight()
+        label = str(row.find(category).getCurrentLabel())
+        if label in rows:
+            record, (names, cells) = report[label], rows[label]
+            centers, value = cells[record['rows']] if record['rows'] < len(cells) else (None, None)
+            if centers is None or not all(math.isclose(row.find(n).getVal(), c, rel_tol=1e-12, abs_tol=1e-12)
+                                          for n, c in zip(names, centers)):
+                raise RuntimeError('Native Asimov rows of '+label+' are not its histogram bins in order')
+            record['rows'] += 1
+            record['native_sum_weights'] += weight
+            record['corrected_sum_weights'] += value
+            ratios[label] += [value/weight] if weight > 0 else []
+            weight = value
+        corrected.add(row, weight)
+    for label, record in report.items():
+        if record['rows'] != len(rows[label][1]):
+            raise RuntimeError('Native Asimov rows and corrected bins differ in number')
+        record.update(min_weight_ratio=min(ratios[label], default=None),
+                      max_weight_ratio=max(ratios[label], default=None))
+    return corrected, report
+
+
+def minos_error_level(R, pdf):
+    """The NLL rise at Combine's Minos crossing. FitterAlgoBase::doFit sets 0.5 chi2_1(68%) on the
+    minimizer, which Minos keeps; for a RooSimultaneousOpt pdf (a CachingSimNLL), however,
+    CascadeMinimizer::minos rebuilds the minimizer, which takes the NLL's default level, 0.5."""
+    if pdf.InheritsFrom('RooSimultaneousOpt'):
+        return .5
+    return .5*R.Math.chisquared_quantile_c(1-.68, 1)
+
+
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -132,11 +373,9 @@ def generate(request_path, directory):
     if selected:
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
-        if (config['dataset']['kind'] == 'observed'
-                and config['dataset']['analysis'] not in ('hig23006', 'hig21012', 'synthetic')):
-            raise ValueError('Observed data are not authorized for this analysis')
     elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
-        raise ValueError('Native generation is blinded, pre-fit background-only')
+        raise NotImplementedError('AsymptoticLimits takes the pre-fit background-only Asimov: observed and '
+                                  'post-fit expected limits are not implemented yet')
     if not multidim and config['signal_strength'] != 0.:
         raise ValueError('Background-only Asimov is required')
     directory = Path(directory)
@@ -147,30 +386,7 @@ def generate(request_path, directory):
     os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
     import ROOT as R
     version = config['native_version']
-    if config.get('native_mode') == 'pip':
-        # The higgs-combine-tool wheel in this interpreter (pip mode). Its version
-        # is the wheel's own, bound to its shared library below.
-        import cms_combine
-        package = Path(cms_combine.__file__).resolve().parent
-        library = package/'lib'/'libHiggsAnalysisCombinedLimit.so'
-        include = package/'cmssw'/'src'
-        expected = PIP_NATIVE.get(version)
-        if (cms_combine.__version__ != version or expected is None
-                or not R.gROOT.GetVersion().startswith(expected)):
-            raise RuntimeError('Native pip Combine '+'/'.join(PIP_NATIVE)+' required; got '
-                               +cms_combine.__version__+' / ROOT '+R.gROOT.GetVersion())
-    else:
-        base = Path(os.environ['CMSSW_BASE'])
-        library = base/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
-        include = base/'src'
-        # Combine v10 has no --version CLI switch. Bind the installer's explicit
-        # release declaration to the actual shared library, including worker copies.
-        if version != '10.3.3' or not R.gROOT.GetVersion().startswith('6.30'):
-            raise RuntimeError('Native v10.3.3 / ROOT 6.30 required; got '+version+' / '+R.gROOT.GetVersion())
-    if digest(library) != config['native_library_sha256']:
-        raise RuntimeError('Native library differs from the configured runtime reference')
-    if R.gSystem.Load(str(library)) < 0:
-        raise RuntimeError('Cannot load the configured native Combine library')
+    library, include = load_library(R, version, config.get('native_mode'), config['native_library_sha256'])
     R.gInterpreter.AddIncludePath(str(include))
     if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/AsimovUtils.h"\n'
                                  '#include "HiggsAnalysis/CombinedLimit/interface/ProfilingTools.h"'):
@@ -231,21 +447,10 @@ def generate(request_path, directory):
             if not variable.getMin() <= value <= variable.getMax():
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
-    frozen = set()
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    for pattern in config['freeze']:
-        frozen.update(freeze_targets(pattern, variables, nuisances, categories))
-    for group in config['freeze_groups']:
-        members = ws.set('group_'+group)
-        if not members:
-            raise ValueError('Unknown nuisance group '+group)
-        frozen.update(v.GetName() for v in members)
-    for attribute in config.get('freeze_attributes', []):
-        frozen.update(name for name, variable in variables.items() if variable.getAttribute(attribute))
-    if set(requested_pois) & frozen:
-        raise ValueError('Cannot freeze a requested POI')
-    for name in frozen:
-        variables[name].setConstant(True)
+    frozen = freeze_parameters(ws, config, nuisances, requested_pois)
+    if multidim and config.get('expect_signal') is not None:
+        apply_expect_signal(ws, config['expect_signal'])
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
@@ -267,6 +472,18 @@ def generate(request_path, directory):
     for name, value in flags.items():
         R.runtimedef.set(name, value)
     discrete=discrete_snapshot(ws)
+    # A CMSSW build of Combine on ROOT 6.36+ may lack the createHistogram fix (#1345): the library is asked.
+    # The pip wheels (PIP_NATIVE) carry it.
+    probe = createhistogram_probe(R) if version in CMSSW_NATIVE and R.gROOT.GetVersionInt() >= 63600 else None
+    deviation = None
+    if probe and (probe['asimov_bin_volume_twice'] or probe['morphing_bin_volume_twice']):
+        channels = variable_width_channels(mc, refuse_morphing=probe['morphing_bin_volume_twice'])
+        deviation = dict(native_combine=version, root_version=R.gROOT.GetVersion(), createhistogram_probe=probe,
+            issue='ROOT 6.36+ RooAbsReal::createHistogram returns bin yields; this Combine build multiplies '
+                  'them by the bin volume again (SinglePdfGenInfo::generateWithHisto)',
+            fix='cms-analysis/HiggsAnalysis-CombinedLimit#1345, createHistogram(..., RooFit::Scaling(false)), '
+                'for the pre-fit Asimov rows of the channels with variable bin widths',
+            variable_width_channels=channels if probe['asimov_bin_volume_twice'] else {}, corrected_channels={})
     nominal = {v.GetName(): float(v.getVal()) for collection in
                (mc.GetNuisanceParameters(), mc.GetGlobalObservables()) for v in (collection or ())
                if v.InheritsFrom('RooAbsReal')}
@@ -293,6 +510,8 @@ def generate(request_path, directory):
         data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
         if not data or data.sumEntries() <= 0:
             raise RuntimeError('Empty native Asimov dataset')
+        if deviation and deviation['variable_width_channels']:
+            data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
         for name, value in nominal.items():
             if ws.var(name).getVal() != value:
                 raise RuntimeError('Generation changed nominal '+name)
@@ -305,6 +524,9 @@ def generate(request_path, directory):
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
     poi.setVal(signal_strength); poi.setConstant(False)
+    fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
+    saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
+                                                   requested_pois)
     nll0 = None
     removed_bounds = {}
     if multidim:
@@ -334,15 +556,16 @@ def generate(request_path, directory):
             if math.isfinite(bounds[0]): variable.setMin(bounds[0])
             if math.isfinite(bounds[1]): variable.setMax(bounds[1])
     target = directory/'workspace.root'
-    # RooWorkspace::writeToFile returns false on success in ROOT 6.30 and true in 6.40; the reopen below checks the content.
-    if bool(ws.writeToFile(str(target))) == R.gROOT.GetVersion().startswith('6.30'):
-        raise RuntimeError('Asimov workspace write failed')
+    # RooWorkspace::writeToFile returns false on success in ROOT 6.30 and 6.36, true in 6.40: the reopen checks it.
+    ws.writeToFile(str(target))
     check = R.TFile.Open(str(target), 'READ')
+    if not check or check.IsZombie() or not check.Get('w'):
+        raise RuntimeError('Asimov workspace write failed')
     saved = check.Get('w').data(name)
     if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
         raise RuntimeError('Saved Asimov differs on reopen')
-    report = dict(status='selected_native_v10_dataset' if selected else
-        'generated_native_v10_nominal_asimov' if multidim else 'generated_native_v10_background_asimov',
+    report = dict(status='selected_dataset' if selected else
+        'generated_nominal_asimov' if multidim else 'generated_background_asimov',
         generation_kind='combine_selected_dataset' if selected else
         'combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
         selected_dataset=config['dataset'] if selected else None, snapshot=config.get('snapshot'),
@@ -350,13 +573,15 @@ def generate(request_path, directory):
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen),
+        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
+        saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
-        minos_delta_nll=.5 if mc.GetPdf().InheritsFrom('RooSimultaneousOpt') else None,
+        minos_delta_nll=minos_error_level(R, mc.GetPdf()),
         root_version=R.gROOT.GetVersion(), combine_version=version,
-        version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'installer declaration')
+        version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')
                        +', bound to native library SHA256', library_sha256=digest(library),
         native_mode=config.get('native_mode', 'cmssw'), cmssw=str(include.parent), runtime_flags=flags,discrete=discrete,
+        createhistogram_probe=probe, native_deviation=deviation,
         globals={v.GetName(): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())},
         generation_seconds=time.perf_counter()-start, reopen_verified=True,
         peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)

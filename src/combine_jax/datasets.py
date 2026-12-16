@@ -1,25 +1,16 @@
-"""Explicit dataset selection and per-analysis blinding policy.
+"""Explicit dataset selection, recorded in the provenance.
 
-This policy is independent of ROOT and the numerical backend. Synthetic data
-may exercise either path; authorizing HIG observed data never authorizes HHVV.
-hig21012 is the published CMS-HIG-21-012 model (H->cc, CMS statistical models
-repository), the RooParametricHist benchmark of the Combine CHEP 2026 talk.
+combine-jax fits the dataset it is given, as Combine: the generated Asimov
+dataset (-t -1), a named dataset (-D) or, by default, the observed data_obs.
+Which data may be fitted (blinding) is the user's decision, not the tool's.
 """
 
 
-def dataset_selection(dataset, *, analysis, kind, parameter_names=()):
+def dataset_selection(dataset, *, kind):
     if not isinstance(dataset, str) or not dataset.strip():
         raise ValueError('An explicit dataset name is required')
     if kind not in ('asimov', 'observed'):
         raise ValueError('Dataset kind must be asimov or observed')
-    if analysis not in ('hig23006', 'hig21012', 'hhvv', 'blind', 'synthetic'):
-        raise ValueError('An explicit supported analysis policy is required')
     if dataset == 'data_obs' and kind != 'observed':
         raise ValueError('data_obs cannot be labelled Asimov')
-    if kind == 'observed' and (analysis in ('hhvv', 'blind') or 'r_hhvv' in parameter_names):
-        raise ValueError('Observed data are prohibited for this blind analysis')
-    return dict(name=dataset, kind=kind, analysis=analysis,
-                observed_data_accessed=kind == 'observed',
-                authorization='SQ HIG-23-006 only' if analysis == 'hig23006' and kind == 'observed'
-                else 'SQ published HIG-21-012' if analysis == 'hig21012' and kind == 'observed'
-                else 'synthetic fixture' if analysis == 'synthetic' else 'blinded Asimov')
+    return dict(name=dataset, kind=kind, observed_data_accessed=kind == 'observed')

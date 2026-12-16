@@ -9,8 +9,8 @@ from combine_jax.root_io import open_workspace
 
 
 def test_benchmark_export_cache_roundtrip(counting_path, tmp_path):
-    path = Path(__file__).resolve().parents[1]/"scripts/hhvv_export_cache.py"
-    spec = importlib.util.spec_from_file_location("hhvv_export_cache", path)
+    path = Path(__file__).resolve().parents[1]/"scripts/export_cache.py"
+    spec = importlib.util.spec_from_file_location("export_cache", path)
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     with open_workspace(counting_path) as workspace:
         likelihood = from_workspace(workspace)

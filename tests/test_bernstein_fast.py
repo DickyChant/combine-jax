@@ -83,3 +83,16 @@ def test_fast_bernstein_extended_nll(root, degree):
         np.testing.assert_allclose(actual, ref(theta), atol=1e-6, rtol=0, equal_nan=False)
         fd = finite_difference(ref, theta, np.full(degree+1, 1e-3))
         assert np.max(np.abs(grad-fd)/np.maximum(np.abs(fd), 1e-8)) < 1e-4
+
+
+@pytest.mark.parametrize("degree", range(1, 8))
+def test_fast_bernstein_layout_follows_the_loaded_combine(root, degree):
+    from combine_jax.bernstein_fast import extract_fast_bernstein, bernstein_power_matrix
+    x, coefficients, pdf = make_fast_bernstein(root, degree)
+    _, attrs = extract_fast_bernstein(pdf)
+    if pdf.InheritsFrom("RooBernstein"):  # Combine >= v11.1: the RooBernstein attributes, explicit c0 = 1
+        first = pdf.coefList()[0]
+        assert first.ClassName() == "RooConstVar" and first.getVal() == 1. and "matrix" not in attrs
+        assert attrs["coefs"][1:] == tuple(str(c.GetName()) for c in coefficients)
+    else:  # the stored conversion matrix is the Bernstein-to-power matrix
+        np.testing.assert_array_equal(np.asarray(attrs["matrix"]), np.asarray(bernstein_power_matrix(degree)))

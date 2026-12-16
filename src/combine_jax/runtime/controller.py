@@ -4,12 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import time
 
-from .options import request
+from .options import check_cpu_memory_guards, request
 from .resources import process_group_memory, save_json, sha
 
 
@@ -69,8 +68,9 @@ def stage(command, environment, log, *, rss_limit_mib=11264, on_poll=None):
 
 
 class CmsswRuntime:
-    """A runtime made by scripts/setup_runtime.py: native Combine v10.3.3 from a CMSSW release, the
-    importer in its own venv, and JAX from an LCG view, each stage a separate process."""
+    """A runtime made by scripts/setup_runtime.py: native Combine from a CMSSW release
+    (``native_library.CMSSW_NATIVE``), the importer in its own venv, and JAX from an LCG view, each
+    stage a separate process."""
     mode = 'cmssw'
 
     def __init__(self, prefix):
@@ -110,9 +110,10 @@ class CmsswRuntime:
 
 
 class PipRuntime:
-    """``pip install combine-jax``: every stage runs in this interpreter's installation, native Combine
-    from the higgs-combine-tool wheel (``native_asimov.PIP_NATIVE``) with pip ROOT, still each stage in
-    its own process, the JAX stages without ROOT."""
+    """``pip install combine-jax``: every stage runs in this interpreter's installation, still each stage in
+    its own process, the JAX stages without ROOT. Native Combine is the higgs-combine-tool wheel
+    (``native_library.PIP_NATIVE``) with pip ROOT, else, in a CMSSW environment (cmsenv, e.g. its
+    scram-venv), the area's Combine build (``native_library.CMSSW_NATIVE``) with the release's ROOT."""
     mode = 'pip'
     # As run_lcg.sh: one BLAS thread and XLA's single-threaded Eigen unless the caller sets them. pip
     # JAX 0.12's XLA no longer has run_lcg.sh's --xla_gpu_enable_llvm_module_compilation_parallelism.
@@ -122,18 +123,31 @@ class PipRuntime:
     def __init__(self):
         import sys
         from importlib.metadata import PackageNotFoundError, version
-        from .native_asimov import PIP_NATIVE
+        from .native_library import CMSSW_NATIVE, PIP_NATIVE, cmssw_combine_version
         try:
             import cms_combine
         except ImportError:
+            cms_combine = None
+        base = os.environ.get('CMSSW_BASE')
+        if cms_combine is None and base:
+            self.mode = 'cmssw'
+            native_version = cmssw_combine_version(base)
+            if native_version not in CMSSW_NATIVE:
+                raise RuntimeError(f'The CMSSW area {base} has Combine {native_version}; combine-jax takes '
+                                   +' or '.join(CMSSW_NATIVE))
+            library = Path(base)/'lib'/os.environ['SCRAM_ARCH']/'libHiggsAnalysisCombinedLimit.so'
+        elif cms_combine is None:
             raise RuntimeError('No runtime: pass --runtime (or set DHI_COMBINE_JAX) to a CMSSW runtime from '
-                               'scripts/setup_runtime.py, or install the pip dependencies with '
-                               '`pip install combine-jax` (higgs-combine-tool, root, jax)') from None
-        if cms_combine.__version__ not in PIP_NATIVE:
+                               'scripts/setup_runtime.py, run in a CMSSW area with Combine (cmsenv), or install '
+                               'the pip stack with `pip install "combine-jax[standalone]"` (higgs-combine-tool, root, '
+                               'jax)')
+        elif cms_combine.__version__ not in PIP_NATIVE:
             raise RuntimeError(f'pip Combine {cms_combine.__version__} is not supported; combine-jax needs '
                                +' or '.join(PIP_NATIVE)+' (it carries the createHistogram fix of '
                                'cms-analysis/HiggsAnalysis-CombinedLimit#1345)')
-        package = Path(cms_combine.__file__).resolve().parent
+        else:
+            native_version = cms_combine.__version__
+            library = Path(cms_combine.__file__).resolve().parent/'lib'/'libHiggsAnalysisCombinedLimit.so'
         self.python = sys.executable
         self.module = Path(__file__).resolve().parent
         def installed(name):
@@ -141,9 +155,9 @@ class PipRuntime:
                 return version(name)
             except PackageNotFoundError:
                 return None
-        self.record = dict(mode='pip', python=self.python, combine_jax=installed('combine-jax'),
-            native_version=cms_combine.__version__,
-            native_library_sha256=sha(package/'lib'/'libHiggsAnalysisCombinedLimit.so'),
+        self.record = dict(mode=self.mode, python=self.python, combine_jax=installed('combine-jax'),
+            native_version=native_version, native_library_sha256=sha(library),
+            cmssw=base if self.mode == 'cmssw' else None,
             root=installed('root'), jax=installed('jax'), jaxlib=installed('jaxlib'), code=str(self.module.parent))
 
     def text2workspace(self):
@@ -151,19 +165,20 @@ class PipRuntime:
         if not script.is_file():
             found = shutil.which('text2workspace.py')
             if not found:
-                raise RuntimeError('text2workspace.py of the higgs-combine-tool wheel not found')
+                raise RuntimeError('text2workspace.py of the native Combine not found')
             script = Path(found)
         return script
 
     def native(self, command, environment):
-        # The wheel's own launcher environment: ROOTSYS, its library and include paths, CMSSW_BASE.
-        from cms_combine.cli import runtime_environment
-        wheel = runtime_environment()
         env = dict(environment, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
                    PYTHONDONTWRITEBYTECODE='1')
-        for key in ('ROOTSYS', 'COMBINE_SRC', 'CMSSW_BASE', 'PATH', 'LD_LIBRARY_PATH', 'ROOT_INCLUDE_PATH'):
-            if key in wheel:
-                env[key] = wheel[key]
+        if self.mode == 'pip':
+            # The wheel's own launcher environment: ROOTSYS, its library and include paths, CMSSW_BASE.
+            from cms_combine.cli import runtime_environment
+            wheel = runtime_environment()
+            for key in ('ROOTSYS', 'COMBINE_SRC', 'CMSSW_BASE', 'PATH', 'LD_LIBRARY_PATH', 'ROOT_INCLUDE_PATH'):
+                if key in wheel:
+                    env[key] = wheel[key]
         return list(command), env
 
     def native_script(self, name, *arguments):
@@ -182,6 +197,16 @@ class PipRuntime:
         return [self.python, *arguments], env
 
 
+def resolve_backend(config, backend):
+    """--backend auto, once JAX found ``backend``: the request records both, and the widths
+    left to the backend's defaults take them."""
+    config.update(backend=backend, backend_requested='auto')
+    if 'hessian_batch' in config:
+        from .multidim_options import device_widths
+        device_widths(config)
+    return config
+
+
 def select_runtime(args):
     """--runtime or DHI_COMBINE_JAX names a CMSSW runtime; without either, pip mode."""
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
@@ -190,8 +215,6 @@ def select_runtime(args):
 
 def run_limits(args, *, method='AsymptoticLimits'):
     started = time.perf_counter()
-    if socket.gethostname().split('.')[0] == 'lxplus905':
-        raise RuntimeError('Execution on lxplus905 is prohibited')
     multidim = method == 'MultiDimFit'
     if multidim:
         from .multidim_options import request as multidim_request
@@ -215,9 +238,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
     seed_name = f'{args.seed}.' if args.seed != 123456 else ''
     output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
+    # As Combine, a rerun replaces the output (written to a temporary file, then renamed) and its sidecar.
     sidecar = output.with_suffix('.json')
-    if output.exists() or sidecar.exists():
-        raise FileExistsError('Output or JSON sidecar already exists')
     if args.workdir:
         workdir = args.workdir.resolve()
         workdir.mkdir(parents=True,exist_ok=False)
@@ -229,11 +251,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
     output.parent.mkdir(parents=True,exist_ok=True)
     save_json(sidecar,report)
     environment = dict(os.environ)
-    # cuda stays the default platform; progress records need the host CPU platform too.
-    environment.update(JAX_ENABLE_X64='true',JAX_PLATFORMS='cuda,cpu' if args.backend=='gpu' else 'cpu',
-                       XLA_PYTHON_CLIENT_PREALLOCATE='false')
-    if args.backend == 'cpu' and config.get('cpu_threads') is not None:
-        environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
+    environment.update(JAX_ENABLE_X64='true',XLA_PYTHON_CLIENT_PREALLOCATE='false')
     def run(name,command,env,on_poll=None):
         print('Starting',name,flush=True)
         try:
@@ -247,8 +265,23 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 report['stages'][name] = json.loads(evidence.read_text())
             save_json(sidecar,report)
     try:
+        if config['backend'] == 'auto':
+            # Without JAX_PLATFORMS JAX takes a GPU it sees, else the CPU. Every later stage,
+            # the device check included, gets the resolved backend.
+            probe = {k: v for k, v in environment.items() if k != 'JAX_PLATFORMS'}
+            run('backend_probe',*launcher.jax(['-m','combine_jax.runtime.fit','--resolve-backend',
+                                               str(workdir/'backend.json')],probe))
+            resolve_backend(config,json.loads((workdir/'backend.json').read_text())['backend'])
+            save_json(config_path,config)
+            print('Backend auto:',config['backend'],flush=True)
+        # The compiler guard is checked against the RSS guard once the backend is known.
+        check_cpu_memory_guards(config)
+        # cuda stays the default platform; progress records need the host CPU platform too.
+        environment['JAX_PLATFORMS'] = 'cuda,cpu' if config['backend']=='gpu' else 'cpu'
+        if config['backend'] == 'cpu' and config.get('cpu_threads') is not None:
+            environment['COMBINE_JAX_CPU_THREADS'] = str(config['cpu_threads'])
         # Fail a bad CUDA allocation before spending time generating/importing.
-        run('device_check',*launcher.jax(['-m','combine_jax.runtime.fit','--verify',args.backend],environment))
+        run('device_check',*launcher.jax(['-m','combine_jax.runtime.fit','--verify',config['backend']],environment))
         if text_datacard:
             # As Combine.cc: convert with the native stack's text2workspace.py, then fit the binary.
             from .combine_args import text2workspace_command
@@ -307,7 +340,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
             return rows
         if multidim and config['algo'] == 'batch-impacts':
             from ..methods.multidim_output import write_multidim_tree, impact_file_name
-            output.mkdir()
+            output.mkdir(exist_ok=True)
             output_files = {}
             for i, (parameter, result) in enumerate(fit['impact_results'].items()):
                 # combineTool's names: its collect step (-M Impacts ... -o impacts.json) reads them.
@@ -344,9 +377,21 @@ def run_limits(args, *, method='AsymptoticLimits'):
             else:
                 writer(output,rows,mass=args.mass,seed=args.seed,wall_seconds=elapsed,toy=toy)
             checksum = sha(output)
+        if multidim and config.get('save_fit_result'):
+            # Combine's multidimfit<name>.root, beside the output, assembled in the workdir so a failed
+            # write never leaves a partial file.
+            target = output.parent/('multidimfit'+args.name+'.root')
+            staged = workdir/target.name
+            run('save_fit_result',*launcher.native(launcher.native_script('native_fit_result.py',
+                str(workdir/'native/generation.json'),str(workdir/'fit.json'),str(staged),
+                str(workdir/'fit_result.json')),environment))
+            report['saved_fit_result'] = dict(json.loads((workdir/'fit_result.json').read_text()),file=str(target))
+            shutil.move(staged,target)
+            report['saved_fit_result']['sha256'] = sha(target)
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('device_check','text2workspace',native_stage,'import') if n in report['stages']),
+                for n in ('backend_probe','device_check','text2workspace',native_stage,'import')
+                if n in report['stages']),
             receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
                          dataset=config.get('dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))

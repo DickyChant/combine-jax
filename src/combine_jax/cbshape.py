@@ -8,7 +8,7 @@ from .root_io import load_root
 
 
 def check_convention(convention):
-    if convention not in ('native','root630','root640'):
+    if convention not in ('native','root630','root636','root640'):
         raise ValueError(f'Unknown RooCBShape convention {convention!r}')
 
 
@@ -55,7 +55,7 @@ def extract_cbshape(root, *, convention='native'):
         raise UnsupportedModelError('CBShape forced numerical or named-range normalization')
     if convention=='native':
         version=int(load_root().gROOT.GetVersionInt())//100
-        if version not in (630,640):
+        if version not in (630,636,640):
             raise UnsupportedModelError(f'RooCBShape ROOT {version//100}.{version%100:02d} convention is not certified; choose an explicit tested convention')
         convention='root'+str(version)
     # Semantic accessors read the members actually used by evaluate(). Legacy
@@ -77,5 +77,6 @@ def cbshape_value(node, context):
 def cbshape_integral(node, context, axes):
     if axes!=(node.inputs[0],) or any(context.depends_on(n,axes[0]) for n in node.inputs[1:]):
         raise UnsupportedModelError(f'{node.name}: CBShape integral requires independent shape parameters')
+    convention=node.attrs['convention']
     return cbshape_math.integral(*context.bounds(axes[0]),*context.values(node.inputs[1:]),jnp,erf,
-                                legacy=node.attrs['convention']=='root630')
+                                legacy=convention=='root630',second_order=convention!='root636')

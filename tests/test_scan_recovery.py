@@ -55,13 +55,13 @@ def test_restart_requires_identical_data_model_and_capture(tmp_path):
     path=tmp_path/'fit_report.json';capture=tmp_path/'point.npz'
     np.savez(capture,parameter_names=['kl','nuisance'],values=[2.,.3],value=12.,status=0)
     report=dict(model_sha256={'model':'modelhash'},dataset_identity={'sha256':'datahash'},dataset='data_obs',
-        dataset_selection={'analysis':'hig23006'},fits=[dict(task='point',fixed={'kl':2.},value=12.,status=0,
+        dataset_selection={'kind':'observed'},fits=[dict(task='point',fixed={'kl':2.},value=12.,status=0,
         capture=capture.name,capture_sha256=hashlib.sha256(capture.read_bytes()).hexdigest())])
     path.write_text(json.dumps(report));kwargs=dict(model_sha256=report['model_sha256'],
-        dataset_identity=report['dataset_identity'],dataset='data_obs',analysis='hig23006',parameter_names=['kl','nuisance'])
+        dataset_identity=report['dataset_identity'],dataset='data_obs',parameter_names=['kl','nuisance'])
     rows,proof=load_previous_scan(path,**kwargs);assert proof['captures_verified']==1
     np.testing.assert_array_equal(rows[0]['values'],[2.,.3])
-    with pytest.raises(ValueError,match='provenance'):load_previous_scan(path,**{**kwargs,'analysis':'hhvv'})
+    with pytest.raises(ValueError,match='provenance'):load_previous_scan(path,**{**kwargs,'dataset':'toys/toy_asimov'})
     with pytest.raises(ValueError,match='bindings'):load_previous_scan(path,**{**kwargs,'parameter_names':['nuisance','kl']})
     capture.write_bytes(b'changed')
     with pytest.raises(ValueError,match='checksum'):load_previous_scan(path,**kwargs)

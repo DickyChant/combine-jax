@@ -17,7 +17,7 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`) or a selected dataset (`-D`, with `--snapshotName`); `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` with `-D` |
+| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`) |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
 with an error that lists the implemented ones.
@@ -27,21 +27,26 @@ with `-d/--datacard`, or a text datacard in its place (converted first by the na
 `text2workspace.py`, as Combine does: `-m`, `--for-fits` for MultiDimFit, `-v` above 1
 as `--verbose v-1`, then the `--text2workspace` options), `--redefineSignalPOIs`, `-P/--parameters`, `-m/--mass`,
 `--setParameters` (also `rgx{regex}=value`), `--setParameterRanges`, `--freezeParameters`
-(also `rgx{regex}` and `var{regex}`), `--freezeNuisanceGroups`, `--freezeWithAttributes`,
+(also `rgx{regex}`, `var{regex}`, `allConstrainedNuisances` and RooMultiPdf indices, which then keep
+their value and are not profiled), `--freezeNuisanceGroups`, `--freezeWithAttributes`,
 `-t -1` (written as `iToy` -1), `-D/--dataset`,
 `--snapshotName`, `--points`, `--gridPoints`, `--alignEdges`
 (default 0, as in Combine), `--firstPoint`, `--lastPoint`, `--saveNLL`,
-`--saveWorkspace`, `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
+`--saveSpecifiedNuis` and `--saveSpecifiedIndex` (grid and none: the nuisances, or `all`, and the
+RooCategory indices at each point's fit), `--expectSignal` (with `-t -1`, the Asimov at r = X; on
+AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine),
+`--saveWorkspace`, `--saveFitResult` (none and singles, see [below](#multidimfit)), `--robustFit`, `--floatOtherPOIs`, `--saveInactivePOI`, `--X-rtd`, `--rMax`,
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
-`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and, on
-MultiDimFit, Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
+`--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
+Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
-as Combine names them, for example `higgsCombineTest.MultiDimFit.mH125.root`.
+as Combine names them, for example `higgsCombineTest.MultiDimFit.mH120.root` (`-m` defaults to 120, as in Combine).
 
 Options with no Combine equivalent are listed under **Non-native combine-jax
-options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
-`--discrete-policy reject|fixed|profile` for RooMultiPdf, `--threads`,
+options** in `--help`. The common ones are `--backend auto|cpu|gpu` (default auto: the GPU
+when JAX sees one, else the CPU; the JSON report records which),
+`--discrete-policy profile|fixed|reject` for RooMultiPdf (default profile, as Combine), `--threads`,
 `--host-memory-limit-gib`, `--output`, `--workdir`, `--show-progress` and
 `--jax-channel-card` (a datacard used only to cross-check the channel set).
 `--algo batch-impacts` is also non-native: it runs many impact fits in one job
@@ -49,7 +54,6 @@ options** in `--help`. The common ones are `--backend cpu|gpu` (default gpu),
 combineTool's file names, so `combineTool.py -M Impacts ... -o impacts.json` collects
 them (see below). `--jax-impact-top N` ranks the parameters by Hesse impact and
 fits the leaders until the N largest impacts are settled (see below).
-`--jax-analysis` sets the data policy for `-D` (see below).
 `--impact-method auto|profile|batched|hesse` and `--impact-batch` choose how impacts are
 computed (see below).
 Earlier spellings (`--workspace`, `--poi`) are still accepted.
@@ -61,8 +65,8 @@ no CMSSW, CVMFS or LCG view.
 
 ```bash
 python3 -m venv cj && source cj/bin/activate
-pip install "combine-jax @ git+https://github.com/DickyChant/combine-jax.git"           # CPU
-pip install "combine-jax[cuda] @ git+https://github.com/DickyChant/combine-jax.git"     # or with CUDA 12 JAX
+pip install "combine-jax[standalone] @ git+https://github.com/DickyChant/combine-jax.git"        # CPU
+pip install "combine-jax[standalone,cuda] @ git+https://github.com/DickyChant/combine-jax.git"   # or with CUDA 12 JAX
 combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParameters r=1 \
   --algo grid --points 30 --setParameterRanges r=0,3 --backend cpu
 ```
@@ -70,20 +74,57 @@ combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParame
 This is pip mode, used whenever no `--runtime` (or `DHI_COMBINE_JAX`) is given. Every stage
 runs in the venv's interpreter, each in its own process as before:
 - **Native Combine:** the [higgs-combine-tool](https://github.com/DickyChant/combine_pypi) wheel
-  11.0.0.post2 (post1 is also accepted), on pip ROOT 6.40 (`root==0.1a12`). That wheel is Combine v11.0.0 with the
-  createHistogram fix of
+  11.1.0.post1 (11.0.0.post1 and post2 are also accepted), on pip ROOT 6.40 (`root==0.1a12`). That wheel is
+  Combine v11.1.0 with the createHistogram fix of
   [cms-analysis/HiggsAnalysis-CombinedLimit#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345)
   backported. Without the fix, ROOT 6.36 and later scale the pre-fit Asimov of variable-width
   RooHistPdf shapes, and vertical-morphing template caches, by the bin width; with it they follow
-  v10.3.3. Released v11 does not have the fix yet, so pip mode refuses any other Combine version.
-  Post2 adds fixes for ROOT 6.40's PyROOT in `text2workspace.py` (formula `rateParam`s naming a
-  later parameter) and in `combineTool.py -M Impacts`.
+  v10.3.3. Released v11 (v11.1.0 included) does not have the fix yet, so pip mode refuses any other
+  Combine version. The wheels from 11.0.0.post2 on also fix ROOT 6.40's PyROOT in `text2workspace.py`
+  (formula `rateParam`s naming a later parameter) and in `combineTool.py -M Impacts`.
   The wheel is a GitHub release asset, not on PyPI.
 - **JAX:** JAX 0.12.0 from pip.
 
 The importer follows ROOT 6.40's conventions here: its RooCBShape formula, and rejecting an
 analytic Barlow-Beeston solution outside its bounds, where ROOT 6.30 clips it. The ROOT
 distribution on PyPI is still labelled alpha by the ROOT project.
+
+## Install with pip in a CMSSW area
+
+In a CMSSW release with Python 3.11 or later and a CUDA build, pip installs combine-jax into the
+area's scram-venv, and native Combine is the area's own build on the release's ROOT. Tested with
+CMSSW_17_0_0 (Python 3.12, ROOT 6.36.13, CUDA 12.9.2) and Combine v11.1.0:
+
+```bash
+export SCRAM_ARCH=el9_amd64_gcc13
+cmsrel CMSSW_17_0_0
+cd CMSSW_17_0_0/src
+cmsenv
+git -c advice.detachedHead=false clone --depth 1 --branch v11.1.0 \
+  https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit.git HiggsAnalysis/CombinedLimit
+# Recommended: the createHistogram fix (#1345), merged after v11.1.0
+curl -sSfL https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/commit/ea37feee56a0552210b17ad8f058e9cc88a9fcde.patch \
+  | git -C HiggsAnalysis/CombinedLimit apply --whitespace=nowarn --include='src/*'
+scram b -j4
+scram-venv
+cmsenv
+pip install --ignore-installed "combine-jax[jax] @ git+https://github.com/DickyChant/combine-jax.git"   # CPU
+pip install --ignore-installed "combine-jax[cuda] @ git+https://github.com/DickyChant/combine-jax.git"  # or GPU
+combine-jax -M MultiDimFit datacard.txt --redefineSignalPOIs r -t -1 --setParameters r=1 \
+  --algo grid --points 30 --setParameterRanges r=0,3 --backend cpu
+```
+
+`--ignore-installed` puts JAX 0.12.0 with its own numpy 2, scipy and pandas in the venv: the
+release's jax 0.9.0.1 needs numpy 2 but CMSSW_17_0_0 ships numpy 1.26.4, and its jitted programs
+fail (`jax.jit(lambda x: jnp.zeros(x.shape[0]) + x)(jnp.ones(3))` raises
+`asarray() got an unexpected keyword argument 'copy'`). The venv's packages come first in the
+area's Python, so its other numpy-1 externals (TensorFlow, for instance) do not import there.
+ROOT and Combine are the release's and the area's; `[cuda]` adds NVIDIA's CUDA 12.9 libraries
+from pip. CMSSW_16_0_0, Combine v11.1.0's documented release, has Python 3.9, too old for JAX
+0.12. Combine v11.1.0 lacks the createHistogram fix (#1345); the `curl` line applies its source
+changes (commit `ea37fee`; the pull request's two later commits change formatting and tests only).
+The native stage asks the area's library whether it has the fix: with it, nothing is changed;
+without it, the pre-fit Asimov is corrected as a recorded deviation (see below).
 
 ## Install an isolated runtime
 
@@ -104,6 +145,24 @@ bash scripts/setup_runtime.sh \
 source /your/scratch/combine-jax-runtime/setup.sh
 ```
 
+Native Combine v11.1.0 (CMSSW_16_0_0, ROOT 6.36) is taken with `--native-version 11.1.0
+--native-cmssw /your/software/CMSSW_16_0_0`; the import then follows ROOT 6.36's RooCBShape formula
+and clips analytic-profile values at their bounds, as ROOT 6.30.
+
+Deviation from native Combine v11.1.0: since ROOT 6.36, `createHistogram` returns bin yields, and
+v11.1.0 multiplies them by the bin volume again
+([#1345](https://github.com/cms-analysis/HiggsAnalysis-CombinedLimit/pull/1345), not in v11.1.0).
+On a CMSSW release with ROOT 6.36 or later, the native stage asks the library rather than its version:
+a flat pdf on bins of widths 1, 1, 2, 2, 4 goes through the pre-fit Asimov
+(`SinglePdfGenInfo::generateWithHisto`) and a `FastVerticalInterpHistPdf` template cache, and the
+ratio of the largest to the smallest value per unit width is 1 with the fix and 4 without
+(`createhistogram_probe` in the run's JSON). A build with the fix runs as it is. Without it, for
+channels whose observable has variable bin widths, the native stage recomputes the pre-fit Asimov
+rows with the fix (`RooFit::Scaling(false)`), as v10.3.3 and the 11.1.0.post1 wheel generate them,
+and records it as `native_deviation`. A (Fast)VerticalInterpHistPdf on such an axis is then refused:
+the build makes its templates with the same double volume (text2workspace stores them for
+FastVerticalInterpHistPdf2), which combine-jax does not correct.
+
 The installer builds `higgs-combine-tool` from a pinned public source revision
 in an isolated Python 3.13 importer venv, with pip ROOT 6.40. It packages the code,
 venv, checksums and launcher into `runtime.tar.gz`. It uses the exact CUDA view
@@ -112,22 +171,22 @@ never share an interpreter. To update this checkout's code while retaining the
 installed dependencies, repeat with `--refresh-code`. Rebundle before submitting.
 The prefix can be relocated on workers; CVMFS must be mounted there too.
 
-## AsymptoticLimits (expected only)
+## AsymptoticLimits (pre-fit expected only, for now)
 
 ```bash
-combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r_hhvv -m 125 \
-  --setParameters MX=4000 --freezeParameters MX \
+combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r -m 125 \
   --run expected --noFitAsimov --backend gpu
 ```
 
-`--backend gpu` requires one allocated full H100 or A100; never run this on a
-login node. Use `--backend cpu` for small checks. CPU import and GPU fitting run
-in separate processes. `--setParameterRanges 'r_hhvv=0,20:MX=1000,6000'` overrides
-workspace ranges; without it they are preserved. `--rMax` changes the initial
+`--backend gpu` runs the fits on a GPU, `--backend cpu` on the CPU (the default,
+`auto`, takes a GPU when JAX sees one). The workspace import and the fits run in
+separate processes. `--setParameterRanges 'r=0,20'` overrides workspace ranges;
+without it they are preserved. `--rMax` changes the initial
 POI range used by the native stepping procedure, which can expand its bracket.
-Only one POI is supported. `--run blind` also selects pre-fit background Asimov.
-`--run expected` without `--noFitAsimov` is rejected: this entrypoint never fits
-real data to construct an Asimov dataset. There is no observed mode. `-t -1` is
+Only one POI is supported. `--run blind` (the default here; Combine's is `both`) also
+selects the pre-fit background Asimov. Observed limits (`--run both|observed`) and
+post-fit expected limits (`--run expected` without `--noFitAsimov`) need fits to the
+data and are not implemented yet; they stop with a message. `-t -1` is
 accepted and changes only the `iToy` branch (-1, as in Combine): these pre-fit
 expected limits never read the data. `--X-rtd` takes the same definitions as
 MultiDimFit (below); `REMOVE_CONSTANT_ZERO_POINT` and `OPTIMIZE_BOUNDS` change nothing
@@ -139,15 +198,19 @@ nuisances/global observables and the requested mass. The importer consumes those
 same rows using the corrected `v10_density` template convention. JAX uses the
 `structural_sequential` gradient and device-resident BFGS/EDM fit, retaining
 workspace nuisance bounds and an 8 GiB XLA static allocation guard.
-RooMultiPdf requires an explicit policy. `--discrete-policy profile` runs the
+RooMultiPdf indices are profiled by default, as in Combine: the indices of the workspace set
+`discreteParams` (the card's `discrete` lines) that are not frozen; any other index keeps its stored value.
+`--discrete-policy profile` runs the
 native short-combination ordering and stored correction penalties with on-device
 continuous fits. Independent, unconstrained alternative-shape parameters are
-supported; shared/constrained shapes and nested MultiPdfs raise errors pending
+supported (a conditional fit cannot fix one while the indices are profiled, so
+`batch-impacts` without `-P` leaves them out and lists them, with the reason, as
+`impact_parameters_skipped` in the JSON report); shared/constrained shapes and nested MultiPdfs raise errors pending
 validation. `--discrete-policy fixed` instead reports limits conditional on the
 nominal choices and is not a discrete envelope. See DESIGN.md for the exact
 stopping conventions and the distinction between BFGS and native Minuit2.
 
-The default output is `higgsCombineTest.AsymptoticLimits.mH125.root`, containing
+The default output is `higgsCombineTest.AsymptoticLimits.mH120.root`, containing
 a standard TTree named `limit` with five expected quantiles and no observed row.
 `--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
 records input/source hashes, dataset identity, fit convergence, evaluation counts,
@@ -169,10 +232,10 @@ explicit generation value for every POI, or an existing dataset selected with
 `-D`, as in Combine: a workspace dataset, or an object in the input file such as
 the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
-freeze options apply, so a post-fit snapshot is the starting point. A selected
-dataset counts as observed unless its name contains `asimov`; observed data run
-only with `--jax-analysis hig23006` or `synthetic`, and the default `blind` policy
-refuses them. `--setParameters` also sets RooCategory indices, such as the
+freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
+takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
+is the user's choice of dataset; the report records whether observed data were read (a
+selected dataset counts as observed unless its name contains `asimov`). `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash
@@ -240,10 +303,38 @@ Use the parameter names from the actual workspace and ranges where the native
 likelihood is defined. Invalid points remain explicit failures. Two-dimensional grids take
 `--redefineSignalPOIs first,second` and one range per axis. As in Combine,
 `--points N` gives ceil(sqrt(N)) points per axis and `--gridPoints nx,ny` sets them
-separately; `--firstPoint` / `--lastPoint` partition the grid. Each conditional fit starts from the saved global
-minimum. Batched impacts reuse the import, global fit and conditional executable;
+separately; `--firstPoint` / `--lastPoint` partition the grid. `-P` may name a subset of the POIs, as
+in Combine (`-P cH --redefineSignalPOIs cH,r_gghh --floatOtherPOIs 1`): the grid runs over it, and
+the other POIs are profiled at each point (`--floatOtherPOIs 1`) or fixed (0, the grid default);
+`--saveInactivePOI 1` writes them. Each conditional fit starts from the saved global
+minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit
+restarts the global fit from that point and reruns the method, up to `--jax-global-restarts`
+times (default 3). This departs from Combine, which writes such points with a negative deltaNLL
+(MultiDimFit.cc:907-919); with 0 combine-jax does the same and lists them in the JSON report
+(`below_global_minimum`). Batched impacts reuse the import, global fit and conditional executable;
 their output is a directory of standard `limit` TTrees plus a JSON parameter-to-file
 map.
+
+`--saveFitResult` writes the global fit as `fit_mdf` in `multidimfit<name>.root` beside the
+output, for `--algo none` and `singles`, as Combine (MultiDimFit.cc:306-308); with the other
+algorithms the option is accepted and writes nothing. The covariance is Minuit2's Hesse applied
+to the exact (automatic-differentiation) Hessian at the global minimum, where Combine's Hesse
+takes finite differences: quality 3; 2 when Minuit's positive-definite fix (MnPosDef) changed
+the matrix; 0, with zero covariance and status 302, when a second derivative is not positive,
+as Combine writes a failed Hesse. The run is kept in every case. The autoMCStats parameters
+that Combine solves analytically float too, at their solution, with the covariance of the full
+likelihood: Combine's Hesse step turns the analytic minimization off. `constPars` holds the
+likelihood's constant parameters, frozen parameters and fixed POIs with their stored ranges,
+and the RooMultiPdf indices at the chosen values; the nuisances fitted without their ranges
+(`optimizeBounds`) have none, as in Combine's. The initial values are the fitted ones and the
+minimum NLL is 0, as in Combine's, whose Hesse step reruns Migrad at the best fit and offsets
+the NLL there. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
+`err68` range: with `--saveFitResult` Combine's initial fit runs Minos, or the `--robustFit`
+search, on them (MultiDimFit.cc:201-203), so `--algo none` computes the POIs' intervals as
+`singles` does and writes only the best-fit row. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives
+not chosen are written as constant parameters; Combine lists those of the alternative it
+started from as floating (its Hesse then fails after an index switch) and the chosen
+alternative's nowhere.
 
 `--impact-method` (non-native) chooses how `impact`, `batch-impacts` and `singles`
 find each parameter's interval; the output files are the same for all three. The
@@ -284,7 +375,8 @@ generation's own settings; other values stop.
 `MINIMIZER_MaxCalls`, `MINIMIZER_analytic`, `FAST_VERTICAL_MORPH`,
 `SIMNLL_GROUPCONSTRAINTS` and `CACHINGPDF_NOCLONE` have no combine-jax counterpart: they
 apply to the native stage only, and are recorded. Large models can raise the
-compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, GPU only).
+compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, on CPU and GPU, in
+MultiDimFit and AsymptoticLimits; the host RSS guard `--host-memory-limit-gib` still applies).
 Hesse and batched impacts both start from the global covariance, an exact AD Hessian
 built column by column; `--jax-hessian-batch` sets how many columns are computed
 together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes
@@ -300,13 +392,13 @@ combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 \
   --output impacts.root
 ```
 
-`--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit defaults to 1, as
-Combine; with `--discrete-policy profile` it defaults to 0, as AsymptoticLimits does. Both
+`--cminDefaultMinimizerStrategy` picks the convergence check. MultiDimFit and AsymptoticLimits
+default to 1, as Combine, also with profiled RooMultiPdf indices. Both
 methods implement 0, 1 and 2. In a discrete fit the checks cover the full continuous fit at the
 chosen RooMultiPdf indices, over its active parameters: the parameters of alternatives not
 chosen take identity rows in the checked Hessian, so MnPosDef sees only the coordinates that
 move the NLL. The short candidate fits that only rank the choices stay at 0. Discrete fits take
-BFGS steps, whose Dcovar calls for a Hessian after almost every fit, hence their default 0. With 0 a fit stops on
+BFGS steps, whose Dcovar calls for a Hessian after almost every fit: strategy 0 avoids that cost. With 0 a fit stops on
 the optimizer's estimated EDM and no Hessian is computed, as in Minuit2 strategy 0. With 1 a converged fit is checked as Minuit2
 strategy 1 checks it, with the exact AD Hessian in place of MnHesse's finite differences:
 only while Migrad's covariance estimate is uncertain (its Dcovar above 0.05, typically after
@@ -341,10 +433,10 @@ Migrad's steps from Migrad's seed (at the start of the global fit, at the global
 conditional fits). Discrete fits take BFGS steps.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
-`batch-impacts`) and to 0 otherwise. Every POI of `grid` and `singles` is in `-P`, so
-there they change nothing. The impacts float the POI in every fit, which is
-`--floatOtherPOIs 1`; `--floatOtherPOIs 0` (the POI fixed, also in the global fit)
-stops. `--saveInactivePOI 0` leaves the POI's branch out of a nuisance's impact tree.
+`batch-impacts`) and to 0 otherwise. With `--floatOtherPOIs 0` the POIs not in `-P` are
+constant at their current values in every fit, the global fit included (an impact's POI
+then stays at its `--setParameters` value). `--saveInactivePOI 0` leaves the POI's branch
+out of a nuisance's impact tree.
 
 MultiDimFit fits start from Migrad's seed metric diag(1/g2), where g2 is the central
 second difference of the NLL along each free parameter. Taken directly (the default,
@@ -388,7 +480,7 @@ Asimov dataset. Native Combine can then start from that fit:
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --setParameters r=1 \
   --algo singles --saveWorkspace -n Jax
-combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH125.root -w w \
+combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH120.root -w w \
   --snapshotName MultiDimFit -D combine_jax_asimov_nominal ...
 ```
 
@@ -398,7 +490,7 @@ observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather th
 `-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
 Asimov the global fit is the nominal point, so the snapshot gains little there;
 it pays off for fits whose minimum is far from the starting values.
-`--saveWorkspace` is not yet available with `--discrete-policy profile` or
+`--saveWorkspace` is not yet available with profiled RooMultiPdf indices or
 `--algo batch-impacts`.
 
 The inference branch also supplies `--scan-backend jax` and
@@ -407,16 +499,14 @@ The inference branch also supplies `--scan-backend jax` and
 ```bash
 law run MergeLikelihoodScan \
   --datacards /path/to/datacard.txt --version asimov_scan \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --scan-parameters r_hhvv,0,3,4 --scan-backend jax \
+  --hh-model hh_model.model_default --pois kl \
+  --scan-parameters kl,-5,10,16 --scan-backend jax \
   --LikelihoodScan-workflow htcondor --workers 1
 
 law run MergePullsAndImpacts \
   --datacards /path/to/datacard.txt --version asimov_impacts \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --parameter-values MX=4000:r_hhvv=0 --frozen-parameters MX \
-  --parameter-ranges r_hhvv=0,10 --impacts-backend jax \
+  --hh-model hh_model.model_default --pois r \
+  --parameter-ranges r=0,10 --impacts-backend jax \
   --PullsAndImpacts-workflow local --JAXImpactBatch-workflow htcondor --workers 1
 ```
 
@@ -435,7 +525,7 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | Option | combine-jax |
 |---|---|
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
-| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; MultiDimFit's default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above; AsymptoticLimits and `--discrete-policy profile` default to 0 |
+| `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; the default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
 | `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
@@ -460,8 +550,8 @@ Combine remains the default. After the usual inference setup and the runtime's
 ```bash
 law run MergeUpperLimits \
   --datacards /path/to/datacard.txt --version expected_validation \
-  --hh-model hhvv_model.model_default --pois r_hhvv \
-  --scan-parameters MX,4000,4000,1 --limit-backend jax \
+  --hh-model hh_model.model_default --pois r \
+  --scan-parameters kl,-5,10,16 --limit-backend jax \
   --UpperLimits-workflow htcondor --workers 1
 ```
 
@@ -494,8 +584,17 @@ On the CPU import worker, set `HIG_WORKSPACE` to your accessible compiled kl
 snapshot and run:
 
 ```bash
-combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
-  --analysis hig23006 --data toys/toy_asimov --discrete fixed -o model
+HIG_OPTIONS="--snapshot MultiDimFit --poi kl --mass 125.38 \
+  --set r=1,r_gghh=1,r_qqhh=1,r_vhh=1,kt=1,kF=1,CV=1,C2V=1,kc=1,ktau=1,ks=1,kmu=1,kb=1 \
+  --freeze r,r_gghh,r_qqhh,r_vhh,kt,kF,CV,C2V,kc,ktau,ks,kmu,kb,MH --ranges kl=-15,26 \
+  --freeze-attributes all --X-rtd MINIMIZER_MaxCalls=9999999 --X-rtd MINIMIZER_analytic \
+  --X-rtd FAST_VERTICAL_MORPH --X-rtd OPTIMIZE_BOUNDS=0 --X-rtd SIMNLL_GROUPCONSTRAINTS=10 \
+  --X-rtd CACHINGPDF_NOCLONE --X-rtd MINIMIZER_freezeDisassociatedParams \
+  --X-rtd MINIMIZER_multiMin_hideConstants --X-rtd MINIMIZER_multiMin_maskConstraints \
+  --X-rtd MINIMIZER_multiMin_maskChannels=2 \
+  --template-convention v10_density --cbshape-convention root630 --profile-bounds-policy clip"
+combine-jax import "$HIG_WORKSPACE" $HIG_OPTIONS \
+  --data toys/toy_asimov --discrete fixed -o model
 combine-jax fit model --device cpu --threads 2 -o fit.json
 combine-jax scan model --device cpu --threads 2 --poi kl --points -15 1 10 26 -o scan.json
 ```
@@ -528,17 +627,17 @@ These options do not request scheduler resources or change precision, EDM or
 native-validation tolerances. Full-model timing depends on the worker and model;
 run the same dataset and settings when comparing CPU and GPU execution.
 
-The preset selects snapshot `MultiDimFit`, mass 125.38, kl range [-15,26], other
-couplings at SM, the README's attribute freezes and runtime definitions, and
-explicit v10-density/ROOT-6.30 CB conventions. It preserves the snapshot's kl
-starting value. Generic workspaces can use `--snapshot`, `--poi`, `--set`,
-`--freeze`, `--ranges`, `--mass`, `--freeze-attributes` and repeated `--X-rtd`
-instead of a preset. Changing the POI or folded couplings requires a new import.
+`HIG_OPTIONS` are the published HIG-23-006 command's: snapshot `MultiDimFit`,
+mass 125.38, kl range [-15,26], the other couplings at SM and frozen, its
+attribute freezes and runtime definitions, and the v10-density and ROOT-6.30
+RooCBShape conventions. The snapshot's kl starting value is kept. Any workspace
+takes the same options (`--snapshot`, `--poi`, `--set`, `--freeze`, `--ranges`,
+`--mass`, `--freeze-attributes`, repeated `--X-rtd`). Changing the POI or folded
+couplings requires a new import.
 In `fit`/`scan`, `--set` changes starting values; `--freeze` fixes named parameters.
 
-For HIG's authorized observed study, import into a separate directory with
-`--analysis hig23006 --data data_obs`. Each report records that selection and
-dataset identity. HHVV/other blind-analysis policies refuse observed inputs.
+For an observed study, import into a separate directory with `--data data_obs`.
+Each report records that selection and the dataset identity.
 The native HIG gradient gate remains open; these commands do not certify it or
 claim a native-identical minimizer trajectory. Failed fits leave a report and
 return nonzero; a failed global minimum prevents conditional scan fits.
@@ -581,8 +680,8 @@ identical model/runtime hashes and stage measurements.
 Shared-shape RooMultiPdf studies can opt into native-order batched profiling:
 
 ```bash
-combine-jax import "$HIG_WORKSPACE" --preset hig23006-kl \
-  --analysis hig23006 --data toys/toy_asimov --discrete profile \
+combine-jax import "$HIG_WORKSPACE" $HIG_OPTIONS \
+  --data toys/toy_asimov --discrete profile \
   --discrete-profile-mode native-batched -o profiled_model
 combine-jax scan profiled_model --device gpu --poi kl --points -15 1 10 26 \
   --candidate-batch-size 4 -o profiled_scan.json
@@ -630,7 +729,7 @@ and limit validation are still in progress.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e '.[test,output]'
+pip install -e '.[standalone,test,output]'
 # ROOT-dependent tests additionally need the pinned public Combine importer.
 source scripts/env.sh
 pytest -q tests/test_asymptotic_statistics.py tests/test_runtime_limits.py

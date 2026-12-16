@@ -13,12 +13,12 @@ import numpy as np
 from .scan_comparison import check_global_baseline
 
 
-def load_previous_scan(path, *, model_sha256, dataset_identity, dataset, analysis, parameter_names):
+def load_previous_scan(path, *, model_sha256, dataset_identity, dataset, parameter_names):
     path = Path(path)
     report = json.loads(path.read_text())
     if (report.get('model_sha256') != model_sha256 or report.get('dataset_identity') != dataset_identity
-            or report.get('dataset') != dataset or report.get('dataset_selection', {}).get('analysis') != analysis):
-        raise ValueError('Restart requires identical model, dataset and analysis provenance')
+            or report.get('dataset') != dataset):
+        raise ValueError('Restart requires identical model and dataset provenance')
     records = []
     for row in report['fits']:
         name = row['capture']
@@ -37,7 +37,7 @@ def load_previous_scan(path, *, model_sha256, dataset_identity, dataset, analysi
                 raise ValueError('Restart capture and report fit results differ')
         records.append({**row, 'values': values, 'origin': 'original', 'source_capture': name})
     return records, dict(report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                        captures_verified=len(records), dataset=dataset, analysis=analysis)
+                        captures_verified=len(records), dataset=dataset)
 
 
 def recover_global_fit(fit, previous, *, poi):

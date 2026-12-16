@@ -143,7 +143,7 @@ def make_torch_function(model):
         return torch.index_copy(values, 0, indices.reshape(-1),
                                 updates.reshape(indices.numel(), *values.shape[1:]))
 
-    def density(op, values, scalars, b):
+    def density(op, values, scalars, b, spec=None):
         if op in ANALYTIC_OPERATIONS:
             return analytic_operation(op, scalars, b, xp)
         if op in GRID_ANALYTIC_OPERATIONS:
@@ -161,7 +161,7 @@ def make_torch_function(model):
             else:
                 result = operation(kind, arguments, b['operand_mask'][:,None,:], xp, torch.special)
             return torch.where(active, result, 0.).to(torch.float64)
-        return binned_operation(op, values, scalars, b, xp)
+        return binned_operation(op, values, scalars, b, xp, spec=spec)
 
     def binned(scalars, a):
         parts = {key: {name: a[key+'__'+name] for name in names} for key, names in binned_fields.items()}
@@ -176,7 +176,7 @@ def make_torch_function(model):
         values = put(a['initial_values'], a['fast_outputs'], queries[a['fast_inputs']])
         for batch in density_schedule:
             b = {key: a[name] for key, name in batch['buffers'].items()}
-            values = put(values, b['outputs'], density(batch['operation'], values, scalars, b))
+            values = put(values, b['outputs'], density(batch['operation'], values, scalars, b, batch.get('spec')))
         result = a['initial_nll']
         for batch in nll_schedule:
             b = {key: a[name] for key, name in batch['buffers'].items()}

@@ -35,6 +35,12 @@ def bernstein_access():
 
 
 def extract_fast_bernstein(root):
+    """Combine >= v11.1 defines RooBernsteinFast<N> as a RooBernstein with the explicit first
+    coefficient 1 (files of the older layout are converted on read), so it takes the RooBernstein
+    attributes; older libraries keep their stored power-conversion matrix."""
+    if root.InheritsFrom("RooBernstein"):
+        from .analytic import extract_bernstein
+        return extract_bernstein(root)
     degree = int(re.fullmatch(r"RooBernsteinFast<(\d+)>", str(root.ClassName()))[1])
     view = bernstein_access()[degree](root)
     observable = view.observable()
@@ -63,13 +69,25 @@ def fast_bernstein_powers(node, context):
 
 
 def fast_bernstein_value(node, context):
+    if "matrix" not in node.attrs:
+        from .analytic import bernstein_value
+        return bernstein_value(node, context)
     low, high = node.attrs["range"]
     x = (context.value(node.attrs["observable_name"])-low)/(high-low)
     return sum(coefficient*x**degree for degree, coefficient in enumerate(fast_bernstein_powers(node, context)))
 
 
 def fast_bernstein_integral(node, context, axes):
+    if "matrix" not in node.attrs:
+        from .analytic import bernstein_integral
+        return bernstein_integral(node, context, axes)
     if axes != (node.attrs["observable_name"],):
         raise UnsupportedModelError(f"{node.name}: fast Bernstein integral over {axes}")
     low, high = node.attrs["range"]
     return (high-low)*sum(coefficient/(degree+1) for degree, coefficient in enumerate(fast_bernstein_powers(node, context)))
+
+
+def bernstein_power_matrix(degree):
+    """M[k][j]: the t^k coefficient of C(N,j) t^j (1-t)^(N-j), the layout of the older stored matrix."""
+    return immutable_array([[math.comb(degree, j)*math.comb(degree-j, k-j)*(-1)**(k-j) if k >= j else 0
+                             for j in range(degree+1)] for k in range(degree+1)])

@@ -9,9 +9,12 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
                        compiler_memory_limit_gib=8., discrete_policy='profile',
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
                        progress_every=0, progress_path=False, discrete_tolerance=.001,
-                       edm_validation='estimated', minimizer='bfgs', seed_method='direct'):
+                       edm_validation='estimated', minimizer='bfgs', seed_method='direct',
+                       host_memory_limit_gib=None):
     """``edm_validation`` and ``minimizer`` are the LimitProfiler's: the strategy's
-    EDM check and the continuous fits' steps (see ``LimitProfiler``)."""
+    EDM check and the continuous fits' steps (see ``LimitProfiler``).
+    ``host_memory_limit_gib`` is the RSS limit the runtime enforces: concurrent
+    compilations stay within it (``ProfileCompiler._compile_workers``)."""
     provenance = validate_expected_model(model, poi, discrete_policy=discrete_policy)
     choices = model.metadata.get('provenance', {}).get('discrete_choices')
     from ..tensor.limit_profile import LimitProfiler
@@ -23,6 +26,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         progress_path=progress_path, minimizer_tolerance=options.minimizer_tolerance,
         discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer,
         seed_method=seed_method)
+    profiler.host_memory_limit_gib = host_memory_limit_gib
     # The runtime passes a temporary model, so these large host arrays can be
     # reclaimed before GPU compilation. Metadata and device inputs stay owned
     # by the profiler; callers that retain their model keep their own ownership.
@@ -43,7 +47,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         with task('baseline diagnostic'):
             result['unresolved_baseline_diagnostic'] = profiler.diagnose_global_baseline()
     elapsed = time.perf_counter()-start
-    result.update(status='computed_pending_native_validation', method='AsymptoticLimits', poi=poi,
+    result.update(status='computed', method='AsymptoticLimits', poi=poi,
         dataset=provenance, timings={**profiler.timings, 'execution_seconds':elapsed},
         compiler_memory=profiler.compiler_memory, profile_fits=profiler.records,
         global_seed_checks=getattr(profiler, 'global_seed_checks', []),
@@ -59,8 +63,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         gradient_policy='structural_sequential', float64=True,
         discrete_policy=discrete_policy,
         fixed_discrete_choices=provenance.get('fixed_discrete_choices', {}),
-        scope='Expected-only CLs profile crossings with device-resident nuisance warm starts. Each fit loop is JIT compiled; scalar crossing control is on the host. Native quantile validation is separate.')
+        scope='Expected CLs profile crossings with device-resident nuisance warm starts. Each fit loop is JIT compiled; scalar crossing control is on the host.')
     if choices and discrete_policy=='fixed':
-        result.update(status='exploratory_fixed_discrete_pending_native_validation',
-            scope='Expected-only limits conditional on the explicitly recorded fixed RooMultiPdf choices. No discrete profiling or agreement with the native discrete envelope is claimed. Fit loops run on device; scalar crossing control is on the host.')
+        result.update(scope='Expected limits conditional on the recorded fixed RooMultiPdf choices, not the discrete envelope. Fit loops run on device; scalar crossing control is on the host.')
     return result

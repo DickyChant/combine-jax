@@ -140,6 +140,22 @@ def parse_formula(expression, arguments):
     return lower(tree)
 
 
+def substitute_arguments(tree, replacements):
+    """Replace each ("argument", i) of an IR tree by replacements[i] (inlining a nested formula)."""
+    kind = tree[0]
+    if kind == "argument":
+        return replacements[tree[1]]
+    if kind == "constant":
+        return tree
+    if kind in ("call", "boolean"):
+        return (kind, tree[1], tuple(substitute_arguments(t, replacements) for t in tree[2]))
+    if kind in ("binary", "compare", "unary"):
+        return (kind, tree[1], *(substitute_arguments(t, replacements) for t in tree[2:]))
+    if kind == "conditional":
+        return (kind, *(substitute_arguments(t, replacements) for t in tree[1:]))
+    raise AssertionError(f"Invalid formula IR {kind}")
+
+
 def evaluate_formula(tree, values):
     kind = tree[0]
     if kind == "argument":

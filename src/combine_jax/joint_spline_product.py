@@ -32,7 +32,7 @@ def extract(root, specifications):
     from .splines import extract_spline
     from .spline_math import value
     from .chebyshev import extract_chebyshev
-    from .bernstein_fast import extract_fast_bernstein
+    from .bernstein_fast import extract_fast_bernstein, bernstein_power_matrix
     from .chebyshev_geometry import basis
     from .romberg import extract_config, RombergConfig
     from .romberg_table import build_table
@@ -43,6 +43,13 @@ def extract(root, specifications):
     for polynomial in polynomials:
         cheby=polynomial.ClassName()=='RooChebychev'
         _,attrs=(extract_chebyshev if cheby else extract_fast_bernstein)(polynomial)
+        if not cheby and 'matrix' not in attrs:
+            # Combine >= v11.1: the explicit first coefficient is the constant 1 of the older layout.
+            first=polynomial.coefList()[0]
+            if first.ClassName()!='RooConstVar' or first.getVal()!=1.:return None
+            low,high=attrs['reference_range']
+            attrs=dict(observable_name=attrs['observable_name'],coefs=attrs['coefs'][1:],range=(low,high),
+                       matrix=bernstein_power_matrix(len(attrs['coefs'])-1))
         if spline_inputs!=(attrs['observable_name'],):return None
         servers={str(c.GetName()):c for c in polynomial.servers()}
         if any(servers[n].dependsOn(axis) for n in attrs['coefs']):

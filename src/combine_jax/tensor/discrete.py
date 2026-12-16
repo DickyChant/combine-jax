@@ -99,18 +99,22 @@ def active_parameters(indices,arrays):
     return ~arrays['discrete_profile__parameter_union']|jnp.any(table[jnp.arange(len(indices)),indices],axis=0)
 
 
-def make_discrete_channels_function(model):
-    """Return the small per-channel short-scan likelihood, without constraints."""
+def make_discrete_channels_function(model,gradient='structural_sequential'):
+    """Return the small per-channel short-scan likelihood, without constraints.
+
+    Jitted, so that a fit calling it at several sites traces it once (``make_model_function``).
+    """
+    import jax
     from .jax_scalar import make_function
     from .binned_channels import make_binned_function
     scalar=TensorBundle._from_frozen(model.metadata['components']['scalars'],
         {n[len('scalars__'):]:v for n,v in model.arrays.items() if n.startswith('scalars__')})
     subset=TensorBundle._from_frozen(model.metadata['discrete_profile']['channels'],
         {n[len('discrete_channels__'):]:v for n,v in model.arrays.items() if n.startswith('discrete_channels__')})
-    sf=make_function(scalar);bf=make_binned_function(subset,gradient='structural_sequential')
+    sf=make_function(scalar);bf=make_binned_function(subset,gradient=gradient)
     def channels(theta,arrays):
         values=sf(theta,{n:arrays['scalars__'+n] for n in scalar.arrays})
         data={n:arrays['discrete_channels__'+n] for n in subset.arrays}
         data['discrete_indices']=arrays['binned__discrete_indices']
         return bf(values,data)
-    return channels
+    return jax.jit(channels)

@@ -69,7 +69,7 @@ def make_global_curvature(function, *, column_batch_size=1, linearization='recom
 
 
 def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, discrete_fit=None,
-                      **fit_options):
+                      discrete_every_fit=True, **fit_options):
     """Return ``run(lanes, shared, arrays)`` for an outer JIT.
 
     ``lanes`` stacks one row per (parameter, side): ``index`` (int32 position
@@ -84,7 +84,10 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
     without profiled choices; lax.map cannot batch zero-size outputs). ``discrete_fit(coordinates, short_coordinates, arrays)`` is the
     conditional discrete fit, or None. Each lane stops when |DeltaNLL - delta| is
     within ``tolerance``, at a bound below the target, or after ``max_rounds``
-    conditional fits. Lane statuses are in ``LANE_STATUS``.
+    conditional fits. Lane statuses are in ``LANE_STATUS``. With ``discrete_fit`` and
+    ``discrete_every_fit`` False, the crossing search keeps the global ``indices`` (Combine's Minos)
+    and one discrete fit at the crossing gives the edge (Combine's doImpact edge fits); with it True
+    every fit of the search runs the discrete search (--robustFit 1).
     """
     import jax
     import jax.numpy as jnp
@@ -116,14 +119,15 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
         seed = jnp.where(coupled[:, None] & coupled[None, :], seed, 0.)+jnp.diag(jnp.where(coupled, 0., 1.))
         physical_lower, physical_upper = lower[free], upper[free]
 
-        def fit_at(t, start):
+        def fit_at(t, start, search=True):
             reference = jnp.clip(start, lower, upper).at[i].set(t)
             c = dict(reference=reference, free_indices=free, scale=scale,
                      lower=(physical_lower-reference[free])/scale, upper=(physical_upper-reference[free])/scale,
                      physical_lower=physical_lower, physical_upper=physical_upper, initial_inverse=seed)
-            if discrete_fit is None:
-                result = fit(c, arrays)
-                return result, gradient(result['values'], arrays)[i], shared['indices']
+            if discrete_fit is None or not search:
+                fixed = arrays if discrete_fit is None else {**arrays, 'binned__discrete_indices': shared['indices']}
+                result = fit(c, fixed)
+                return result, gradient(result['values'], fixed)[i], shared['indices']
             short = {n: arrays['discrete_fit__'+n] for n in COORDINATE_FIELDS}
             result = discrete_fit(c, short, {**arrays, 'binned__discrete_indices': shared['indices']})
             chosen = result['discrete_indices'].astype(shared['indices'].dtype)
@@ -131,7 +135,7 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
             return result, slope, chosen
 
         def body(s):
-            result, slope, indices = fit_at(s['t'], s['start'])
+            result, slope, indices = fit_at(s['t'], s['start'], discrete_every_fit)
             t = s['t']
             delta_nll = result['value']-shared['minimum']
             miss = delta_nll-delta
@@ -173,6 +177,16 @@ def make_impact_lanes(function, *, batch_size=8, tolerance=5e-4, max_rounds=12, 
                      values=point, slope=jnp.float64(0.), indices=shared['indices'], fit_status=zero, iterations=zero,
                      function_evaluations=zero, gradient_evaluations=zero)
         final = jax.lax.while_loop(lambda s: s['status'] == RUNNING, body, state)
+        if discrete_fit is not None and not discrete_every_fit:
+            # The edge: one fit with the discrete search at the crossing, from the search's point.
+            result, slope, indices = fit_at(final['t'], final['values'])
+            delta_nll = result['value']-shared['minimum']
+            status = jnp.where(result['status'] != 0, 4, jnp.where(delta_nll < -.01, 5, final['status']))
+            final = dict(final, values=result['values'], slope=slope, indices=indices, delta_nll=delta_nll,
+                         status=status.astype(jnp.int32), fit_status=result['status'].astype(jnp.int32),
+                         iterations=final['iterations']+result['iteration'].astype(jnp.int32),
+                         function_evaluations=final['function_evaluations']+result['function_evaluations'].astype(jnp.int32),
+                         gradient_evaluations=final['gradient_evaluations']+result['gradient_evaluations'].astype(jnp.int32))
         return {name: final[name] for name in ('t', 'delta_nll', 'status', 'rounds', 'values', 'slope', 'indices',
                                                'fit_status',
                                                'iterations', 'function_evaluations', 'gradient_evaluations')}

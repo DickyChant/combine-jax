@@ -10,8 +10,8 @@ import types
 import pytest
 
 from combine_jax.runtime import controller
-from combine_jax.runtime.import_model import native_conventions
-from combine_jax.runtime.native_asimov import PIP_NATIVE
+from combine_jax.runtime.import_model import check_importer, native_conventions
+from combine_jax.runtime.native_library import PIP_NATIVE
 
 
 def fake_wheel(tmp_path, monkeypatch, version):
@@ -73,11 +73,56 @@ def test_pip_mode_refuses_combine_without_the_createhistogram_fix(tmp_path, monk
         controller.PipRuntime()
 
 
+def cmssw_area(tmp_path, monkeypatch, release='v11.1.0'):
+    """A CMSSW environment (cmsenv) with a Combine build and no higgs-combine-tool wheel."""
+    base = tmp_path/'CMSSW_17_0_0'
+    (base/'src/HiggsAnalysis/CombinedLimit/bin').mkdir(parents=True)
+    (base/'src/HiggsAnalysis/CombinedLimit/bin/combine.cpp').write_text(f'std::string combineTagString = "{release}";\n')
+    (base/'lib/el9_amd64_gcc13').mkdir(parents=True)
+    (base/'lib/el9_amd64_gcc13/libHiggsAnalysisCombinedLimit.so').write_bytes(b'stand-in library')
+    monkeypatch.setitem(sys.modules, 'cms_combine', None)
+    monkeypatch.setenv('CMSSW_BASE', str(base))
+    monkeypatch.setenv('SCRAM_ARCH', 'el9_amd64_gcc13')
+    return base
+
+
+def test_in_a_cmssw_area_native_combine_is_the_areas_build(tmp_path, monkeypatch):
+    from combine_jax.runtime.resources import sha
+    base = cmssw_area(tmp_path, monkeypatch)
+    launcher = controller.PipRuntime()
+    library = base/'lib/el9_amd64_gcc13/libHiggsAnalysisCombinedLimit.so'
+    assert launcher.mode == 'cmssw' and launcher.record['native_version'] == '11.1.0'
+    assert launcher.record['native_library_sha256'] == sha(library) and launcher.record['cmssw'] == str(base)
+    # The native stages keep the cmsenv environment, with one native thread.
+    command, env = launcher.native(['python3', 'native_asimov.py'], dict(LD_LIBRARY_PATH='/cmssw/lib'))
+    assert command == ['python3', 'native_asimov.py'] and env['LD_LIBRARY_PATH'] == '/cmssw/lib'
+    assert env['OMP_NUM_THREADS'] == '1'
+
+
+def test_a_cmssw_area_without_a_supported_combine_is_refused(tmp_path, monkeypatch):
+    cmssw_area(tmp_path, monkeypatch, release='v10.2.1')
+    with pytest.raises(RuntimeError, match='has Combine 10.2.1; combine-jax takes 10.3.3 or 11.1.0'):
+        controller.PipRuntime()
+    monkeypatch.delenv('CMSSW_BASE')
+    with pytest.raises(RuntimeError, match=r'combine-jax\[standalone\]'):
+        controller.PipRuntime()
+
+
 def test_the_importer_follows_the_native_root():
     assert native_conventions('6.30/07') == ('root630', 'clip')
+    assert native_conventions('6.36/07') == ('root636', 'clip')
     assert native_conventions('6.40.00') == ('root640', 'reject')
-    with pytest.raises(RuntimeError, match='6.30 or 6.40'):
-        native_conventions('6.36/04')
+    with pytest.raises(RuntimeError, match='6.30, 6.36 or 6.40'):
+        native_conventions('6.38/00')
+
+
+def test_the_importer_reads_the_native_release():
+    for importer, native in (('11.0.0', '10.3.3'), ('11.1.0.post1', '10.3.3'), ('11.1.0.post1', '11.1.0'),
+                             ('11.0.0.post2', '11.0.0.post2')):
+        check_importer(importer, native)
+    # The 11.0 library reads a v11.1 RooBernsteinFast<N> with empty names.
+    with pytest.raises(RuntimeError, match='needs an importer with Combine 11.1 or later'):
+        check_importer('11.0.0', '11.1.0')
 
 
 def wheel_version():

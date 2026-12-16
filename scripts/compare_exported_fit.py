@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from combine_jax.runtime.native_library import IMPORTER
+
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -48,7 +50,7 @@ def compare(jax_path, reference_path):
     for key in ("model", "source", "host", "parameter_names", "discrete_choices", "channel_masks"):
         assert jax[key] == native[key], key
     assert len(set(jax["parameter_names"])) == len(jax["parameter_names"])
-    assert native["combine_version"] == jax["export_stack"]["combine_version"] == "11.0.0"
+    assert native["combine_version"] == jax["export_stack"]["combine_version"] in IMPORTER
     assert native["root_version"] == jax["export_stack"]["root_version"] == "6.40.00"
     assert jax["float64"]
     assert jax["optimizer"]["errordef"] == native["optimizer"]["errordef"] == .5

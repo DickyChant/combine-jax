@@ -46,8 +46,9 @@ def test_selected_compilations_and_cache_release_preserve_fits(counting_path):
     np.testing.assert_array_equal(bounded.point(), global_point)
     np.testing.assert_array_equal([bounded(mu) for mu in (0., .4, 1.)], profiled)
     assert all(r['status'] == 0 and r['corrected_estimated_edm'] < 1e-4 for r in bounded.records)
-    assert events == [(name, stage) for name in ('global', 'conditional')
-                      for stage in ('lowering', 'lowered', 'compiling', 'compiled')]
+    # Each executable passes every stage in order (concurrent compilations interleave).
+    assert len(events) == 8 and all([s for n, s in events if n == name] == ['lowering', 'lowered', 'compiling',
+                                                                           'compiled'] for name in ('global', 'conditional'))
     # The background-only stage needs just this executable. Compare from the
     # same initial point, including a second warm-started conditional fit.
     reference.warm = reference.initial

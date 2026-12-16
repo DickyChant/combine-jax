@@ -33,7 +33,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--dataset', help='Require this exact dataset in the imported model')
-    parser.add_argument('--analysis', choices=('hig23006','hhvv','blind','synthetic'))
     parser.add_argument('--dataset-kind', choices=('asimov','observed'))
     parser.add_argument('--points', type=Path, help='NPZ with points and parameter_names, in model order')
     parser.add_argument('--backend', choices=('cpu', 'gpu'), required=True)
@@ -181,16 +180,13 @@ def main():
             assert limit <= .8*(monitor.device_total-monitor.baseline), 'Static allocation limit exceeds 80% of initial free GPU memory'
         before = time.perf_counter()
         model = TensorBundle.load(args.model)
-        from tensor_benchmark_dataset import require_blind_model
-        require_blind_model(model)
         imported_dataset=model.metadata.get('provenance',{}).get('dataset',{})
         report['dataset']=imported_dataset
         if args.dataset is not None and imported_dataset.get('name')!=args.dataset:
             raise ValueError('Requested and imported datasets differ')
-        if args.analysis is not None or args.dataset_kind is not None:
+        if args.dataset_kind is not None:
             from combine_jax.datasets import dataset_selection
-            report['dataset_selection']=dataset_selection(imported_dataset.get('name'),
-                analysis=args.analysis,kind=args.dataset_kind,parameter_names=model.metadata['parameter_names'])
+            report['dataset_selection']=dataset_selection(imported_dataset.get('name'),kind=args.dataset_kind)
         info = model_parameter_info(model)
         names = model.metadata['parameter_names']
         points = np.array([info.arrays['initial']])
@@ -351,7 +347,7 @@ def main():
             stage('capture')
             capture = dict(parameter_names=np.array(names), points=points)
             # A single-point operation's last timed result already has the exact
-            # requested inputs. Reuse it, avoiding an extra full HHVV Hessian/fit.
+            # requested inputs. Reuse it, avoiding an extra full Hessian and fit.
             outputs = [first_fit if first_fit is not None else jax.device_get(result)] if len(call_inputs) == 1 else []
             if len(call_inputs) != 1:
                 for inputs in call_inputs:

@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from native_fd_scan import scan_coordinate
-from capture_asimov_native_reference import checked_native_value
+from native_fd_scan import checked_native_value, scan_coordinate
 
 
 class Variable:

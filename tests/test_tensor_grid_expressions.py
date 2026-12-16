@@ -8,6 +8,7 @@ import jax
 import numpy as np
 import pytest
 
+from combine_jax.tensor.shape_data import padded_size
 from combine_jax.graph import UnsupportedModelError
 from combine_jax.root_io import load_caching_nll
 from combine_jax.tensor.bundle import TensorBundle
@@ -56,9 +57,10 @@ def test_conditional_analytic_shapes_and_safe_piecewise_gradients(root,family):
     model=bind_model(root,f['pdf'],[f['x'],f['y'],f['z']],f['coordinates']);check_model(model)
     queries=model['binned'].metadata['analytic_grid_queries']
     assert {q['distinct_grid_rows'] for q in queries}=={4,12}
-    assert {q['grid_rows'] for q in queries}=={4,16} and all(q['data_rows']==64 for q in queries)
+    rows=padded_size(35,model['binned'].metadata.get('row_padding','pow2'))
+    assert {q['grid_rows'] for q in queries}=={4,16} and all(q['data_rows']==rows for q in queries)
     layout=model['binned'].metadata['data_layouts'][0]
-    assert (layout['original_rows'],layout['positive_rows'],layout['packed_rows'])==(36,35,64)
+    assert (layout['original_rows'],layout['positive_rows'],layout['packed_rows'])==(36,35,rows)
     assert all('gz' not in q['coordinate_axes'] for q in queries)
 
 

@@ -60,10 +60,11 @@ class QuadraticProfiler:
     global_value = 3.
     initial_nll = 5.
     records = []
+    constants, categories, profile_names, below_global = {}, [], (), None
     class info:
         arrays = dict(error=np.ones(2), lower=np.array([-10., -10.]), upper=np.array([10., 10.]))
 
-    def profile(self, fixed):
+    def profile(self, fixed, *, search=True):  # no RooMultiPdf: search changes nothing
         i = self.names.index(next(iter(fixed)))
         value = next(iter(fixed.values()))
         point = self.global_point.copy()
@@ -94,16 +95,18 @@ def test_profile_intervals_and_impact_rows_follow_native_up():
     assert robust['upper']['value'] == pytest.approx(1.+np.sqrt(2*DELTA68), abs=1e-5)
 
 
-def test_multidim_cli_requires_explicit_asimov():
+def test_multidim_cli_dataset_selection():
     import argparse
     from combine_jax.runtime.multidim_options import add_multidim_command, request
     parser = argparse.ArgumentParser()
     add_multidim_command(parser.add_subparsers(dest='command'))
     base = ['multidim', '-d', 'model.root', '--poi', 'r', '--algo', 'grid',
             '--gridPoints', '3', '--setParameterRanges', 'r=-2,2']
-    with pytest.raises(ValueError, match='exactly one of -t -1'):
-        request(parser.parse_args(base))
-    with pytest.raises(ValueError, match='exactly one of -t -1'):
+    # Without -t -1 or -D, Combine fits the observed data_obs.
+    config = request(parser.parse_args(base))
+    assert config['dataset'] == dict(name='data_obs', kind='observed', observed_data_accessed=True)
+    assert config['run'] == 'selected' and not config['no_fit_asimov']
+    with pytest.raises(ValueError, match='at most one of -t -1'):
         request(parser.parse_args(base+['-t', '-1', '-D', 'toys/toy_asimov']))
     with pytest.raises(ValueError, match='Explicit nominal'):
         request(parser.parse_args(base+['-t', '-1']))
@@ -141,10 +144,19 @@ def test_multidim_cli_takes_combine_argument_names():
     with pytest.raises(ValueError, match='Give the workspace once'):
         request(parser.parse_args(['multidim', 'a.root', '-d', 'b.root', '--redefineSignalPOIs', 'r',
             '--algo', 'singles', '-t', '-1', '--setParameters', 'r=1']))
-    with pytest.raises(ValueError, match='-P must name'):
-        request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-P', 'r',
-            '--algo', 'grid', '--points', '4', '--setParameterRanges', 'r=0,1:s=0,1',
-            '-t', '-1', '--setParameters', 'r=1,s=1']))
+    # -P a subset: the grid scans it, the other POIs are fixed (--floatOtherPOIs 0, grid's default) or float.
+    subset = ['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '--algo', 'grid', '--points', '4',
+              '--setParameterRanges', 'r=0,4', '-t', '-1', '--setParameters', 'r=1,s=1']
+    config = request(parser.parse_args(subset+['-P', 'r']))
+    assert config['scan_pois'] == ['r'] and config['pois'] == ['r', 's'] and config['fixed_pois'] == ['s']
+    assert config['points'] == [{'r': .5}, {'r': 1.5}, {'r': 2.5}, {'r': 3.5}]
+    config = request(parser.parse_args(subset+['-P', 'r', '--floatOtherPOIs', '1']))
+    assert config['fixed_pois'] == [] and len(config['points']) == 4
+    assert request(parser.parse_args(subset+['--gridPoints', '3', '-P', 's', '--setParameterRanges',
+                                             'r=0,4:s=0,3']))['points'] == [{'s': .5}, {'s': 1.5}, {'s': 2.5}]
+    for bad in ('x', 'r,r'):
+        with pytest.raises(ValueError, match='-P must name'):
+            request(parser.parse_args(subset+['-P', bad]))
     config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r', '--algo', 'impact',
         '-P', 'lumi', '-t', '-1', '--setParameters', 'r=1', '--jax-channel-card', 'card.txt']))
     assert config['impact_parameters'] == ['lumi'] and config['datacard'].endswith('card.txt')
@@ -163,7 +175,11 @@ def test_algo_none_is_combines_default_global_fit():
         assert config['impact_method'] == 'profile'
     config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-t', '-1',
                                         '--setParameters', 'r=1,s=1']))
-    assert config['pois'] == ['r', 's'] and config['points'] == []
+    assert config['pois'] == ['r', 's'] and config['points'] == [] and config['fixed_pois'] == []
+    # -P r: the best fit of r, s fixed at 1 as --floatOtherPOIs 0 (Combine's default for none) asks.
+    config = request(parser.parse_args(['multidim', 'a.root', '--redefineSignalPOIs', 'r,s', '-t', '-1',
+                                        '--setParameters', 'r=1,s=1', '-P', 'r']))
+    assert config['scan_pois'] == ['r'] and config['fixed_pois'] == ['s']
     with pytest.raises(ValueError, match='-P must name'):
         request(parser.parse_args(base+['-P', 'lumi']))
     for method in ('batched', 'hesse'):
@@ -182,9 +198,10 @@ def test_minimizer_strategy_picks_the_edm_check():
     # Default 1, as Combine: Minuit2 strategy 1's exact-Hessian check, with Migrad's steps.
     config = multidim_options.request(parser.parse_args(scan))
     assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (1, 'minuit', 'migrad')
-    # Discrete profiling's fits have no exact full-space Hessian: 0, the estimated EDM.
-    config = multidim_options.request(parser.parse_args(scan+['--discrete-policy', 'profile']))
-    assert (config['minimizer_strategy'], config['edm_validation']) == (0, 'estimated')
+    # Also with profiled RooMultiPdf indices, explicit or by default, as Combine.
+    for policy in ([], ['--discrete-policy', 'profile']):
+        config = multidim_options.request(parser.parse_args(scan+policy))
+        assert (config['minimizer_strategy'], config['edm_validation']) == (1, 'minuit')
     config = multidim_options.request(parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '0']))
     assert config['edm_validation'] == 'estimated'
     # 1: Minuit2 strategy 1, the exact Hessian while Dcovar > 0.05; 2: on every converged fit.
@@ -202,7 +219,7 @@ def test_minimizer_strategy_picks_the_edm_check():
         parser.parse_args(scan+['--cminDefaultMinimizerStrategy', '3'])
     limits = ['limits', 'a.root', '--redefineSignalPOIs', 'r', '--run', 'blind']
     config = options.request(parser.parse_args(limits))
-    assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (0, 'estimated', 'bfgs')
+    assert (config['minimizer_strategy'], config['edm_validation'], config['minimizer']) == (1, 'minuit', 'bfgs')
     for strategy, validation in (('0', 'estimated'), ('1', 'minuit'), ('2', 'exact_hessian')):
         config = options.request(parser.parse_args(limits+['--cminDefaultMinimizerStrategy', strategy,
                                                            '--jax-minimizer', 'migrad']))
@@ -271,3 +288,16 @@ def test_flat_global_direction_can_use_explicit_estimated_policy(counting_path, 
     _, result = driver.profile({'r': 2., 'bkg': .2})
     assert result['status'] == 0 and result['edm_curvature_validated']
     assert result['value'] == pytest.approx(.5)
+
+
+def test_a_rerun_replaces_the_multidim_tree(tmp_path):
+    # As Combine, writing the output again replaces it.
+    import uproot
+    from combine_jax.methods.multidim_output import write_multidim_tree
+    rows = [dict(parameters={'r': 1.}, deltaNLL=0., quantile=-1., nll0=0., nll=0.)]
+    path = tmp_path/'higgsCombineTest.MultiDimFit.mH120.root'
+    write_multidim_tree(path, rows, mass=120, seed=1)
+    write_multidim_tree(path, [dict(rows[0], parameters={'r': 2.})], mass=120, seed=2)
+    with uproot.open(path) as handle:
+        tree = handle['limit'].arrays(library='np')
+    assert list(tree['r']) == [2.] and list(tree['iSeed']) == [2]
