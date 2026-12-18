@@ -1,4 +1,8 @@
-"""Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected)."""
+"""Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected).
+
+AsymptoticLimits imports up to two, by the native stage's recorded phase: the observed data and the
+background Asimov, pre-fit or post-fit (with its fitted global observables).
+"""
 import json
 import os
 from pathlib import Path
@@ -66,12 +70,16 @@ def main(request_path, generation_path, directory):
     from ..tensor.model import from_workspace
     from ..dataset_identity import workspace_dataset_identity
     from ..methods.workspace import digest
+    from .native_asimov import same_sum
     config = json.loads(Path(request_path).read_text())
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
-    selected = config.get('dataset') is not None
+    phase = generation.get('phase', 'prefit')
+    observed, postfit = phase == 'observed', phase == 'postfit'
+    selected = config.get('dataset') is not None or observed
     assert generation['status'] == ('selected_dataset' if selected else
                                     'generated_nominal_asimov' if multidim
+                                    else 'generated_postfit_asimov' if postfit
                                     else 'generated_background_asimov')
     assert generation['config'] == config
     if not multidim:
@@ -92,7 +100,7 @@ def main(request_path, generation_path, directory):
         identity = workspace_dataset_identity(workspace, name)
         data = workspace.data(name)
         assert data.numEntries() == generation['dataset']['entries']
-        assert data.sumEntries() == generation['dataset']['sum_weights']
+        assert same_sum(data.sumEntries(), generation['dataset']['sum_weights'])
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
             cbshape_convention=cbshape, profile_bounds_policy=bounds,
@@ -108,8 +116,10 @@ def main(request_path, generation_path, directory):
                                   'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
-    model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(
-        poi=config['poi'], signal_strength=generation['signal_strength'], mode='selected' if selected else 'prefit',
+    model.metadata['multidim_asimov' if multidim else 'asymptotic_data' if observed else 'asymptotic_asimov'] = dict(
+        poi=config['poi'], signal_strength=generation['signal_strength'],
+        mode='observed' if observed else 'selected' if selected else
+             'conditional_background_fit' if postfit else 'prefit',
         selected_dataset=config.get('dataset'), snapshot=config.get('snapshot'),
         dataset=name, dataset_identity=identity, source_workspace_sha256=generation['source_workspace_sha256'],
         native_asimov_workspace_sha256=generation['workspace_sha256'],
@@ -119,13 +129,14 @@ def main(request_path, generation_path, directory):
         cbshape_convention=cbshape, profile_bounds_policy=bounds,
         fit_bounds_policy=('optimize_bounds_multidimfit' if config.get('optimize_bounds', True)
                            else 'stored_ranges_multidimfit') if multidim else 'workspace_ranges_asymptotic',
-        conditional_fit=None,
+        conditional_fit=generation.get('background_fit'),
         discrete_policy=config['discrete_policy'] if choices else 'profile',
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
         native_discrete=generation.get('discrete',{}), native_deviation=generation.get('native_deviation'))
     model.save(directory/'model')
-    report = dict(status='imported_selected_dataset' if selected else
-        'imported_nominal_asimov' if multidim else 'imported_background_asimov',
+    report = dict(status='imported_observed_data' if observed else 'imported_selected_dataset' if selected else
+        'imported_nominal_asimov' if multidim else 'imported_postfit_asimov' if postfit
+        else 'imported_background_asimov',
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
         dataset=dict(name=name, identity=identity), generation=generation,

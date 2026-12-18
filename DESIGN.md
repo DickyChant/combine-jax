@@ -59,11 +59,11 @@ Actual HIG and full-workspace agreement remain separate pending gates.
 
 ### End-to-end blinded runtime and DHI integration
 
-`combine-jax limits` is the deployable, pre-fit expected-only entrypoint. The
+`combine-jax limits` is the deployable entrypoint. The
 original `limit`/`-M AsymptoticLimits` interface remains available for prepared
-models and research workflows. The deployable entrypoint accepts one POI,
-mass, assignments, ranges, freeze patterns/groups and explicit discrete policy.
-It rejects observed operation and expected mode without `--noFitAsimov`.
+models and research workflows (expected limits only). The deployable entrypoint accepts one POI,
+mass, assignments, ranges, freeze patterns/groups and explicit discrete policy,
+and Combine's `--run` values (observed limits: "Observed limits" below).
 Unknown parameters and unsupported configurations fail rather than approximate.
 
 Three isolated processes own the three environments: native v10.3.3/ROOT 6.30
@@ -71,7 +71,7 @@ generates background-only nominal Asimov rows; the public source-built v11/pip
 ROOT 6.40 importer exports neutral arrays with `v10_density`; CUDA LCG JAX 0.10.1
 loads only those arrays. Version checks and dataset/source hashes bind the stages.
 No ROOT interpreter is loaded in the fit process. The output has five native
-quantile labels in a genuine `limit` TTree, no observed row, and a required JSON
+quantile labels in a genuine `limit` TTree, then the observed row, and a required JSON
 receipt. A returned midpoint without an evaluated bracket or an accepted NLL
 crossing is explicitly unresolved and stored as NaN. A failed fit aborts output.
 
@@ -115,8 +115,7 @@ and [`AsimovUtils.cc`](vendor/combine_pypi/vendor/CombinedLimit/src/AsimovUtils.
 The method defaults are `rule=CLs`, `qtilde=true`, `newExpected=true`,
 `signalStrengthForExpected=0`, `minosAlgo=stepping`, `rAbsAcc=0.0005`,
 `rRelAcc=0.005`, and no strict upper bound unless `--strictBounds` is set.
-The global confidence level is 0.95. The new tool exposes expected/blind modes;
-native Combine's default `--run both` is deliberately not an enabled default.
+The global confidence level is 0.95. `--run` defaults to `both`, as in Combine.
 
 Native **`--run blind` forces pre-fit Asimov generation** (`noFitAsimov=true`).
 Native **`--run expected` normally performs a conditional background-only fit**
@@ -549,7 +548,9 @@ change. No ROOT calls occur during tracing, evaluation, gradients or Hessians.
 
 Bind actual dataset coordinates and weights, whether the storage is RooDataSet or
 RooDataHist. A weighted RooDataSet can contain histogram rows or unbinned events;
-never infer physical binning from that class alone. Keep zero and fractional weights.
+never infer physical binning from that class alone. Keep fractional weights. As
+CachingSimNLL::splitWithWeights with Combine's default flags, a channel keeps the rows with
+weight > 0 (zero, negative and NaN rows dropped) and a RooRealSumPdf channel every row.
 Detect observed/Asimov geometry differences. Preserve channel categories and reject
 unsupported weight conventions explicitly.
 
@@ -1272,6 +1273,15 @@ not claim a native-identical optimization trajectory. Failed fits, absent upper
 brackets and nonfinite statistics are errors, never accepted observed limits.
 The expected-only implementation and previous validation reports stay intact.
 
+### Observed limits (`--run both`, `observed`)
+
+`run_expected_model` continues with `observed_limit` on two profile likelihoods: the data and the
+background-only Asimov, post-fit as in Combine (`--noFitAsimov`: pre-fit). The r = 0 fit to the data runs in
+JAX; native Combine restores the analytically profiled BB-lite parameters, checks the same-point NLL and calls
+`asimovDatasetWithFit(needsFit=false)`. The bracket starts from rErr = max(sigma_r, 0.02 rMax), sigma_r being
+Minuit's reported error of r from the diagonal of the fit's inverse metric (no Hesse). Failed fits and nonfinite
+statistics are errors; a search without an upper bracket goes on as Combine's and has the status `unbracketed`.
+
 ## RooMultiPdf profiling: staged implementation
 
 The default importer still freezes the selected alternative, preserving the old
@@ -1362,8 +1372,8 @@ records the policy, measured compile footprint and execution time. The static
 8 GiB guard still applies before any fit dispatch.
 
 
-The public `multidim` command (`-M MultiDimFit`) accepts explicit nominal Asimov
-generation values and `-t -1`. Native v10 generates that dataset, including its
+The public `multidim` command (`-M MultiDimFit`) accepts `-t -1` with Combine's
+Asimov POI values (README, MultiDimFit). Native v10 generates that dataset, including its
 global observables, and records the initial offset NLL without fitting data.
 `--X-rtd REMOVE_CONSTANT_ZERO_POINT=1` removes the native additive channel
 offsets when recording `nll0`; DHI supplies this flag by default. The CLI keeps

@@ -23,8 +23,8 @@ def test_cls_branches_join_and_median_normal_tail():
         assert asymptotic_cls(q+eps, q)['cls'] == pytest.approx(.05, abs=1e-10)
     assert asymptotic_cls(9., 4.)['cls'] == pytest.approx(.0005770250423907665/.10564977366685535)
     assert asymptotic_cls(0., 0.)['cls'] == 1.
-    with pytest.raises(ValueError):
-        asymptotic_cls(1., 0.)
+    # q_A = 0 < q_mu: getCLs' 1-Pb is 0 and its CLs 0.
+    assert asymptotic_cls(1., 0.)['cls'] == 0.
 
 
 def test_expected_thresholds_have_exact_requested_cls():
@@ -64,7 +64,7 @@ def test_observed_quadratic_matches_independent_cls_root():
         assert result['trace'][-1]['mu'] == result['observed_limit']
 
 
-def test_observed_no_sensitivity_is_not_a_limit():
+def test_observed_no_sensitivity_is_unbracketed():
     from combine_jax.methods.asymptotic import observed_limit
-    with pytest.raises(RuntimeError, match='upper bracket'):
-        observed_limit(lambda mu: 0., lambda mu: 0., 0., 0., 0., 1.)
+    result = observed_limit(lambda mu: 0., lambda mu: 0., 0., 0., 0., 1.)
+    assert result['status'] == 'unbracketed'

@@ -16,7 +16,7 @@ for conventions and limitations.
 
 | Method | Supported | Not yet supported |
 |---|---|---|
-| `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
+| `-M AsymptoticLimits` | `--run both` (the default, as Combine), `observed`, `expected` (post-fit Asimov, or pre-fit with `--noFitAsimov`), `blind`; one POI | `-t -1` with the limits that read the data |
 | `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`) |
 
 Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
@@ -171,11 +171,10 @@ never share an interpreter. To update this checkout's code while retaining the
 installed dependencies, repeat with `--refresh-code`. Rebundle before submitting.
 The prefix can be relocated on workers; CVMFS must be mounted there too.
 
-## AsymptoticLimits (pre-fit expected only, for now)
+## AsymptoticLimits
 
 ```bash
-combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r -m 125 \
-  --run expected --noFitAsimov --backend gpu
+combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r -m 125 --backend gpu
 ```
 
 `--backend gpu` runs the fits on a GPU, `--backend cpu` on the CPU (the default,
@@ -183,12 +182,35 @@ combine-jax -M AsymptoticLimits workspace.root --redefineSignalPOIs r -m 125 \
 separate processes. `--setParameterRanges 'r=0,20'` overrides workspace ranges;
 without it they are preserved. `--rMax` changes the initial
 POI range used by the native stepping procedure, which can expand its bracket.
-Only one POI is supported. `--run blind` (the default here; Combine's is `both`) also
-selects the pre-fit background Asimov. Observed limits (`--run both|observed`) and
-post-fit expected limits (`--run expected` without `--noFitAsimov`) need fits to the
-data and are not implemented yet; they stop with a message. `-t -1` is
-accepted and changes only the `iToy` branch (-1, as in Combine): these pre-fit
-expected limits never read the data. `--X-rtd` takes the same definitions as
+Only one POI is supported.
+
+`--run` takes Combine's values: `both` (the default, as in Combine) gives the five expected
+quantiles and the observed limit on `data_obs`, `observed` the observed limit, `expected`
+the expected quantiles, `blind` the expected quantiles on the pre-fit Asimov. Except for `blind` and
+`--noFitAsimov`, the expected limits and the observed limit's q_A use the post-fit background
+Asimov, as Combine. The stages are then:
+
+| Stage | Runs |
+|---|---|
+| `native_observed`, `import_data` | native Combine selects `data_obs` after the same setup; the pip ROOT importer reads it |
+| `fit_bonly_data` | the r = 0 fit to the data in JAX (constrained, the command's strategy, RooMultiPdf indices profiled) |
+| `native_postfit_asimov` | native Combine sets the fitted values and indices, restores the autoMCStats analytic Barlow-Beeston parameters by evaluating its NLL there (checked against the JAX NLL) and generates the Asimov with `asimovutils::asimovDatasetWithFit(mc, data, snapshot, false, 0)`; the workspace takes its global observables (the fitted nuisances) |
+| `import`, `fit` | the expected searches on the Asimov, then the observed search |
+
+`blind` and `--noFitAsimov` run `native_asimov` (the pre-fit Asimov), `import` and `fit`, and
+read no data unless the observed limit is asked.
+
+The observed search is Combine's `runLimit`: the global fits to the data (r >= 0, from 0.1 rMax) and
+to the Asimov (from the data's best fit), then the CLs of `getCLs` on the bracket [r_hat, r_hat + 3 rErr],
+rErr = max(sigma_r, 0.02 rMax), doubled up to five times, with log interpolation or bisection to
+`--rAbsAcc`/`--rRelAcc`. After the expected searches it keeps the POI range they ended with, as Combine.
+A search that never brackets the limit goes on as Combine's and returns its value, with the row status
+`unbracketed` and the sidecar status `observed_unbracketed`.
+
+`-t -1` is accepted with `--run blind` and `--run expected --noFitAsimov` and changes only the
+`iToy` branch (-1, as in Combine): these pre-fit expected limits never read the data; with the
+other runs, where Combine reads the generated Asimov in place of the data, it stops with a
+message. `--X-rtd` takes the same definitions as
 MultiDimFit (below); `REMOVE_CONSTANT_ZERO_POINT` and `OPTIMIZE_BOUNDS` change nothing
 here, as limits use NLL differences and Combine reads `OPTIMIZE_BOUNDS` in its fit
 methods only.
@@ -211,10 +233,15 @@ nominal choices and is not a discrete envelope. See DESIGN.md for the exact
 stopping conventions and the distinction between BFGS and native Minuit2.
 
 The default output is `higgsCombineTest.AsymptoticLimits.mH120.root`, containing
-a standard TTree named `limit` with five expected quantiles and no observed row.
+a standard TTree named `limit` with the five expected quantiles, then the observed row
+(`quantileExpected` -1, `limitErr` the search's last half-width), as Combine; the expected
+rows' `limitErr` is NaN (Combine writes 0).
 `--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
 records input/source hashes, dataset identity, fit convergence, evaluation counts,
-setup/compile/execution timings, versions and sampled memory. An unresolved
+setup/compile/execution timings, versions and sampled memory; with the data also the r = 0
+fit (`background_only_fit`: values, indices, Barlow-Beeston parameters), the post-fit Asimov's
+global observables and native NLL check, and under `fit.observed` the CLs trace (r, q_mu, q_A,
+CLs+b, CLb, CLs) and the fits to the data with their RooMultiPdf indices. An unresolved
 crossing is NaN in the tree and has an explicit sidecar status; it is never a
 silent midpoint. Any failed fit fails the command; its last fit checkpoint is
 retained in the sidecar when available. Stage logs are retained in the printed
@@ -227,10 +254,14 @@ impacts. Counting-card comparisons against native v10
 pass. A four-point 1D Asimov scan also passes through law against native v10;
 2D and nuisance-impact comparisons are ongoing.
 
-The data are either the Asimov dataset generated with `-t -1`, which needs an
-explicit generation value for every POI, or an existing dataset selected with
-`-D`, as in Combine: a workspace dataset, or an object in the input file such as
-the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
+The data are either the Asimov dataset generated with `-t -1` or an existing
+dataset selected with `-D`, as in Combine: a workspace dataset, or an object in
+the input file such as the `toys/toy_asimov` that `combine -t -1 --saveToys`
+writes. `-t -1` generates at Combine's POI values: `r` from `--expectSignal`,
+else from a literal `r=` in `--setParameters` (a `rgx{}` matching `r` sets it in
+the workspace only), else 0 without `--snapshotName`; the other POIs keep their
+workspace values after `--snapshotName` and `--setParameters`. It needs
+`--setParameters` or `--expectSignal`. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
 takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
@@ -516,6 +547,16 @@ PullsAndImpacts tasks copy the finished batch files; the fits run on the request
 HTCondor GPU. `PlotPullsAndImpacts` consumes the same merged result. Full covariance
 matrices, snapshot fits and discrete-component nuisance impacts are not supplied
 by this implementation.
+
+## Dataset rows
+
+Each channel reads the rows Combine's NLL reads (`CachingSimNLL::splitWithWeights` with
+Combine's default `ADDNLL_ROOREALSUM_BASICINT` and `ADDNLL_ROOREALSUM_KEEPZEROS`): the rows with
+weight > 0, and every row in a RooRealSumPdf channel. Rows of zero, negative or NaN weight in the
+other channels are dropped; NaN rows give one warning per channel,
+`Channel <label>: <n> rows with NaN weight dropped, as in Combine's NLL` (Combine drops them
+silently). A negative or NaN weight in a RooRealSumPdf channel stops with an error. The dataset
+identity in the reports covers the same rows.
 
 ## Combine's minimizer options and patterns
 

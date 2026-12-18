@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
+import warnings
 
 import numpy as np
 
@@ -99,11 +100,26 @@ def bind_data(dataset, observables):
     return binding_from_columns(list(columns[0]),observables,str(dataset.ClassName()))
 
 
-def bind_channels(dataset, category, channels):
-    """Export requested channel columns and weights in one dataset traversal."""
+def bind_channels(dataset, category, channels, real_sum=()):
+    """Export requested channel columns and weights in one dataset traversal.
+
+    As CachingSimNLL::splitWithWeights with Combine's default flags: rows with weight > 0,
+    and every row in the RooRealSumPdf channels named in ``real_sum``.
+    """
     checked_storage(dataset)
     labels=list(channels)
     observables=[tuple(sorted(channels[label])) for label in labels]
     columns=data_reader()(dataset,category,labels,[list(names) for names in observables])
-    return {label:binding_from_columns(list(column),names,str(dataset.ClassName()))
-            for label,column,names in zip(labels,columns,observables,strict=True)}
+    result={}
+    for label,column,names in zip(labels,columns,observables,strict=True):
+        column=list(column)
+        if label not in real_sum:
+            weights=np.asarray(column[-1],dtype=np.float64)
+            keep=weights > 0
+            if not keep.all():
+                nan=int(np.isnan(weights).sum())
+                if nan:
+                    warnings.warn(f'Channel {label}: {nan} rows with NaN weight dropped, as in Combine\'s NLL')
+                column=[np.asarray(c,dtype=np.float64)[keep] for c in column]
+        result[label]=binding_from_columns(column,names,str(dataset.ClassName()))
+    return result

@@ -6,6 +6,11 @@ installed beside combine-jax (``native_library``).
 Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 (-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
 freeze handling as Combine, and records the native initial NLL.
+
+AsymptoticLimits runs it in up to three phases: prefit (the pre-fit background
+Asimov), observed (the data, data_obs) and postfit (the post-fit background
+Asimov at the values of the r = 0 fit to the data, with its global observables,
+as AsymptoticLimits::asimovDataset without --noFitAsimov).
 """
 import fnmatch
 import itertools
@@ -366,16 +371,109 @@ def minos_error_level(R, pdf):
     return .5*R.Math.chisquared_quantile_c(1-.68, 1)
 
 
-def generate(request_path, directory):
+def same_sum(a, b):
+    """Equal sums of weights; a NaN sum equals a NaN sum (rows of NaN weight, which the NLL drops)."""
+    return a == b or (math.isnan(a) and math.isnan(b))
+
+
+# combine.cpp's runtime defaults for the NLL (combine.cpp:317-333).
+NLL_DEFAULTS = ('ADDNLL_RECURSIVE', 'ADDNLL_GAUSSNLL', 'ADDNLL_HISTNLL', 'ADDNLL_CBNLL', 'ADDNLL_ROOREALSUM_FACTOR',
+                'ADDNLL_ROOREALSUM_NONORM', 'ADDNLL_ROOREALSUM_BASICINT', 'ADDNLL_ROOREALSUM_KEEPZEROS',
+                'ADDNLL_PRODNLL', 'ADDNLL_HFNLL', 'ADDNLL_HISTFUNCNLL', 'ADDNLL_ROOREALSUM_CHEAPPROD')
+# Largest native minus JAX NLL at the fitted point: beyond it the native state is not the fitted one.
+SAME_POINT_NLL_TOLERANCE = 1e-3
+
+
+def postfit_asimov(R, ws, mc, data, fit, frozen):
+    """AsimovUtils::asimovDatasetWithFit(mc, data, snapshot, needsFit=false, 0) at the r = 0 fit to the data.
+
+    ``fit`` holds the fitted values of the JAX fit (fit_bonly_data): the floating parameters and the
+    profiled RooMultiPdf indices, set after the setup (Combine's clean state). The analytic
+    Barlow-Beeston parameters of autoMCStats take the native solution at that point, which Combine's
+    NLL sets when evaluated with the analytic minimization on, as at the end of its fit; that NLL,
+    without zero points, is checked against the JAX one there. As in Combine.cc, the frozen
+    parameters are not nuisances while the Asimov is generated at these values; its snapshot of
+    global observables (the fitted nuisances) goes to the workspace.
+    Returns (dataset, record).
+    """
+    variables = {v.GetName(): v for v in ws.allVars()}
+    for name, value in fit['values'].items():
+        variable = variables.get(name)
+        if variable is None or variable.isConstant():
+            raise ValueError('Fitted parameter is not a floating workspace variable: '+name)
+        if not math.isfinite(value) or not variable.getMin() <= value <= variable.getMax():
+            raise ValueError('Fitted value outside the workspace range: '+name)
+        variable.setVal(value)
+    for name, index in fit['indices'].items():
+        category = ws.cat(name)
+        if not category or not category.hasIndex(int(index)):
+            raise ValueError('Invalid fitted index for '+name)
+        category.setIndex(int(index))
+    original = R.RooArgSet(mc.GetNuisanceParameters()) if mc.GetNuisanceParameters() else None
+    if original and frozen:
+        nuisances = R.RooArgSet(original)
+        for name in sorted(frozen):
+            found = nuisances.find(name)
+            if found:
+                nuisances.remove(found)
+        mc.SetNuisanceParameters(nuisances)
+    if not R.gInterpreter.Declare('#include "HiggsAnalysis/CombinedLimit/interface/CachingNLL.h"'):
+        raise RuntimeError('Cannot declare the native CachingSimNLL')
+    definitions = {name: R.runtimedef.get(name) for name in NLL_DEFAULTS}
+    for name in NLL_DEFAULTS:
+        R.runtimedef.set(name, 1)
+    nll = R.cacheutils.CachingSimNLL(mc.GetPdf(), data, mc.GetNuisanceParameters())
+    if mc.GetPdf().ClassName() == 'RooSimultaneousOpt':
+        nll.setChannelMasks(mc.GetPdf().channelMasks())
+    nll.setAnalyticBarlowBeeston(True)
+    nll.clearConstantZeroPoint()
+    nll.clearZeroPoint()
+    native_nll = float(nll.getVal())
+    nll.setAnalyticBarlowBeeston(False)
+    del nll
+    for name, value in definitions.items():
+        R.runtimedef.set(name, value)
+    if not abs(native_nll-fit['nll']) <= SAME_POINT_NLL_TOLERANCE:
+        raise RuntimeError(f'Native NLL {native_nll} at the fitted point, JAX {fit["nll"]}')
+    profiles = {name: float(ws.var(name).getVal()) for name in fit.get('profiles', {})}
+    data_globals = {v.GetName(): float(v.getVal()) for v in (mc.GetGlobalObservables() or ())}
+    snapshot = R.RooArgSet()
+    asimov = R.asimovutils.asimovDatasetWithFit(mc, data, snapshot, False, 0., -1)
+    if not asimov or asimov.sumEntries() <= 0:
+        raise RuntimeError('Empty native post-fit Asimov dataset')
+    if original and frozen:
+        # The saved workspace keeps its ModelConfig, as the data model's import reads it.
+        mc.SetNuisanceParameters(original)
+    for name, value in data_globals.items():
+        if ws.var(name).getVal() != value:
+            raise RuntimeError('Post-fit generation left the data global observables changed: '+name)
+    record = dict(fit_nll=fit['nll'], native_nll=native_nll, data_globals=data_globals,
+        same_point_nll_difference=native_nll-fit['nll'],
+        asimov_globals={v.GetName(): float(v.getVal()) for v in snapshot},
+        native_profiles=profiles, max_profile_difference=max(
+            (abs(profiles[n]-v) for n, v in fit.get('profiles', {}).items()), default=None))
+    return asimov, record
+
+
+PHASES = ('prefit', 'observed', 'postfit')
+
+
+def generate(request_path, directory, phase='prefit', fit_path=None):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
+    if phase not in PHASES or (multidim and phase != 'prefit'):
+        raise ValueError('Unknown native phase '+phase)
+    observed, postfit = phase == 'observed', phase == 'postfit'
     selected = config.get('dataset') is not None
     if selected:
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
-    elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
-        raise NotImplementedError('AsymptoticLimits takes the pre-fit background-only Asimov: observed and '
-                                  'post-fit expected limits are not implemented yet')
+    elif observed or postfit:
+        if not config.get('observed_dataset') or (postfit and (config['no_fit_asimov'] or fit_path is None)):
+            raise ValueError('The observed data and the post-fit Asimov are AsymptoticLimits requests with '
+                             'the data, the post-fit Asimov with the background-only fit')
+    elif not config['no_fit_asimov']:
+        raise ValueError('The pre-fit background-only Asimov is generated for --run blind or --noFitAsimov')
     if not multidim and config['signal_strength'] != 0.:
         raise ValueError('Background-only Asimov is required')
     directory = Path(directory)
@@ -460,7 +558,8 @@ def generate(request_path, directory):
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
-    # --X-rtd of both methods; AsymptoticLimits' native stage builds no NLL, so they change nothing there.
+    # --X-rtd of both methods. AsymptoticLimits' native phases build no NLL but the post-fit one's, evaluated
+    # without zero points, so they change nothing there.
     definitions = config.get('runtime_definitions', {})
     if set(definitions)-{'REMOVE_CONSTANT_ZERO_POINT'} or any(v not in (0, 1) for v in definitions.values()):
         raise ValueError('Unsupported native runtime definitions')
@@ -491,8 +590,9 @@ def generate(request_path, directory):
     generation_values = {n: float(ws.var(n).getVal()) for n in requested_pois}
     signal_strength = generation_values[requested_pois[0]] if multidim else 0.
     generation_values[requested_pois[0]] = signal_strength
-    if selected:
-        name = config['dataset']['name']
+    background = None
+    if selected or observed:
+        name = (config['dataset'] if selected else config['observed_dataset'])['name']
         data = ws.data(name)
         if not data:
             data = handle.Get(name)
@@ -506,6 +606,27 @@ def generate(request_path, directory):
             data = ws.data(name)
         if data.numEntries() <= 0 or data.sumEntries() <= 0:
             raise RuntimeError('Empty selected dataset')
+    elif postfit:
+        observed_data = ws.data(config['observed_dataset']['name'])
+        if not observed_data:
+            raise ValueError('Dataset not found in the workspace: '+config['observed_dataset']['name'])
+        fit = json.loads(Path(fit_path).read_text())
+        data, background = postfit_asimov(R, ws, mc, observed_data, fit, frozen)
+        if deviation and deviation['variable_width_channels']:
+            # The parameters are still at the fitted values: the corrected rows are the post-fit ones.
+            data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
+        # The workspace takes the Asimov's global observables; the parameters stay at the fitted values,
+        # where AsymptoticLimits' expected global fit starts.
+        for gname, value in background['asimov_globals'].items():
+            ws.var(gname).setVal(value)
+        discrete = discrete_snapshot(ws)
+        background.update(source=str(fit_path), status=fit.get('status'), record=fit.get('profile_fits', [None])[-1])
+        name = 'combine_jax_asimov_postfit'
+        if ws.data(name):
+            raise ValueError('Reserved Asimov name already exists')
+        data.convertToTreeStore()
+        if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
+            raise RuntimeError('Asimov workspace import failed')
     else:
         data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
         if not data or data.sumEntries() <= 0:
@@ -562,18 +683,22 @@ def generate(request_path, directory):
     if not check or check.IsZombie() or not check.Get('w'):
         raise RuntimeError('Asimov workspace write failed')
     saved = check.Get('w').data(name)
-    if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
+    if saved.numEntries() != data.numEntries() or not same_sum(saved.sumEntries(), data.sumEntries()):
         raise RuntimeError('Saved Asimov differs on reopen')
-    report = dict(status='selected_dataset' if selected else
-        'generated_nominal_asimov' if multidim else 'generated_background_asimov',
-        generation_kind='combine_selected_dataset' if selected else
-        'combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
-        selected_dataset=config['dataset'] if selected else None, snapshot=config.get('snapshot'),
+    report = dict(status='selected_dataset' if selected or observed else
+        'generated_nominal_asimov' if multidim else 'generated_postfit_asimov' if postfit
+        else 'generated_background_asimov',
+        generation_kind='combine_selected_dataset' if selected or observed else
+        'combine_prefit_nominal_asimov' if multidim else 'combine_postfit_background_asimov' if postfit
+        else 'combine_prefit_background_asimov',
+        selected_dataset=config['dataset'] if selected else config['observed_dataset'] if observed else None,
+        phase=phase, background_fit=background, snapshot=config.get('snapshot'),
         config=config, workspace=str(target), workspace_sha256=digest(target),
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
+        signal_strength=signal_strength, mode='postfit' if postfit else 'prefit', frozen_parameters=sorted(frozen),
+        fixed_pois=fixed_pois,
         saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=minos_error_level(R, mc.GetPdf()),

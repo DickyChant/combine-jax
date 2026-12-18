@@ -90,10 +90,8 @@ class LimitProfiler(ProfileCompiler):
         k = list(global_c['free_indices']).index(i)
         if not 0 <= global_start_fraction <= 1:
             raise ValueError('Global start fraction must lie in [0, 1]')
-        global_c['reference'][i] = global_start_fraction * self.r_max
-        global_c['scale'][k] = .1 * self.r_max
-        global_c['physical_lower'][k] = 0.
-        global_c['physical_upper'][k] = self.r_max
+        self.global_start_fraction = global_start_fraction
+        self._set_poi_range(global_c, k, self.r_max)
         for c in (global_c, conditional):
             free = c['free_indices']
             c['lower'] = (c['physical_lower'] - c['reference'][free]) / c['scale']
@@ -103,6 +101,9 @@ class LimitProfiler(ProfileCompiler):
             'conditional': jax.device_put({n: conditional[n][None, ...] for n in COORDINATE_FIELDS})}
         self.arrays = jax.device_put({n: a for n, a in model.arrays.items() if not n.startswith('parameter_info__')})
         self.discrete = 'discrete_profile' in model.metadata
+        # The RooCategory of each entry of the profiled index vector (binned__discrete_indices).
+        self.categories = ([c['name'] for c in model.metadata['discrete_profile']['categories']]
+                           if self.discrete else [])
         if self.discrete:
             union=model.arrays['discrete_profile__parameter_union']
             short=fit_coordinates(info,initial=point,fixed={n:float(v) for n,v,use in
@@ -227,6 +228,8 @@ class LimitProfiler(ProfileCompiler):
         if self.discrete:
             fields+=('discrete_iteration','discrete_delta','candidate_failures','continuous_fits','short_fits')
         summary = {k: v.item() for k, v in jax.device_get({k: result[k][0] for k in fields}).items()}
+        # The POI's variance in the search metric (Migrad's covariance estimate, without Hesse).
+        summary['poi_inverse_variance'] = float(jax.device_get(result['inverse_diagonal'][0][self.index]))
         # A fit that took no exact Hessian has no Hessian EDM: None, as the JSON receipts allow no NaN.
         for k in ('hessian_edm', 'inverse_uncertainty'):
             if not math.isfinite(summary[k]):
@@ -255,9 +258,38 @@ class LimitProfiler(ProfileCompiler):
             self._global_value = float(summary['value'])
         return float(summary['value'])
 
-    def global_minimum(self, initial=None):
+    def _set_poi_range(self, c, k, r_max):
+        """The POI (free coordinate ``k``) in [0, r_max], started at the start fraction of r_max."""
+        c['reference'][self.index] = self.global_start_fraction * r_max
+        c['scale'][k] = .1 * r_max
+        c['physical_lower'][k], c['physical_upper'][k] = 0., r_max
+
+    def set_global_range(self, r_max):
+        """The global fit's POI range at a later fit: runLimit takes the r range the expected crossing
+        searches widened. The executables are unchanged."""
+        import numpy as np
+        if r_max == self.r_max:
+            return
+        c = {n: np.array(v[0]) for n, v in self._jax.device_get(self.coordinates['global']).items()}
+        free = c['free_indices']
+        self._set_poi_range(c, list(free).index(self.index), r_max)
+        c['lower'] = (c['physical_lower'] - c['reference'][free]) / c['scale']
+        c['upper'] = (c['physical_upper'] - c['reference'][free]) / c['scale']
+        self.coordinates['global'] = self._jax.device_put({n: v[None, ...] for n, v in c.items()})
+        if self.migrad:
+            inputs = np.array(self._jax.device_get(self._seed_inputs))
+            inputs[2, self.index] = r_max
+            inputs[3, self.index] = .1*r_max
+            self._seed_inputs = self._jax.device_put(inputs)
+        self.r_max = r_max
+
+    def global_minimum(self, initial=None, indices=None):
+        """The global fit, from the imported values with the POI at the start fraction of rMax, or from
+        ``initial`` (a full parameter vector) and the profiled RooMultiPdf ``indices``."""
         c = self.coordinates['global']
         reference = c['reference']
+        if indices is not None:
+            self.arrays['binned__discrete_indices'] = indices
         if initial is not None:
             reference = self._jnp.asarray(initial)[None, :]
             if reference.shape != c['reference'].shape:

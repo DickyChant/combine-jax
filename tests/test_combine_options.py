@@ -215,11 +215,15 @@ def test_set_parameters_rgx_as_combine():
     assert assigned_value(values, 'r_gghh') == 2. and assigned_value(values, 'kl') is None
     values = options.assignments('r=1,rgx{r.*}=2')
     assert assigned_value(values, 'r') == 2.
-    # A POI set only by a regex has its Asimov generation value.
+    # Combine.cc: a rgx{} matching r is not a value of r for the Asimov; a literal r= is.
     config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{r}=1.5')
-    assert config['signal_strength'] == 1.5 and config['parameters'] == {'rgx{r}': 1.5}
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{rr}=1')
+    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
+    assert config['parameters'] == {'rgx{r}': 1.5}
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters r=1.5,rgx{k.*}=1')
+    assert config['expect_signal'] is None and config['signal_strength'] == 1.5
+    # r with no value: the --expectSignal default, 0, as Combine.cc.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{rr}=1')
+    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
 
 
 @pytest.mark.parametrize('name, given, expected', [
@@ -440,13 +444,15 @@ def test_save_specified_and_expect_signal_options():
     config = parse(base+'--expectSignal 1.5')
     assert config['expect_signal'] == 1.5 and config['signal_strength'] == 1.5
     assert parse(base+'--expectSignal 1.5 --setParameters r=0.3')['signal_strength'] == 1.5
-    # Without -t, or without a POI named r, Combine ignores it; the other POIs still need values.
+    # Without -t, or without a POI named r, Combine ignores it; the other POIs keep their workspace values.
     selected = parse('-M MultiDimFit ws.root -D toys/toy_asimov --redefineSignalPOIs r --expectSignal 1')
     assert selected['expect_signal'] is None
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    config = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
+    assert config['expect_signal'] is None and config['signal_strength'] is None
+    config = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    assert config['expect_signal'] == 1. and config['signal_strength'] == 1.
+    # With --snapshotName, r with no value keeps the snapshot's.
+    assert parse(base+'--setParameters kl=1 --snapshotName s')['expect_signal'] is None
     # AsymptoticLimits: recorded; the pre-fit expected limits use the background-only Asimov regardless.
     limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind -t -1 --expectSignal 1')
     assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.

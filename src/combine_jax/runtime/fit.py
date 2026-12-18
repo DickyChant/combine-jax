@@ -1,4 +1,6 @@
-"""ROOT-free execution and measurement of a blinded expected-limit artifact."""
+"""ROOT-free execution and measurement of the AsymptoticLimits fits: the expected limits on the
+background Asimov, the observed limit with the data, and the r = 0 fit to the data that the post-fit
+Asimov is generated at (``--fit-background-only``)."""
 from importlib.metadata import version
 import json
 import os
@@ -42,7 +44,31 @@ def resolve_backend(path):
     return backend
 
 
-def main(request_path, preparation_path, output):
+def load_preparation(path):
+    """An import stage's preparation and its checksum-verified model directory."""
+    preparation = json.loads(Path(path).read_text())
+    model_path = Path(preparation['model'])
+    for name, checksum in preparation['model_sha256'].items():
+        if sha(model_path/name) != checksum:
+            raise ValueError('Model checksum mismatch: '+name)
+    return preparation, model_path
+
+
+def limit_rows(config, result):
+    """The tree rows, as Combine writes them: the expected quantiles, then the observed row (-1)."""
+    from ..methods.root_output import OBSERVED_QUANTILE, audit_crossings
+    rows = audit_crossings(result) if config['run'] != 'observed' else []
+    if config['run'] in ('both', 'observed'):
+        observed = result['observed']
+        rows.append(dict(quantile=OBSERVED_QUANTILE, limit=float(observed['observed_limit']),
+                         limit_error=float(observed['limit_error']), status=observed['status']))
+    return rows
+
+
+def main(request_path, preparation_path, output, data_preparation_path=None, *, background_only=False):
+    """The fit stage on the imported models: ``preparation_path`` is the background Asimov's
+    (``data_preparation_path`` the data's, for --run both and observed), or with ``background_only``
+    the data's, for the r = 0 fit."""
     started = time.perf_counter()
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
@@ -53,15 +79,16 @@ def main(request_path, preparation_path, output):
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
     from ..tensor.bundle import TensorBundle
-    from ..methods.runner import run_expected_model
+    from ..methods.runner import run_background_fit, run_expected_model
     from ..methods.asymptotic import LimitOptions
-    from ..methods.root_output import audit_crossings
-    preparation = json.loads(Path(preparation_path).read_text())
-    model_path = Path(preparation['model'])
-    for name, checksum in preparation['model_sha256'].items():
-        if sha(model_path/name) != checksum:
-            raise ValueError('Model checksum mismatch: '+name)
+    preparation, model_path = load_preparation(preparation_path)
+    data_preparation, data_path = (load_preparation(data_preparation_path) if data_preparation_path
+                                   else (None, None))
+    observed = config['run'] in ('both', 'observed') and not background_only
+    if observed != (data_path is not None):
+        raise ValueError('--run both and observed take the data model, the other runs none')
     report = dict(provenance(), status='running', config=config, preparation=preparation,
+        data_preparation=data_preparation, stage='background_only_fit' if background_only else 'limits',
         devices=[dict(platform=d.platform,kind=d.device_kind) for d in devices],
         versions={name:version(name) for name in ('jax','jaxlib','numpy','scipy')},
         profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'])
@@ -86,11 +113,10 @@ def main(request_path, preparation_path, output):
         save()
     save()
     try:
-        result = run_expected_model(TensorBundle.load(model_path), config['poi'],
-            options=LimitOptions(confidence_level=config['confidence_level'],
-                r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'],
-                minimizer_tolerance=config.get('minimizer_tolerance',.1)),
-            r_max=config['r_max'],compiler_memory_limit_gib=config['static_guard_gib'],
+        options = LimitOptions(confidence_level=config['confidence_level'],
+            r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'],
+            minimizer_tolerance=config.get('minimizer_tolerance',.1))
+        settings = dict(compiler_memory_limit_gib=config['static_guard_gib'],
             discrete_policy='fixed' if config['discrete_policy']=='fixed' else 'profile',
             discrete_tolerance=config.get('discrete_tolerance',.001),
             edm_validation=config.get('edm_validation','estimated'),minimizer=config.get('minimizer','bfgs'),
@@ -99,9 +125,20 @@ def main(request_path, preparation_path, output):
             host_memory_limit_gib=config.get('host_memory_limit_gib',11.),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,
             progress_every=config.get('progress_every',0),progress_path=config.get('progress_path',False))
-        rows = audit_crossings(result)
+        if background_only:
+            result = run_background_fit(TensorBundle.load(model_path), config['poi'], options=options, **settings)
+            report.update(result, all_fits_converged=all(r['status']==0 for r in result['profile_fits']),
+                          status='complete')
+            return
+        result = run_expected_model(TensorBundle.load(model_path), config['poi'], options=options,
+            data_model=TensorBundle.load(data_path) if observed else None, expected=config['run']!='observed',
+            r_max=config['r_max'], **settings)
+        rows = limit_rows(config, result)
+        expected_resolved = all(r['status']=='resolved' for r in rows if r['quantile'] != -1)
+        observed_status = rows[-1]['status'] if observed else 'resolved'
         report.update(result, rows=rows, all_fits_converged=all(r['status']==0 for r in result['profile_fits']),
-            status='complete' if all(r['status']=='resolved' for r in rows) else 'unresolved_crossing')
+            status=('complete' if expected_resolved and observed_status == 'resolved' else
+                    'unresolved_crossing' if not expected_resolved else 'observed_'+observed_status))
     except BaseException as exc:
         report.update(status='failed',error=repr(exc))
         raise
@@ -117,5 +154,7 @@ if __name__ == '__main__':
         verify(sys.argv[2])
     elif sys.argv[1] == '--resolve-backend':
         resolve_backend(sys.argv[2])
+    elif sys.argv[1] == '--fit-background-only':
+        main(*sys.argv[2:], background_only=True)
     else:
         main(*sys.argv[1:])

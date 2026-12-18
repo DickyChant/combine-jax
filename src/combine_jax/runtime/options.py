@@ -1,4 +1,4 @@
-"""Strict Combine-style configuration for the expected-only public entrypoint."""
+"""Strict Combine-style configuration of the public entrypoint's AsymptoticLimits command."""
 import argparse
 import math
 
@@ -78,26 +78,31 @@ def add_limits_command(commands):
     from .cpu_threads import add_threads_option
     from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
                                add_runtime_definitions, non_native)
-    parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
+    parser = commands.add_parser('limits', help='AsymptoticLimits, as combine -M AsymptoticLimits')
     add_input(parser)
     add_pois(parser)
     parser.add_argument('--toys', '-t', type=int, choices=(-1,),
-                        help='-1 only: accepted and written as iToy -1. The pre-fit expected limits never read '
-                             'the data, so the Asimov data set changes nothing')
+                        help='-1 only, with --run blind or --run expected --noFitAsimov: accepted and written as '
+                             'iToy -1. The pre-fit expected limits never read the data, so the Asimov data set '
+                             'changes nothing. The limits that read it (on the Asimov in place of data_obs) are not '
+                             'implemented')
     parser.add_argument('--expectSignal', type=float,
                         help='With -t -1 and a POI named r: recorded, as Combine generates that Asimov at r = X. '
                              'The expected limits of --run blind and --run expected --noFitAsimov use the pre-fit '
-                             'background-only Asimov (AsymptoticLimits::asimovDataset), so X changes nothing; the '
-                             'limit on the r = X Asimov is the observed row, not implemented')
+                             'background-only Asimov (AsymptoticLimits::asimovDataset), so X changes nothing')
     parser.add_argument('--mass', '-m', type=float, default=120., help='Mass (default 120, as Combine)')
     parser.add_argument('--setParameters', default='')
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
-    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='blind',
-                        help='blind (default) or expected with --noFitAsimov: the pre-fit expected limits. both '
-                             'and observed stop: observed limits are not implemented')
-    parser.add_argument('--noFitAsimov', action='store_true')
+    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='both',
+                        help='both (default, as Combine): the expected limits and the observed limit on data_obs; '
+                             'observed: the observed limit; expected: the expected limits; blind: the pre-fit '
+                             'expected limits. The expected limits and the observed limit\'s q_A take the post-fit '
+                             'background Asimov, fitted to data_obs at r = 0, or with --noFitAsimov (and blind) the '
+                             'pre-fit one')
+    parser.add_argument('--noFitAsimov', action='store_true',
+                        help='The pre-fit background Asimov in place of the post-fit one, as Combine')
     parser.add_argument('--rMax', type=float)
     parser.add_argument('--cl', '-C', type=float, default=.95)
     parser.add_argument('--rAbsAcc', type=float, default=.0005)
@@ -137,6 +142,7 @@ def add_limits_command(commands):
 def request(args):
     from .combine_args import (edm_validation, freeze_patterns, minimizer_request, resolve_input,
                                resolve_strategy, split_runtime_definitions, threads_backend)
+    from ..datasets import dataset_selection
     resolve_input(args)
     threads_backend(args)
     resolve_strategy(args, 1)  # Combine's default
@@ -144,12 +150,13 @@ def request(args):
     # OPTIMIZE_BOUNDS is recorded with the native settings; AsymptoticLimits never reads it.
     runtime_definitions, discrete_definitions, native_definitions, _, discrete_policy = split_runtime_definitions(
         args.runtime_definitions, args.discrete_policy, 'AsymptoticLimits')
-    if args.run in ('both', 'observed'):
-        raise ValueError(f'--run {args.run}: observed AsymptoticLimits are not implemented (the observed limit '
-                         'and its post-fit expected bands need fits to the data); use --run blind or --run '
-                         'expected --noFitAsimov')
-    if args.run == 'expected' and not args.noFitAsimov:
-        raise ValueError('This end-to-end command is pre-fit only: use --run blind or --run expected --noFitAsimov')
+    # As AsymptoticLimits::applyOptions: blind is expected with the pre-fit Asimov.
+    no_fit_asimov = args.noFitAsimov or args.run == 'blind'
+    observed = args.run in ('both', 'observed')
+    if args.toys is not None and (observed or not no_fit_asimov):
+        raise ValueError(f'-t -1 with --run {args.run}'+('' if no_fit_asimov else ' without --noFitAsimov')
+                         +': limits that read the generated Asimov in place of data_obs are not implemented; '
+                         'use --run blind or --run expected --noFitAsimov')
     if ',' in args.poi or not args.poi:
         raise ValueError('AsymptoticLimits currently supports exactly one POI')
     if not math.isfinite(args.mass):
@@ -167,7 +174,10 @@ def request(args):
         ranges=ranges(args.setParameterRanges),
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=[s for s in args.freezeNuisanceGroups.split(',') if s],
-        r_max=args.rMax, run=args.run, no_fit_asimov=True, signal_strength=0., toys=args.toys,
+        r_max=args.rMax, run=args.run, no_fit_asimov=no_fit_asimov, signal_strength=0., toys=args.toys,
+        # The data: the observed limit's, and the post-fit Asimov's fit (Combine's -D default).
+        observed_dataset=(dataset_selection('data_obs', kind='observed') if observed or not no_fit_asimov
+                          else None),
         expect_signal=expect_signal,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,

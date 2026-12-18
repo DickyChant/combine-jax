@@ -1,4 +1,4 @@
-"""Input contracts for the first, continuous expected-limit method."""
+"""Input contracts of the AsymptoticLimits models: the background Asimov and the observed data."""
 
 
 def require_continuous_model(metadata):
@@ -8,11 +8,11 @@ def require_continuous_model(metadata):
                                   + ', '.join(sorted(choices)))
 
 
-def validate_expected_model(model, poi, *, run=None, no_fit_asimov=False, discrete_policy='profile'):
+def check_discrete_and_bounds(model, record, discrete_policy):
+    """The RooMultiPdf preparation and workspace nuisance bounds an AsymptoticLimits model needs."""
     if discrete_policy not in ('profile', 'fixed'):
         raise ValueError('Unknown expected-limit discrete policy')
     choices = model.metadata.get('provenance', {}).get('discrete_choices', {})
-    record = model.metadata.get('asymptotic_asimov', {})
     if choices and discrete_policy == 'fixed':
         if (record.get('discrete_policy') != 'fixed'
                 or record.get('fixed_discrete_choices') != choices):
@@ -24,6 +24,25 @@ def validate_expected_model(model, poi, *, run=None, no_fit_asimov=False, discre
         require_continuous_model(model.metadata)
     if model.metadata.get('parameter_info', {}).get('fit_policy', {}).get('nuisance_bounds_removed'):
         raise ValueError('AsymptoticLimits preserves workspace nuisance bounds; reimport this FitterAlgoBase-policy artifact')
+
+
+def validate_data_model(model, poi, *, discrete_policy='profile'):
+    """The observed-data model of AsymptoticLimits (--run both, observed, or the post-fit Asimov's fit)."""
+    record = model.metadata.get('asymptotic_data', {})
+    check_discrete_and_bounds(model, record, discrete_policy)
+    if record.get('mode') != 'observed' or record.get('poi') != poi:
+        raise ValueError('Observed-limit input must be an explicitly prepared data model')
+    dataset = model.metadata.get('provenance', {}).get('dataset', {})
+    if not record.get('dataset_identity') or record['dataset_identity'] != dataset.get('identity'):
+        raise ValueError('Observed dataset identity mismatch')
+    if record.get('dataset') != dataset.get('name'):
+        raise ValueError('Observed dataset name mismatch')
+    return record
+
+
+def validate_expected_model(model, poi, *, run=None, no_fit_asimov=False, discrete_policy='profile'):
+    record = model.metadata.get('asymptotic_asimov', {})
+    check_discrete_and_bounds(model, record, discrete_policy)
     if record.get('signal_strength') != 0. or record.get('poi') != poi:
         raise ValueError('Limit input must be an explicitly prepared background-only Asimov model')
     mode = record.get('mode')

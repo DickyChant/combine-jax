@@ -47,7 +47,7 @@ def asymptotic_cls(q_mu, q_asimov):
     if q_asimov == 0:
         if q_mu == 0:
             return dict(cl_sb=.5, cl_b=.5, cls=1.)
-        raise ValueError('Positive statistic with zero Asimov sensitivity is undefined')
+        return dict(cl_sb=0., cl_b=0., cls=0.)  # getCLs: 1-Pb = 0 gives CLs 0
     a = math.sqrt(q_asimov)
     if q_mu <= q_asimov:
         x, y = math.sqrt(q_mu), a - math.sqrt(q_mu)
@@ -176,12 +176,14 @@ def observed_limit(profile_data, profile_asimov, minimum_data, minimum_asimov,
     pre-fit Asimov is only appropriate for explicit --noFitAsimov operation.
     r_error supplies the optimizer's POI error for native bracketing; without
     it the native 2%-of-range floor is used, not a claimed Hesse uncertainty.
+    As Combine, a search without an upper bracket after the doublings goes on from
+    CLs 0 at the last rMax; its limit has the status 'unbracketed'.
     """
     options = options or LimitOptions()
     if not all(math.isfinite(x) for x in (minimum_data, minimum_asimov, mu_hat, r_max)):
         raise ValueError('Nonfinite observed-limit input')
-    if mu_hat < 0 or r_max <= mu_hat:
-        raise ValueError('Constrained estimate must be in the nonnegative POI range')
+    if mu_hat < 0 or r_max <= 0:
+        raise ValueError('The data best fit must be nonnegative and rMax positive')
     error = .02*r_max if r_error is None else max(float(r_error), .02*r_max)
     if not math.isfinite(error) or error <= 0:
         raise ValueError('Invalid bracketing error')
@@ -215,7 +217,7 @@ def observed_limit(profile_data, profile_asimov, minimum_data, minimum_asimov,
             raise RuntimeError('Observed CLs crossing exceeds strict rMax')
         hi = min(2*hi, r_max) if options.strict_bounds else 2*hi
     if not bracketed:
-        raise RuntimeError('Observed CLs search did not establish an upper bracket')
+        cls_hi = 0.
     while True:
         half_width = .5*(hi-lo)
         if cls_lo < 3*target and cls_hi > .3*target:
@@ -231,6 +233,7 @@ def observed_limit(profile_data, profile_asimov, minimum_data, minimum_asimov,
         if half_width <= max(options.r_rel_accuracy*mu, options.r_abs_accuracy):
             break
     return dict(observed_limit=mu, limit_error=half_width, trace=trace,
+        status='resolved' if bracketed else 'unbracketed',
         profile_calls=len(trace), evaluated_bracket=[lo, hi], cls_bracket=[cls_lo, cls_hi],
         returned_cls=cls, rule='CLs', confidence_level=options.confidence_level,
         test_statistic='q_mu_tilde', mu_hat=mu_hat, minimum_data_nll=minimum_data,

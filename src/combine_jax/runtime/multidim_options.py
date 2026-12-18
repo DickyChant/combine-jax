@@ -222,9 +222,14 @@ def request(args):
     expect_signal = args.expectSignal if args.toys is not None and 'r' in pois else None
     if expect_signal is not None and not math.isfinite(expect_signal):
         raise ValueError('--expectSignal must be finite')
-    if selection is None and any(assigned_value(values, poi) is None and (poi != 'r' or expect_signal is None)
-                                 for poi in pois):
-        raise ValueError('Explicit nominal Asimov --setParameters values required for every POI')
+    # Combine.cc Asimov values: r with no value and no --snapshotName takes the --expectSignal default, 0;
+    # the other POIs keep their workspace values after --snapshotName and --setParameters.
+    if selection is None and not values and args.expectSignal is None:
+        raise ValueError('-t -1 needs --setParameters or --expectSignal: without either, Combine generates '
+                         'the Asimov from ModelConfig_bonly, which combine-jax does not build')
+    # Combine.cc counts only a literal r= as a value of r; a rgx{} matching r does not.
+    if selection is None and 'r' in pois and expect_signal is None and 'r' not in values and not args.snapshotName:
+        expect_signal = 0.
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
     names = [name for text in args.parameters for name in text.split(',')]

@@ -1,4 +1,4 @@
-"""Standard expected-only Combine output, without loading a second ROOT stack."""
+"""Standard Combine AsymptoticLimits output, without loading a second ROOT stack."""
 import math
 from pathlib import Path
 
@@ -27,28 +27,37 @@ def audit_crossings(result):
     return rows
 
 
+OBSERVED_QUANTILE = -1.
+
+
 def write_limit_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
     """Write a TTree (not an RNTuple) compatible with dhi's unchanged loader.
 
-    The five expected rows are ordered as native Combine. Unresolved rows are
-    NaN, with reasons in the required caller's JSON sidecar. No observed row.
+    The rows are ordered as native Combine: the five expected quantiles (--run
+    both, expected, blind), then the observed row, quantileExpected -1 (--run
+    both, observed), whose limitErr is the search's half-width. Unresolved
+    expected rows are NaN, with reasons in the required caller's JSON sidecar;
+    the expected rows' limitErr is NaN.
     ``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0.
     """
     import numpy as np
     import uproot
-    if tuple(row['quantile'] for row in rows) != QUANTILES:
-        raise ValueError('Exactly the five expected quantiles are required')
+    quantiles = tuple(row['quantile'] for row in rows)
+    if quantiles not in (QUANTILES, QUANTILES+(OBSERVED_QUANTILE,), (OBSERVED_QUANTILE,)):
+        raise ValueError('The five expected quantiles, then optionally the observed row, are required')
+    count = len(rows)
     path = Path(path)
     fields = dict(limit='float64', limitErr='float64', mh='float64',
         syst='int32', iToy='int32', iSeed='int32', iChannel='int32',
         t_cpu='float32', t_real='float32', quantileExpected='float32')
-    arrays = {name: np.zeros(5, dtype=dtype) for name, dtype in fields.items()}
+    arrays = {name: np.zeros(count, dtype=dtype) for name, dtype in fields.items()}
     arrays.update(limit=np.array([r['limit'] if r['limit'] is not None else np.nan for r in rows]),
-        limitErr=np.full(5, np.nan), mh=np.full(5, float(mass)),
-        syst=np.ones(5, dtype=np.int32), iSeed=np.full(5, seed, dtype=np.int32),
-        iToy=np.full(5, toy, dtype=np.int32),
-        t_real=np.full(5, wall_seconds, dtype=np.float32),
-        quantileExpected=np.array(QUANTILES, dtype=np.float32))
+        limitErr=np.array([r['limit_error'] if r['quantile'] == OBSERVED_QUANTILE else np.nan for r in rows]),
+        mh=np.full(count, float(mass)),
+        syst=np.ones(count, dtype=np.int32), iSeed=np.full(count, seed, dtype=np.int32),
+        iToy=np.full(count, toy, dtype=np.int32),
+        t_real=np.full(count, wall_seconds, dtype=np.float32),
+        quantileExpected=np.array(quantiles, dtype=np.float32))
     temporary = path.with_name(path.name+'.tmp')
     path.parent.mkdir(parents=True, exist_ok=True)
     with uproot.recreate(temporary) as handle:
