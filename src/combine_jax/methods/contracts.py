@@ -27,7 +27,7 @@ def check_discrete_and_bounds(model, record, discrete_policy):
 
 
 def validate_data_model(model, poi, *, discrete_policy='profile'):
-    """The observed-data model of AsymptoticLimits (--run both, observed)."""
+    """The observed-data model of AsymptoticLimits (--run both, observed, or the post-fit Asimov's fit)."""
     record = model.metadata.get('asymptotic_data', {})
     check_discrete_and_bounds(model, record, discrete_policy)
     if record.get('mode') != 'observed' or record.get('poi') != poi:

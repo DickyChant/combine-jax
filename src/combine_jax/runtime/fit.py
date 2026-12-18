@@ -1,5 +1,6 @@
 """ROOT-free execution and measurement of the AsymptoticLimits fits: the expected limits on the
-background Asimov and the observed limit with the data."""
+background Asimov, the observed limit with the data, and the r = 0 fit to the data that the post-fit
+Asimov is generated at (``--fit-background-only``)."""
 from importlib.metadata import version
 import json
 import os
@@ -64,9 +65,10 @@ def limit_rows(config, result):
     return rows
 
 
-def main(request_path, preparation_path, output, data_preparation_path=None):
+def main(request_path, preparation_path, output, data_preparation_path=None, *, background_only=False):
     """The fit stage on the imported models: ``preparation_path`` is the background Asimov's
-    (``data_preparation_path`` the data's, for --run both and observed)."""
+    (``data_preparation_path`` the data's, for --run both and observed), or with ``background_only``
+    the data's, for the r = 0 fit."""
     started = time.perf_counter()
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
@@ -77,16 +79,16 @@ def main(request_path, preparation_path, output, data_preparation_path=None):
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
     from ..tensor.bundle import TensorBundle
-    from ..methods.runner import run_expected_model
+    from ..methods.runner import run_background_fit, run_expected_model
     from ..methods.asymptotic import LimitOptions
     preparation, model_path = load_preparation(preparation_path)
     data_preparation, data_path = (load_preparation(data_preparation_path) if data_preparation_path
                                    else (None, None))
-    observed = config['run'] in ('both', 'observed')
+    observed = config['run'] in ('both', 'observed') and not background_only
     if observed != (data_path is not None):
         raise ValueError('--run both and observed take the data model, the other runs none')
     report = dict(provenance(), status='running', config=config, preparation=preparation,
-        data_preparation=data_preparation,
+        data_preparation=data_preparation, stage='background_only_fit' if background_only else 'limits',
         devices=[dict(platform=d.platform,kind=d.device_kind) for d in devices],
         versions={name:version(name) for name in ('jax','jaxlib','numpy','scipy')},
         profiles=[], jax_allocator_samples=[], float64=True, static_guard_gib=config['static_guard_gib'])
@@ -123,6 +125,11 @@ def main(request_path, preparation_path, output, data_preparation_path=None):
             host_memory_limit_gib=config.get('host_memory_limit_gib',11.),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,
             progress_every=config.get('progress_every',0),progress_path=config.get('progress_path',False))
+        if background_only:
+            result = run_background_fit(TensorBundle.load(model_path), config['poi'], options=options, **settings)
+            report.update(result, all_fits_converged=all(r['status']==0 for r in result['profile_fits']),
+                          status='complete')
+            return
         result = run_expected_model(TensorBundle.load(model_path), config['poi'], options=options,
             data_model=TensorBundle.load(data_path) if observed else None, expected=config['run']!='observed',
             r_max=config['r_max'], **settings)
@@ -147,5 +154,7 @@ if __name__ == '__main__':
         verify(sys.argv[2])
     elif sys.argv[1] == '--resolve-backend':
         resolve_backend(sys.argv[2])
+    elif sys.argv[1] == '--fit-background-only':
+        main(*sys.argv[2:], background_only=True)
     else:
         main(*sys.argv[1:])

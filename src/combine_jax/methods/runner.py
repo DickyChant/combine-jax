@@ -121,3 +121,36 @@ def _observed(data, asimov, options, r_max):
         max(0., record['parameter_values'][data.index]), r_max, r_error=poi_error(record, data.index, r_max),
         options=options), r_max=r_max)
 
+
+def run_background_fit(model, poi, *, options=None, discrete_policy='profile', release_compile_cache=False,
+                       **settings):
+    """The fit of the post-fit Asimov (AsimovUtils::asimovDatasetWithFit): the data model's fit with
+    the POI fixed at 0, constrained, RooMultiPdf indices profiled, from the setup's values, with
+    ``run_expected_model``'s settings. Its strategy is the command's (``edm_validation``): AsimovUtils sets
+    strategy 1 on its CascadeMinimizer, but CascadeMinimizer::improve resets the static strategy to
+    --cminDefaultMinimizerStrategy before Migrad runs (CascadeMinimizer.cc:115). Returns its values,
+    the chosen indices and the analytic Barlow-Beeston parameters (autoMCStats) at their solution."""
+    provenance = validate_data_model(model, poi, discrete_policy=discrete_policy)
+    from ..tensor.model import make_profile_values
+    profile_names, profile_values = make_profile_values(model)
+    profiler = _profiler(model, poi, options or LimitOptions(), compile_kinds=('conditional',),
+                         release_compile_cache=release_compile_cache, **settings)
+    del model
+    if release_compile_cache:
+        from ..local import release_compilation_cache
+        release_compilation_cache()
+    profiler.compile()
+    start = time.perf_counter()
+    value = profiler(0.)
+    import jax
+    import numpy as np
+    point = profiler.point()
+
+    def values(names, array):
+        return dict(zip(names, np.asarray(jax.device_get(array)).tolist(), strict=True)) if names else {}
+    return dict(status='fitted', method='AsymptoticLimits', poi=poi, poi_value=0., nll=value,
+        values=values(profiler.names, point),
+        indices=values(profiler.categories, profiler.arrays.get('binned__discrete_indices')),
+        profiles=values(profile_names, profile_values(jax.device_put(point), profiler.arrays) if profile_names else None),
+        dataset=provenance, timings={**profiler.timings, 'execution_seconds': time.perf_counter()-start},
+        compiler_memory=profiler.compiler_memory, profile_fits=profiler.records, discrete_policy=discrete_policy)

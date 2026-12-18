@@ -298,15 +298,26 @@ def run_limits(args, *, method='AsymptoticLimits'):
             config['workspace'] = str(converted)
             save_json(config_path,config)
         native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
-        # AsymptoticLimits with the data (--run both, observed).
+        phase = []
+        # AsymptoticLimits with the data (--run both, observed, or the post-fit Asimov, which native Combine
+        # generates at the values of the r = 0 fit to the data in JAX).
         observed_data = not multidim and config.get('observed_dataset') is not None
+        postfit = not multidim and not config['no_fit_asimov']
         if observed_data:
             run('native_observed',*launcher.native(launcher.native_script('native_asimov.py',
                 str(config_path),str(workdir/'native_observed'),'observed'),environment))
             run('import_data',*launcher.importer([str(config_path),str(workdir/'native_observed/generation.json'),
                 str(workdir/'import_data')],environment))
+        if postfit:
+            run('fit_bonly_data',*launcher.jax(['-m','combine_jax.runtime.fit','--fit-background-only',
+                str(config_path),str(workdir/'import_data/preparation.json'),str(workdir/'fit_bonly_data.json')],
+                environment))
+            report['background_only_fit'] = json.loads((workdir/'fit_bonly_data.json').read_text())
+            if not report['background_only_fit']['all_fits_converged']:
+                raise RuntimeError('Failed background-only fit to the data; no post-fit Asimov')
+            native_stage, phase = 'native_postfit_asimov', ['postfit',str(workdir/'fit_bonly_data.json')]
         run(native_stage,*launcher.native(launcher.native_script('native_asimov.py',
-            str(config_path),str(workdir/'native')),environment))
+            str(config_path),str(workdir/'native'),*phase),environment))
         run('import',*launcher.importer([str(config_path),str(workdir/'native/generation.json'),
             str(workdir/'import')],environment))
         fit_environment, follow = environment, None
@@ -400,7 +411,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
                 for n in ('backend_probe','device_check','text2workspace',native_stage,'import','native_observed',
-                          'import_data')
+                          'import_data','fit_bonly_data')
                 if n in report['stages']),
             receipt=dict(expected_only=(config.get('dataset') is None or config['dataset']['kind']=='asimov')
                          and config.get('observed_dataset') is None,

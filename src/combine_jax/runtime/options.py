@@ -95,12 +95,14 @@ def add_limits_command(commands):
     parser.add_argument('--setParameterRanges', default='')
     parser.add_argument('--freezeParameters', default='')
     parser.add_argument('--freezeNuisanceGroups', default='')
-    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='blind',
-                        help='blind (default): the pre-fit expected limits. With --noFitAsimov, expected: the '
-                             'expected limits; both: the expected limits and the observed limit on data_obs; '
-                             'observed: the observed limit. Without --noFitAsimov they stop: the post-fit '
-                             'Asimov is not implemented')
-    parser.add_argument('--noFitAsimov', action='store_true')
+    parser.add_argument('--run', choices=('blind', 'expected', 'both', 'observed'), default='both',
+                        help='both (default, as Combine): the expected limits and the observed limit on data_obs; '
+                             'observed: the observed limit; expected: the expected limits; blind: the pre-fit '
+                             'expected limits. The expected limits and the observed limit\'s q_A take the post-fit '
+                             'background Asimov, fitted to data_obs at r = 0, or with --noFitAsimov (and blind) the '
+                             'pre-fit one')
+    parser.add_argument('--noFitAsimov', action='store_true',
+                        help='The pre-fit background Asimov in place of the post-fit one, as Combine')
     parser.add_argument('--rMax', type=float)
     parser.add_argument('--cl', '-C', type=float, default=.95)
     parser.add_argument('--rAbsAcc', type=float, default=.0005)
@@ -155,9 +157,6 @@ def request(args):
         raise ValueError(f'-t -1 with --run {args.run}'+('' if no_fit_asimov else ' without --noFitAsimov')
                          +': limits that read the generated Asimov in place of data_obs are not implemented; '
                          'use --run blind or --run expected --noFitAsimov')
-    if not no_fit_asimov:
-        raise ValueError(f'--run {args.run} without --noFitAsimov: the post-fit Asimov is not implemented; '
-                         'use --noFitAsimov')
     if ',' in args.poi or not args.poi:
         raise ValueError('AsymptoticLimits currently supports exactly one POI')
     if not math.isfinite(args.mass):
@@ -176,8 +175,9 @@ def request(args):
         freeze=freeze_patterns(args.freezeParameters),
         freeze_groups=[s for s in args.freezeNuisanceGroups.split(',') if s],
         r_max=args.rMax, run=args.run, no_fit_asimov=no_fit_asimov, signal_strength=0., toys=args.toys,
-        # The data of the observed limit (Combine's -D default).
-        observed_dataset=dataset_selection('data_obs', kind='observed') if observed else None,
+        # The data: the observed limit's, and the post-fit Asimov's fit (Combine's -D default).
+        observed_dataset=(dataset_selection('data_obs', kind='observed') if observed or not no_fit_asimov
+                          else None),
         expect_signal=expect_signal,
         backend=args.backend, discrete_policy=discrete_policy, runtime_definitions=runtime_definitions,
         discrete_definitions=discrete_definitions, native_definitions=native_definitions, **minimizer,
