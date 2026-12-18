@@ -33,11 +33,9 @@ def test_public_cli_blinding_and_combine_options():
         assert request(parse('--backend',backend,'--jax-static-memory-limit-gib','16'))['static_guard_gib']==16.
     with pytest.raises(SystemExit):
         parse('--jax-static-memory-limit-gib','17')
-    with pytest.raises(ValueError,match='pre-fit only'):
-        request(parse('--run','expected'))
-    for run in ('observed', 'both'):
-        with pytest.raises(ValueError, match='observed AsymptoticLimits are not implemented'):
-            request(parse('--run', run))
+    # --run both is the default, as in Combine; expected without --noFitAsimov takes the post-fit Asimov.
+    assert request(parse())['run'] == 'both'
+    assert not request(parse('--run','expected'))['no_fit_asimov']
     with pytest.raises(ValueError,match='exactly one POI'):
         request(parse('--poi','r,r2'))
 
@@ -121,7 +119,7 @@ def test_failed_batch_fit_transfers_checkpoint_without_masking_failure(tmp_path,
         return dict(wall_seconds=0.)
 
     monkeypatch.setattr(controller, 'stage', stage)
-    args = parse('--runtime', str(prefix), '--workdir', str(workdir),
+    args = parse('--run', 'blind', '--runtime', str(prefix), '--workdir', str(workdir),
                  '--output', str(output), '--backend', 'cpu','--threads','2','--host-memory-limit-gib','30')
     with pytest.raises(RuntimeError, match='original fit failure'):
         controller.run_limits(args)
