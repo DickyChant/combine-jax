@@ -330,6 +330,10 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         result['free_gradient']=result['gradient']/c['scale']
         eps=32*jnp.finfo(jnp.float64).eps*(1+jnp.abs(result['x']))
         result['active_bounds']=(result['x']<=c['lower']+eps)|(result['x']>=c['upper']-eps)
+        # The diagonal of the search metric (the BFGS or Davidon inverse Hessian) in physical units,
+        # Migrad's covariance estimate without Hesse; zero for fixed parameters.
+        result['inverse_diagonal']=jnp.zeros(total,dtype=jnp.float64).at[c['free_indices']].set(
+            jnp.diag(result['inverse'])*c['scale']**2,unique_indices=True)
         result={k:v for k,v in result.items() if k!='inverse'}
         result.setdefault('hessian_edm',jnp.float64(0. if not n else jnp.nan))
         result.setdefault('edm_curvature_validated',(result['status']==0)&(n==0))
