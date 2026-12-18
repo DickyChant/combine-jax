@@ -6,6 +6,9 @@ installed beside combine-jax (``native_library``).
 Generates the pre-fit Asimov dataset (-t -1), or selects an existing dataset
 (-D, e.g. toys/toy_asimov), after the same snapshot, range, parameter and
 freeze handling as Combine, and records the native initial NLL.
+
+AsymptoticLimits runs it in up to two phases: prefit (the pre-fit background
+Asimov) and observed (the data, data_obs).
 """
 import fnmatch
 import itertools
@@ -371,16 +374,24 @@ def same_sum(a, b):
     return a == b or (math.isnan(a) and math.isnan(b))
 
 
-def generate(request_path, directory):
+PHASES = ('prefit', 'observed')
+
+
+def generate(request_path, directory, phase='prefit'):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
+    if phase not in PHASES or (multidim and phase != 'prefit'):
+        raise ValueError('Unknown native phase '+phase)
+    observed = phase == 'observed'
     selected = config.get('dataset') is not None
     if selected:
         if not multidim or config['run'] != 'selected' or config['no_fit_asimov']:
             raise ValueError('A selected dataset is a MultiDimFit request')
-    elif config['run'] not in ('blind','expected') or not config['no_fit_asimov']:
-        raise NotImplementedError('AsymptoticLimits takes the pre-fit background-only Asimov: observed and '
-                                  'post-fit expected limits are not implemented yet')
+    elif observed:
+        if not config.get('observed_dataset'):
+            raise ValueError('The observed data are an AsymptoticLimits request with the data')
+    elif not config['no_fit_asimov']:
+        raise ValueError('The pre-fit background-only Asimov is generated for --run blind or --noFitAsimov')
     if not multidim and config['signal_strength'] != 0.:
         raise ValueError('Background-only Asimov is required')
     directory = Path(directory)
@@ -496,8 +507,8 @@ def generate(request_path, directory):
     generation_values = {n: float(ws.var(n).getVal()) for n in requested_pois}
     signal_strength = generation_values[requested_pois[0]] if multidim else 0.
     generation_values[requested_pois[0]] = signal_strength
-    if selected:
-        name = config['dataset']['name']
+    if selected or observed:
+        name = (config['dataset'] if selected else config['observed_dataset'])['name']
         data = ws.data(name)
         if not data:
             data = handle.Get(name)
@@ -569,11 +580,12 @@ def generate(request_path, directory):
     saved = check.Get('w').data(name)
     if saved.numEntries() != data.numEntries() or not same_sum(saved.sumEntries(), data.sumEntries()):
         raise RuntimeError('Saved Asimov differs on reopen')
-    report = dict(status='selected_dataset' if selected else
+    report = dict(status='selected_dataset' if selected or observed else
         'generated_nominal_asimov' if multidim else 'generated_background_asimov',
-        generation_kind='combine_selected_dataset' if selected else
+        generation_kind='combine_selected_dataset' if selected or observed else
         'combine_prefit_nominal_asimov' if multidim else 'combine_prefit_background_asimov',
-        selected_dataset=config['dataset'] if selected else None, snapshot=config.get('snapshot'),
+        selected_dataset=config['dataset'] if selected else config['observed_dataset'] if observed else None,
+        phase=phase, snapshot=config.get('snapshot'),
         config=config, workspace=str(target), workspace_sha256=digest(target),
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),

@@ -1,4 +1,8 @@
-"""Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected)."""
+"""Isolated pip ROOT import of the dataset the native stage prepared (generated Asimov or selected).
+
+AsymptoticLimits imports up to two, by the native stage's recorded phase: the observed data and the
+pre-fit background Asimov.
+"""
 import json
 import os
 from pathlib import Path
@@ -70,7 +74,9 @@ def main(request_path, generation_path, directory):
     config = json.loads(Path(request_path).read_text())
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
-    selected = config.get('dataset') is not None
+    phase = generation.get('phase', 'prefit')
+    observed = phase == 'observed'
+    selected = config.get('dataset') is not None or observed
     assert generation['status'] == ('selected_dataset' if selected else
                                     'generated_nominal_asimov' if multidim
                                     else 'generated_background_asimov')
@@ -109,8 +115,9 @@ def main(request_path, generation_path, directory):
                                   'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
-    model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(
-        poi=config['poi'], signal_strength=generation['signal_strength'], mode='selected' if selected else 'prefit',
+    model.metadata['multidim_asimov' if multidim else 'asymptotic_data' if observed else 'asymptotic_asimov'] = dict(
+        poi=config['poi'], signal_strength=generation['signal_strength'],
+        mode='observed' if observed else 'selected' if selected else 'prefit',
         selected_dataset=config.get('dataset'), snapshot=config.get('snapshot'),
         dataset=name, dataset_identity=identity, source_workspace_sha256=generation['source_workspace_sha256'],
         native_asimov_workspace_sha256=generation['workspace_sha256'],
@@ -125,7 +132,7 @@ def main(request_path, generation_path, directory):
         fixed_discrete_choices=choices if config['discrete_policy']=='fixed' else {},
         native_discrete=generation.get('discrete',{}), native_deviation=generation.get('native_deviation'))
     model.save(directory/'model')
-    report = dict(status='imported_selected_dataset' if selected else
+    report = dict(status='imported_observed_data' if observed else 'imported_selected_dataset' if selected else
         'imported_nominal_asimov' if multidim else 'imported_background_asimov',
         model=str(directory/'model'),
         model_sha256={n: digest(directory/'model'/n) for n in ('model.json','arrays.npz')},
