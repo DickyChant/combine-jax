@@ -66,6 +66,7 @@ def main(request_path, generation_path, directory):
     from ..tensor.model import from_workspace
     from ..dataset_identity import workspace_dataset_identity
     from ..methods.workspace import digest
+    from .native_asimov import same_sum
     config = json.loads(Path(request_path).read_text())
     generation = json.loads(Path(generation_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -92,7 +93,7 @@ def main(request_path, generation_path, directory):
         identity = workspace_dataset_identity(workspace, name)
         data = workspace.data(name)
         assert data.numEntries() == generation['dataset']['entries']
-        assert data.sumEntries() == generation['dataset']['sum_weights']
+        assert same_sum(data.sumEntries(), generation['dataset']['sum_weights'])
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
             cbshape_convention=cbshape, profile_bounds_policy=bounds,

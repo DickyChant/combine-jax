@@ -366,6 +366,11 @@ def minos_error_level(R, pdf):
     return .5*R.Math.chisquared_quantile_c(1-.68, 1)
 
 
+def same_sum(a, b):
+    """Equal sums of weights; a NaN sum equals a NaN sum (rows of NaN weight, which the NLL drops)."""
+    return a == b or (math.isnan(a) and math.isnan(b))
+
+
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -562,7 +567,7 @@ def generate(request_path, directory):
     if not check or check.IsZombie() or not check.Get('w'):
         raise RuntimeError('Asimov workspace write failed')
     saved = check.Get('w').data(name)
-    if saved.numEntries() != data.numEntries() or saved.sumEntries() != data.sumEntries():
+    if saved.numEntries() != data.numEntries() or not same_sum(saved.sumEntries(), data.sumEntries()):
         raise RuntimeError('Saved Asimov differs on reopen')
     report = dict(status='selected_dataset' if selected else
         'generated_nominal_asimov' if multidim else 'generated_background_asimov',

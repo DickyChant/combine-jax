@@ -17,7 +17,7 @@ def binding_identity(bindings):
             digest.update(array.tobytes(order='C'))
         rows += len(binding.weights)
     return dict(sha256=digest.hexdigest(), channels=len(bindings), rows=rows,
-                scope='Sorted channel names and observable names; original row order; float64 coordinates and weights, including zero weights.')
+                scope='Sorted channel names and observable names; original row order; float64 coordinates and weights of the rows the NLL reads (bind_channels).')
 
 
 def workspace_dataset_identity(workspace, data):
@@ -27,13 +27,23 @@ def workspace_dataset_identity(workspace, data):
     if not dataset:
         raise ValueError('Requested dataset is missing')
     pdf = config.GetPdf()
+    observables = config.GetObservables()
+
+    def shapes(node):
+        # The data-dependent factors of a channel product, as likelihood.from_workspace factors it.
+        if node.ClassName() == 'RooProdPdf':
+            return [s for child in node.pdfList() for s in shapes(child)]
+        return [node] if node.dependsOn(observables) else []
+
     category = pdf.indexCat().Clone()
-    channels = {}
+    channels, real_sum = {}, set()
     for index in range(category.numTypes()):
         category.setBin(index)
         name = str(category.getLabel())
         channel = pdf.getPdf(name)
         if channel:
-            channels[name] = sorted(str(v.GetName()) for v in channel.getObservables(config.GetObservables())
+            channels[name] = sorted(str(v.GetName()) for v in channel.getObservables(observables)
                                     if v.InheritsFrom('RooAbsReal'))
-    return binding_identity(bind_channels(dataset, str(pdf.indexCat().GetName()), channels))
+            if [s.ClassName() for s in shapes(channel)] == ['RooRealSumPdf']:
+                real_sum.add(name)
+    return binding_identity(bind_channels(dataset, str(pdf.indexCat().GetName()), channels, real_sum))

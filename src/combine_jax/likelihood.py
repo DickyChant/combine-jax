@@ -185,7 +185,8 @@ def from_workspace(workspace, *, model="ModelConfig", data="data_obs", registry=
         obs = tuple(sorted(names(shape.getObservables(observables))))
         channels.append(Channel(label, str(shape.GetName()), obs, None, masked))
         graph_roots.append(shape)
-    bindings=bind_channels(dataset,str(pdf.indexCat().GetName()),{c.name:c.observables for c in channels})
+    bindings=bind_channels(dataset,str(pdf.indexCat().GetName()),{c.name:c.observables for c in channels},
+                           {c.name for c,s in zip(channels,graph_roots,strict=True) if s.ClassName()=="RooRealSumPdf"})
     channels=[replace(c,data=bindings[c.name]) for c in channels]
     if pdf.ClassName() == "RooSimultaneousOpt":
         for constraint in pdf.extraConstraints():
