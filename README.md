@@ -227,10 +227,14 @@ impacts. Counting-card comparisons against native v10
 pass. A four-point 1D Asimov scan also passes through law against native v10;
 2D and nuisance-impact comparisons are ongoing.
 
-The data are either the Asimov dataset generated with `-t -1`, which needs an
-explicit generation value for every POI, or an existing dataset selected with
-`-D`, as in Combine: a workspace dataset, or an object in the input file such as
-the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
+The data are either the Asimov dataset generated with `-t -1` or an existing
+dataset selected with `-D`, as in Combine: a workspace dataset, or an object in
+the input file such as the `toys/toy_asimov` that `combine -t -1 --saveToys`
+writes. `-t -1` generates at Combine's POI values: `r` from `--expectSignal`,
+else from a literal `r=` in `--setParameters` (a `rgx{}` matching `r` sets it in
+the workspace only), else 0 without `--snapshotName`; the other POIs keep their
+workspace values after `--snapshotName` and `--setParameters`. It needs
+`--setParameters` or `--expectSignal`. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
 takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding

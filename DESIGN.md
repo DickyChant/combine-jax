@@ -1362,8 +1362,8 @@ records the policy, measured compile footprint and execution time. The static
 8 GiB guard still applies before any fit dispatch.
 
 
-The public `multidim` command (`-M MultiDimFit`) accepts explicit nominal Asimov
-generation values and `-t -1`. Native v10 generates that dataset, including its
+The public `multidim` command (`-M MultiDimFit`) accepts `-t -1` with Combine's
+Asimov POI values (README, MultiDimFit). Native v10 generates that dataset, including its
 global observables, and records the initial offset NLL without fitting data.
 `--X-rtd REMOVE_CONSTANT_ZERO_POINT=1` removes the native additive channel
 offsets when recording `nll0`; DHI supplies this flag by default. The CLI keeps
