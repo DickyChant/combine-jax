@@ -39,7 +39,7 @@ AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine)
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
 `--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
-Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
+Combine's default 1, and `--cminFallbackAlgo` continues a failed fit as Combine does (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH120.root` (`-m` defaults to 120, as in Combine).
 
@@ -431,6 +431,12 @@ iterations on that scan, and with strategy 1 its larger Dcovar checks every poin
 AsymptoticLimits takes BFGS steps by default; `--jax-minimizer migrad` gives its continuous fits
 Migrad's steps from Migrad's seed (at the start of the global fit, at the global minimum for the
 conditional fits). Discrete fits take BFGS steps.
+BFGS fits end as Migrad's do: a step that changes the NLL by no more than 4 eps |NLL| (the Armijo
+search accepts such rounding-level steps) or a failed line search ends the fit, converged if its
+corrected EDM is below 10 times the threshold or eps2 |NLL| (Minuit2's "Edm is close to limit");
+above that the fit goes on. Without this rule a BFGS fit that reached its minimum at 1-2 times the
+EDM threshold spent its 10000 iterations on rounding-level steps and failed (bbgg κλ limit
+points). The fit's record says `edm_close_to_limit` when the rule ended it.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
 `batch-impacts`) and to 0 otherwise. With `--floatOtherPOIs 0` the POIs not in `-P` are
@@ -527,7 +533,7 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
 | `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; the default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
-| `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
+| `--cminFallbackAlgo` | repeatable, read as Combine reads it. A MultiDimFit or AsymptoticLimits fit that fails is continued from the point where it stopped (RooMultiPdf indices included) with each fallback in turn until one converges, as Combine's `CascadeMinimizer::improve`. A tolerance of 0.1 or none keeps the nominal tolerance, strategy -1 the nominal strategy, and a fallback equal to the nominal settings is skipped, as in Combine. combine-jax has one minimizer: a fallback naming another algorithm (Simplex, ...) runs as Migrad's rule with its tolerance and strategy, and its record says `fallback_substituted`. Each attempt is in the report; a failed one that a fallback rescued says `rescued_by_fallback`. The batched impact lanes do not run fallbacks |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
 | `--cminRunAllDiscreteCombinations` | not implemented, stops: the indices are profiled with Combine's default short combinations |
 

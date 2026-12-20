@@ -10,11 +10,12 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
                        progress_every=0, progress_path=False, discrete_tolerance=.001,
                        edm_validation='estimated', minimizer='bfgs', seed_method='direct',
-                       host_memory_limit_gib=None):
+                       host_memory_limit_gib=None, fallback_algorithms=()):
     """``edm_validation`` and ``minimizer`` are the LimitProfiler's: the strategy's
     EDM check and the continuous fits' steps (see ``LimitProfiler``).
     ``host_memory_limit_gib`` is the RSS limit the runtime enforces: concurrent
-    compilations stay within it (``ProfileCompiler._compile_workers``)."""
+    compilations stay within it (``ProfileCompiler._compile_workers``).
+    ``fallback_algorithms`` are the parsed --cminFallbackAlgo entries (``LimitProfiler``)."""
     provenance = validate_expected_model(model, poi, discrete_policy=discrete_policy)
     choices = model.metadata.get('provenance', {}).get('discrete_choices')
     from ..tensor.limit_profile import LimitProfiler
@@ -25,7 +26,7 @@ def run_expected_model(model, poi, *, options=None, r_max=None, max_iterations=1
         fit_progress=fit_progress, defer_compile=True, progress_every=progress_every,
         progress_path=progress_path, minimizer_tolerance=options.minimizer_tolerance,
         discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer,
-        seed_method=seed_method)
+        seed_method=seed_method, fallback_algorithms=fallback_algorithms)
     profiler.host_memory_limit_gib = host_memory_limit_gib
     # The runtime passes a temporary model, so these large host arrays can be
     # reclaimed before GPU compilation. Metadata and device inputs stay owned

@@ -1,4 +1,5 @@
 """Shared guarded compilation for statistical profile drivers."""
+import math
 import os
 import threading
 import time
@@ -17,6 +18,41 @@ def _host_memory():
     except (OSError, ValueError, StopIteration):
         return None
     return rss, available
+
+
+# --cminDefaultMinimizerStrategy -> the EDM check of a fit (``combine_args.edm_validation``).
+STRATEGY_EDM_VALIDATION = ('estimated', 'minuit', 'exact_hessian')
+
+
+def fallback_plan(fallbacks, minimizer_tolerance, edm_validation):
+    """The fits Combine's CascadeMinimizer::improve runs after a failed minimization.
+
+    ``fallbacks`` are the parsed --cminFallbackAlgo entries (``combine_args.fallback_algorithm``),
+    tried in order until one converges. As in Combine, a fallback tolerance equal to
+    ``Algo::default_tolerance()`` (0.1 as a float, also when none is given) means the nominal
+    tolerance, strategy -1 the nominal strategy, and a fallback whose type, algorithm, tolerance
+    and strategy all equal the nominal ones is skipped. Each fallback continues from the point
+    where the failed fit stopped. combine-jax has one minimizer, Migrad's rule on BFGS or Migrad
+    steps: a fallback naming another algorithm (Simplex, ...) runs it with its tolerance and
+    strategy, and its entry says ``substituted``.
+    """
+    import numpy as np
+    plan = []
+    for entry in fallbacks or ():
+        strategy, tolerance = entry['strategy'], entry['tolerance']
+        if strategy not in (-1, 0, 1, 2):
+            raise ValueError(f"--cminFallbackAlgo {entry['option']}: strategy {strategy} is not 0, 1 or 2")
+        if np.float32(tolerance) == np.float32(.1):
+            tolerance = minimizer_tolerance
+        if not (math.isfinite(tolerance) and tolerance > 0):
+            raise ValueError(f"--cminFallbackAlgo {entry['option']}: the tolerance must be positive and finite")
+        validation = edm_validation if strategy < 0 else STRATEGY_EDM_VALIDATION[strategy]
+        nominal = (entry['type'], entry['algo']) == ('Minuit2', 'Migrad')
+        if nominal and np.float32(tolerance) == np.float32(minimizer_tolerance) and validation == edm_validation:
+            continue
+        plan.append(dict(option=entry['option'], tolerance=float(tolerance), edm_validation=validation,
+                         substituted=entry['algo'] != 'Migrad'))
+    return plan
 
 
 class _Lowered:

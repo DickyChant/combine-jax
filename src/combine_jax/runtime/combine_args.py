@@ -100,9 +100,12 @@ def add_minimizer(parser):
                         help="T (default 0.1, as Combine): a fit stops at EDM < 0.002*T*Up, Migrad's rule; "
                              'AsymptoticLimits also ends its crossing search within 0.05*T of the target NLL')
     parser.add_argument('--cminFallbackAlgo', action='append', default=[], metavar='ALGO',
-                        help='Type[,Algo],strategy[:tolerance], repeatable. Checked as Combine checks it and '
-                             'recorded in the request, but never run: a failed fit stops the command, where '
-                             'Combine would retry it with these')
+                        help='Type[,Algo],strategy[:tolerance], repeatable, as Combine: a fit that fails is '
+                             'continued from where it stopped with each in turn until one converges (MultiDimFit '
+                             'and AsymptoticLimits fits; not the batched impact lanes). A tolerance of 0.1 or none '
+                             'keeps the nominal one, strategy -1 the nominal strategy. combine-jax has one '
+                             "minimizer: another algorithm (Simplex, ...) runs as Migrad's rule with its tolerance "
+                             'and strategy, recorded as substituted')
     parser.add_argument('--cminDiscreteMinTol', type=float, default=.001, metavar='TOL',
                         help='RooMultiPdf profiling (--discrete-policy profile): the index iterations stop once '
                              'the NLL changes by less than this (default 0.001, as Combine)')

@@ -12,7 +12,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
               inverse_update_block_size=0, inverse_transpose_gather=False, rescale_small_secants=False,
               edm_directional_check=False, edm_curvature_function=None, edm_guard_patience=0,
               progress_every=0, progress_parameters=None, seed_metric=False, migrad=False,
-              migrad_internal_scale=None):
+              migrad_internal_scale=None, minuit_end_rule=True):
     """Return a JIT-compatible minimizer in caller-scaled free coordinates.
 
     Convergence uses the box-projected gradient by default. Optional ``edm``
@@ -88,6 +88,14 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
     iterations, as in Migrad: the fit converged if its corrected EDM is below
     10 times the threshold or eps2*|NLL| (Minuit's post-loop rule), and
     otherwise failed its line search (status 2).
+    ``minuit_end_rule`` (EDM stopping; default True) gives BFGS steps the same
+    end of fit: a step that changes the NLL by no more than 4 eps |NLL| (an
+    accepted rounding-level step) or a failed line search ends the fit as
+    converged when its corrected EDM is below 10 times the threshold or
+    eps2*|NLL| (Minuit2 VariableMetricBuilder: "No improvement in line search",
+    then "Edm is close to limit"). Above that the fit continues as before, so a
+    stalled fit is never accepted further from its minimum than Migrad would
+    accept it. False keeps the strict threshold.
     Positive ``edm_guard_patience`` bounds the guard, as Minuit bounds its
     Hessian re-checks: a failed check counts as stalled when the NLL is not
     lower than at the previous failed check by more than ``edm_tolerance``.
@@ -111,6 +119,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         raise ValueError('rescale_small_secants must be boolean')
     if type(seed_metric) is not bool:
         raise ValueError('seed_metric must be boolean')
+    if type(minuit_end_rule) is not bool:
+        raise ValueError('minuit_end_rule must be boolean')
+    end_rule = minuit_end_rule and stopping_criterion == 'edm' and not migrad
     if type(migrad) is not bool or (migrad and (stopping_criterion != 'edm' or inverse_update_block_size
                                                 or rescale_small_secants)):
         raise ValueError('migrad must be boolean and needs EDM stopping with the dense inverse update')
@@ -209,7 +220,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                      edm_first_repair_estimated=jnp.float64(jnp.nan),
                      edm_first_repair_inverse_rayleigh=jnp.float64(jnp.nan),
                      roundoff_accepts=jnp.int32(0),maximum_roundoff_allowance=jnp.float64(0.),
-                     line_ok=jnp.array(True),
+                     line_ok=jnp.array(True), flat_step=jnp.array(False),
                      finite=jnp.isfinite(value) & jnp.all(jnp.isfinite(gradient)) & jnp.all(jnp.isfinite(seed_inverse)))
 
         def raw_edm(s):
@@ -239,6 +250,14 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 eps2 = 2*jnp.sqrt(4*jnp.finfo(initial.dtype).eps)
                 limit = jnp.maximum(10*edm_tolerance, eps2*jnp.abs(s['value']))
                 answer |= ~s['line_ok'] & s['finite'] & jnp.isfinite(edm) & (edm >= 0.) & (edm < limit)
+            if end_rule:
+                # The same rule for BFGS: its Armijo search accepts rounding-level steps
+                # (``armijo_roundoff_multiplier``), so a step that does not change the NLL
+                # beyond 4 eps |NLL| counts as Migrad's "no improvement in line search".
+                eps2 = 2*jnp.sqrt(4*jnp.finfo(initial.dtype).eps)
+                limit = jnp.maximum(10*edm_tolerance, eps2*jnp.abs(s['value']))
+                ended = s['flat_step'] | ~s['line_ok']
+                answer |= (updated & ended & s['finite'] & jnp.isfinite(edm) & (edm >= 0.) & (edm < limit))
             return answer
 
         def converged(s):
@@ -382,6 +401,7 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                 previous_uncertainty = jnp.where(descent, uncertainty, 1.)
                 uncertainty = jnp.where(adequate, .5*(previous_uncertainty+relative_change), previous_uncertainty)
             accepted = line['accepted'].astype(jnp.int32)
+            flat = line['accepted'] & (jnp.abs(newvalue-s['value']) <= 4*jnp.finfo(initial.dtype).eps*jnp.abs(s['value']))
             if migrad:
                 pg1 = projected(candidate, newgradient)
                 s = dict(s, migrad_edm=jnp.where(line['accepted'], .5*jnp.dot(pg1, base@pg1), s['migrad_edm']))
@@ -399,7 +419,8 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
                         inverse_uncertainty=uncertainty,
                         roundoff_accepts=s['roundoff_accepts']+line['roundoff_used'].astype(jnp.int32),
                         maximum_roundoff_allowance=jnp.maximum(s['maximum_roundoff_allowance'],allowance),
-                        line_ok=line['accepted'], finite=jnp.isfinite(newvalue)
+                        line_ok=line['accepted'], flat_step=flat,
+                        finite=jnp.isfinite(newvalue)
                         & jnp.all(jnp.isfinite(newgradient)) & finite_inverse)
 
         def check_directional(s):
@@ -570,6 +591,9 @@ def make_bfgs(function, *, max_iterations=1000, max_linesearch=40,
         return dict(result, status=status, projected_gradient=pg,
                     edm_hvp_evaluations=2*result['edm_directional_checks']+result['edm_bundle_hvps'],
                     estimated_edm=raw_edm(result),
-                    corrected_estimated_edm=raw_edm(result)*(1+3*result['inverse_uncertainty']))
+                    corrected_estimated_edm=raw_edm(result)*(1+3*result['inverse_uncertainty']),
+                    # Converged by the end rule, above the strict threshold (Minuit's "close to limit").
+                    edm_close_to_limit=(status == 0) & ~(raw_edm(result)*(1+3*result['inverse_uncertainty']) < edm_tolerance)
+                        & (stopping_criterion == 'edm'))
 
     return optimize

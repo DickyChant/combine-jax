@@ -229,6 +229,7 @@ def main(request_path, preparation_path, output):
             minimizer_tolerance=config.get('minimizer_tolerance', .1),
             discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
             seed_method=config.get('seed_method', 'direct'),
+            fallback_algorithms=config.get('fallback_algorithms', ()),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         # Concurrent compilations stay within the RSS limit the controller enforces.
@@ -328,7 +329,8 @@ def main(request_path, preparation_path, output):
         # robust search does) are listed, not counted as a failed run.
         unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})
         report.update(status='complete',
-            all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') for r in driver.records),
+            all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') or r.get('rescued_by_fallback')
+                                   for r in driver.records),
             unresolved_searches=[dict(parameter=p, kind=k) for p, k in unresolved],
             unresolved_intervals=[dict(parameter=n, side=side, reason=res['interval'][side].get('reason'))
                                   for n, res in (report.get('impact_results') or {}).items()

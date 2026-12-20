@@ -95,6 +95,7 @@ def main(request_path, preparation_path, output):
             discrete_tolerance=config.get('discrete_tolerance',.001),
             edm_validation=config.get('edm_validation','estimated'),minimizer=config.get('minimizer','bfgs'),
             seed_method=config.get('seed_method','direct'),
+            fallback_algorithms=config.get('fallback_algorithms',()),
             # Concurrent compilations stay within the RSS limit the controller enforces.
             host_memory_limit_gib=config.get('host_memory_limit_gib',11.),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,
