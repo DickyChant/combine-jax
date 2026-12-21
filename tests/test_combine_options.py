@@ -215,11 +215,14 @@ def test_set_parameters_rgx_as_combine():
     assert assigned_value(values, 'r_gghh') == 2. and assigned_value(values, 'kl') is None
     values = options.assignments('r=1,rgx{r.*}=2')
     assert assigned_value(values, 'r') == 2.
-    # A POI set only by a regex has its Asimov generation value.
+    # A POI other than r set only by a regex has its Asimov generation value.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs kl --setParameters rgx{k.}=1.5')
+    assert config['signal_strength'] == 1.5 and config['parameters'] == {'rgx{k.}': 1.5}
+    # Combine.cc counts only a literal r=: an unmatched regex leaves r at --expectSignal's default, 0.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{rr}=1')
+    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
     config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{r}=1.5')
-    assert config['signal_strength'] == 1.5 and config['parameters'] == {'rgx{r}': 1.5}
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{rr}=1')
+    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
 
 
 @pytest.mark.parametrize('name, given, expected', [
@@ -440,13 +443,22 @@ def test_save_specified_and_expect_signal_options():
     config = parse(base+'--expectSignal 1.5')
     assert config['expect_signal'] == 1.5 and config['signal_strength'] == 1.5
     assert parse(base+'--expectSignal 1.5 --setParameters r=0.3')['signal_strength'] == 1.5
-    # Without -t, or without a POI named r, Combine ignores it; the other POIs still need values.
+    # Without -t, or without a POI named r, Combine ignores it. Given --setParameters or --expectSignal,
+    # Combine.cc generates from the full model, at the workspace values of the POIs left unset.
     selected = parse('-M MultiDimFit ws.root -D toys/toy_asimov --redefineSignalPOIs r --expectSignal 1')
     assert selected['expect_signal'] is None
+    other = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --setParameters r=1')
+    assert other['expect_signal'] is None and other['signal_strength'] is None
+    both = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    assert both['expect_signal'] == 1. and both['signal_strength'] == 1.
+    unset_r = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs kl,r')+'--setParameters kl=2')
+    assert unset_r['expect_signal'] == 0. and unset_r['signal_strength'] == 2.
+    # Neither: Combine generates from the background-only ModelConfig, not implemented here.
     with pytest.raises(ValueError, match='Explicit nominal'):
-        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl')
+    # --expectSignal alone also selects the full model, though without a POI r it sets nothing.
+    alone = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
+    assert alone['expect_signal'] is None and alone['signal_strength'] is None
     # AsymptoticLimits: recorded; the pre-fit expected limits use the background-only Asimov regardless.
     limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind -t -1 --expectSignal 1')
     assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.

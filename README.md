@@ -227,15 +227,17 @@ impacts. Counting-card comparisons against native v10
 pass. A four-point 1D Asimov scan also passes through law against native v10;
 2D and nuisance-impact comparisons are ongoing.
 
-The data are either the Asimov dataset generated with `-t -1`, which needs an
-explicit generation value for every POI, or an existing dataset selected with
+The data are either the Asimov dataset generated with `-t -1`, or an existing dataset selected with
 `-D`, as in Combine: a workspace dataset, or an object in the input file such as
 the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
 takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
 is the user's choice of dataset; the report records whether observed data were read (a
-selected dataset counts as observed unless its name contains `asimov`). `--setParameters` also sets RooCategory indices, such as the
+selected dataset counts as observed unless its name contains `asimov`). As in Combine.cc, `-t -1` with
+`--setParameters` or `--expectSignal` generates from the full model: a POI `r` without a literal `r=` or
+`--expectSignal` (and no snapshot) at 0, the other POIs left unset at their workspace values. With
+neither option Combine uses the background-only ModelConfig, which stops here. `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash

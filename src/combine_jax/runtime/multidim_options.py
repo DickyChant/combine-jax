@@ -222,9 +222,17 @@ def request(args):
     expect_signal = args.expectSignal if args.toys is not None and 'r' in pois else None
     if expect_signal is not None and not math.isfinite(expect_signal):
         raise ValueError('--expectSignal must be finite')
-    if selection is None and any(assigned_value(values, poi) is None and (poi != 'r' or expect_signal is None)
-                                 for poi in pois):
-        raise ValueError('Explicit nominal Asimov --setParameters values required for every POI')
+    if selection is None and not values and args.expectSignal is None:
+        # Combine.cc generates from the background-only ModelConfig when neither --setParameters nor
+        # --expectSignal is given; that model is not implemented here.
+        raise ValueError('Explicit nominal Asimov --setParameters (or --expectSignal) values required: '
+                         'without them Combine generates from the background-only ModelConfig')
+    if (selection is None and expect_signal is None and 'r' in pois and 'r' not in values
+            and not args.snapshotName):
+        # Combine.cc: a POI r that neither --expectSignal nor a literal r= in --setParameters sets is
+        # generated at --expectSignal's default, 0 (also over an rgx{} assignment). The other POIs
+        # --setParameters leaves unset keep their workspace values.
+        expect_signal = 0.
     if not math.isfinite(args.mass) or '/' in args.name or '\\' in args.name:
         raise ValueError('Invalid mass or output name')
     names = [name for text in args.parameters for name in text.split(',')]
