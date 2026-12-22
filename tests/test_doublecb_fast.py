@@ -91,3 +91,24 @@ def test_fast_cb_tensor_native_nll_gradients_hessian_and_root_roundtrip(root,tmp
     model=bind_model(root,w.pdf(pdf.GetName()),[w.var(a.GetName()) for a in axes],coordinates)
     check_model(model)
     handle.Close()
+
+
+@pytest.mark.parametrize('n', [1.0005743503570557, 1.0006319284439087, 1.01, 3.])
+def test_reverse_gradient_of_the_integral_with_a_tail_exponent_near_one(n):
+    # n/alpha to the power -n/(n-1) reaches 1e306 here: the native value is finite, but the
+    # cotangent of a reverse pass through it underflowed, and part of d/dmean was lost.
+    from scipy.special import erf as scipy_erf
+    from jax.scipy.special import erf
+    from combine_jax.crystalball_fast_math import integral
+    p = jnp.array([111.85654364986057, 20.139895421926422, 1., 16.156822204589844, 1.562583327293396, n])
+
+    def native(q):
+        return float(integral(80., 190., *np.asarray(q), np, scipy_erf))
+    assert float(integral(80., 190., *p, jnp, erf)) == pytest.approx(native(p), rel=1e-12)
+    for scale in (1., 1e-3, 1e-12):  # the lost part depended on the cotangent's size
+        gradient = jax.grad(lambda q: scale*integral(80., 190., *q, jnp, erf))(p)/scale
+        for k in (0, 1):
+            step = 1e-3*jnp.eye(6)[k]
+            assert float(gradient[k]) == pytest.approx((native(p+step)-native(p-step))/2e-3, rel=1e-6)
+    hessian = jax.hessian(lambda q: 1e-3*integral(80., 190., q[0], q[1], *p[2:], jnp, erf))(p[:2])
+    assert float(hessian[0, 1]) == pytest.approx(float(hessian[1, 0]), rel=1e-9)

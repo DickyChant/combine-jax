@@ -6,11 +6,32 @@ nonfinite result with an algebraically stabilized but different expression.
 """
 import math
 
+import numpy as np
+
 
 def fast_pow(base, power, xp):
     positive = base > 0
     regular = xp.exp(power*xp.log(xp.where(positive, base, 1.)))
     return xp.where(positive, regular, xp.where((base == 0) & (power > 0), 0., xp.nan))
+
+
+def _scaled_pow(factor, log_factor, base, power, xp):
+    """``fast_pow(factor*base, power)``, with the derivative of its logarithmic form.
+
+    For a tail exponent n just above 1, ``factor`` = (n/alpha)^(-n/(n-1)) is near the end of the double
+    range (1e306 at n = 1.0006). The value is fine, but reverse-mode AD divides by it: the cotangent
+    underflows, is flushed to zero, and the tail's share of the gradient is lost. The value stays the
+    native expression, nonfinite results included; where that expression has left the double range
+    altogether it no longer depends on ``base``, and its derivative is zero.
+    """
+    native = fast_pow(factor*base, power, xp)
+    if xp is np:
+        return native
+    from jax.lax import stop_gradient
+    usable = xp.isfinite(factor) & (factor > 0) & (base > 0)
+    logarithm = xp.where(usable, log_factor, 0.)+xp.log(xp.where(usable, base, 1.))
+    smooth = xp.exp(power*logarithm)
+    return stop_gradient(native)+xp.where(usable, smooth-stop_gradient(smooth), 0.)
 
 
 def value(x, mean, width, a1, n1, a2, n2, xp):
@@ -32,10 +53,11 @@ def _left_tail(t0, t1, width, alpha, n, full, xp):
     work_n = xp.where(active & regular & ~full, n, 2.)
     ratio = work_n/xp.abs(alpha)
     factor = fast_pow(ratio, -work_n/(work_n-1.), xp)
+    log_factor = -work_n/(work_n-1.)*xp.log(ratio)
     base_high = xp.where(active & regular & ~full, ratio-alpha-high, ratio)
     base_low = xp.where(active & regular & ~full, ratio-alpha-t0, ratio)
-    upper = xp.where(t1 > -alpha, ratio, fast_pow(factor*base_high, 1.-work_n, xp))
-    lower = xp.where(t0 < -1000., 0., fast_pow(factor*base_low, 1.-work_n, xp))
+    upper = xp.where(t1 > -alpha, ratio, _scaled_pow(factor, log_factor, base_high, 1.-work_n, xp))
+    lower = xp.where(t0 < -1000., 0., _scaled_pow(factor, log_factor, base_low, 1.-work_n, xp))
     ordinary = width*xp.exp(-.5*alpha*alpha)/(work_n-1.)*(upper-lower)
     log_n = xp.where(active & ~regular & ~full, n, 2.)
     log_ratio = log_n/xp.abs(alpha)
