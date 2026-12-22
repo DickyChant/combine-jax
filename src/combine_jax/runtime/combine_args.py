@@ -110,8 +110,9 @@ def add_minimizer(parser):
                         help='RooMultiPdf profiling (--discrete-policy profile): the index iterations stop once '
                              'the NLL changes by less than this (default 0.001, as Combine)')
     parser.add_argument('--cminRunAllDiscreteCombinations', action='store_true',
-                        help="Not implemented, stops: RooMultiPdf indices are profiled with Combine's default "
-                             'short combinations')
+                        help='RooMultiPdf profiling: fit every combination of the indices with all parameters '
+                             "floating, as Combine (alternatives more than 5 in NLL above the best are dropped), "
+                             'instead of the default short combinations, which refit one index at a time')
 
 
 def fallback_algorithm(text):
@@ -148,11 +149,9 @@ def minimizer_request(args):
         raise ValueError('--cminDefaultMinimizerTolerance must be positive and finite')
     if not (math.isfinite(discrete) and discrete > 0):
         raise ValueError('--cminDiscreteMinTol must be positive and finite')
-    if args.cminRunAllDiscreteCombinations:
-        raise ValueError('--cminRunAllDiscreteCombinations is not implemented: RooMultiPdf indices are profiled '
-                         "with Combine's default short combinations")
     return dict(minimizer_type=args.cminDefaultMinimizerType, minimizer_strategy=args.cminDefaultMinimizerStrategy,
                 minimizer_tolerance=tolerance, discrete_tolerance=discrete,
+                all_discrete_combinations=args.cminRunAllDiscreteCombinations,
                 fallback_algorithms=[fallback_algorithm(text) for text in args.cminFallbackAlgo])
 
 
@@ -176,6 +175,31 @@ RUNTIME_DEFINITIONS_HELP = (
     "Asimov generation's own settings; and MINIMIZER_MaxCalls, MINIMIZER_analytic, FAST_VERTICAL_MORPH, "
     'SIMNLL_GROUPCONSTRAINTS and CACHINGPDF_NOCLONE, which have no combine-jax counterpart and apply to the '
     'native stage only')
+
+
+def add_execution(parser):
+    """Execution options of the fit stage, shared by both methods; none changes a converged result."""
+    from pathlib import Path
+    parser.add_argument('--jax-cache-dir', dest='cache_dir', type=Path, metavar='DIR',
+                        help='Keep compiled fits in DIR (created if missing) and reuse them in later runs: the '
+                             'same model at other parameter values, points or tolerances compiles nothing again. '
+                             'JAX keys them by program, version and CPU or GPU type. Default: none, or '
+                             'JAX_COMPILATION_CACHE_DIR when it is set')
+    parser.add_argument('--jax-low-memory', dest='low_memory', action='store_true',
+                        help='Compile one executable at a time and keep one fit executable loaded: the global '
+                             "fit's is unloaded before the conditional fit's compiles. Lowers the peak memory and "
+                             'the number of memory maps; slower where the stages do not repeat')
+    parser.add_argument('--jax-max-iterations', dest='max_iterations', type=int, default=10000, metavar='N',
+                        help='Iterations after which one minimization stops as not converged (default %(default)s); '
+                             '--cminFallbackAlgo then continues it, each fallback with N more')
+
+
+def execution_request(args):
+    """The request fields of add_execution's options."""
+    if args.max_iterations < 1:
+        raise ValueError('--jax-max-iterations must be positive')
+    return dict(cache_dir=str(args.cache_dir.resolve()) if args.cache_dir else None, low_memory=args.low_memory,
+                max_iterations=args.max_iterations)
 
 
 def add_backend(parser):

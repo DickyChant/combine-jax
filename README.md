@@ -213,6 +213,8 @@ stopping conventions and the distinction between BFGS and native Minuit2.
 The default output is `higgsCombineTest.AsymptoticLimits.mH120.root`, containing
 a standard TTree named `limit` with five expected quantiles and no observed row.
 `--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
+(the output's name with `.json`, next to it, for both methods and also after a failure; under `fit` it has every
+fit's status, iterations, EDM, time and fallbacks)
 records input/source hashes, dataset identity, fit convergence, evaluation counts,
 setup/compile/execution timings, versions and sampled memory. An unresolved
 crossing is NaN in the tree and has an explicit sidecar status; it is never a
@@ -237,7 +239,7 @@ is the user's choice of dataset; the report records whether observed data were r
 selected dataset counts as observed unless its name contains `asimov`). As in Combine.cc, `-t -1` with
 `--setParameters` or `--expectSignal` generates from the full model: a POI `r` without a literal `r=` or
 `--expectSignal` (and no snapshot) at 0, the other POIs left unset at their workspace values. With
-neither option Combine uses the background-only ModelConfig, which stops here. `--setParameters` also sets RooCategory indices, such as the
+neither option the Asimov comes, as in Combine, from the background-only model (`ModelConfig_bonly`, or the signal model with its first POI at 0 when the workspace has none). `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash
@@ -379,6 +381,20 @@ generation's own settings; other values stop.
 apply to the native stage only, and are recorded. Large models can raise the
 compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, on CPU and GPU, in
 MultiDimFit and AsymptoticLimits; the host RSS guard `--host-memory-limit-gib` still applies).
+`--jax-low-memory` compiles one executable at a time and keeps one fit executable loaded: the global
+fit's is unloaded before the conditional fit's compiles (memory-limited batch jobs, and the limit
+on memory maps of older JAX). By default executables compile together where the host, or the job's
+cgroup limit, has room. `--jax-max-iterations N` (default 10000) stops a minimization that does not
+converge; `--cminFallbackAlgo` then continues it.
+
+`--jax-cache-dir DIR` keeps the compiled fits in `DIR`. Compiling can take most of a short job: a
+limit with 620 RooMultiPdf candidate fits spent 98 s compiling and 6 s fitting. With the
+directory filled, the same workspace compiles in 9 s, also at another kappa_lambda, grid point or
+tolerance. JAX keys the entries by program, JAX version and processor type, so jobs on other nodes
+can share a directory or a copy of it; a processor type it has not seen compiles again.
+
+A scan of a parameter the likelihood does not depend on stops before the import, with its name.
+
 Hesse and batched impacts both start from the global covariance, an exact AD Hessian
 built column by column; `--jax-hessian-batch` sets how many columns are computed
 together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes
@@ -435,8 +451,9 @@ Migrad's steps from Migrad's seed (at the start of the global fit, at the global
 conditional fits). Discrete fits take BFGS steps.
 BFGS fits end as Migrad's do: a step that changes the NLL by no more than 4 eps |NLL| (the Armijo
 search accepts such rounding-level steps) or a failed line search ends the fit, converged if its
-corrected EDM is below 10 times the threshold or eps2 |NLL| (Minuit2's "Edm is close to limit");
-above that the fit goes on. Without this rule a BFGS fit that reached its minimum at 1-2 times the
+corrected EDM is below 10 times the threshold or eps2 |NLL - NLL at the start of the fit| (Minuit2's
+"Edm is close to limit"; Combine subtracts the NLL's starting value before it minimizes, so the
+limit does not grow with the size of the likelihood); above that the fit goes on. Without this rule a BFGS fit that reached its minimum at 1-2 times the
 EDM threshold spent its 10000 iterations on rounding-level steps and failed (bbgg κλ limit
 points). The fit's record says `edm_close_to_limit` when the rule ended it.
 
@@ -535,9 +552,9 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
 | `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; the default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
-| `--cminFallbackAlgo` | repeatable, read as Combine reads it. A MultiDimFit or AsymptoticLimits fit that fails is continued from the point where it stopped (RooMultiPdf indices included) with each fallback in turn until one converges, as Combine's `CascadeMinimizer::improve`. A tolerance of 0.1 or none keeps the nominal tolerance, strategy -1 the nominal strategy, and a fallback equal to the nominal settings is skipped, as in Combine. combine-jax has one minimizer: a fallback naming another algorithm (Simplex, ...) runs as Migrad's rule with its tolerance and strategy, and its record says `fallback_substituted`. Each attempt is in the report; a failed one that a fallback rescued says `rescued_by_fallback`. The batched impact lanes do not run fallbacks |
+| `--cminFallbackAlgo` | repeatable, read as Combine reads it. A MultiDimFit or AsymptoticLimits fit that fails is continued from the point where it stopped (RooMultiPdf indices included) with each fallback in turn until one converges, as Combine's `CascadeMinimizer::improve`. A tolerance of 0.1 or none keeps the nominal tolerance, strategy -1 the nominal strategy, and a fallback equal to the nominal settings is skipped, as in Combine. combine-jax has one minimizer: a fallback naming another algorithm (Simplex, ...) runs as Migrad's rule with its tolerance and strategy, and its record says `fallback_substituted`. Each attempt is in the report; a failed one that a fallback rescued says `rescued_by_fallback`. A fallback runs in the fit's own compiled program (the tolerance is a run-time value) unless its strategy needs another. The batched impact lanes do not run fallbacks |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
-| `--cminRunAllDiscreteCombinations` | not implemented, stops: the indices are profiled with Combine's default short combinations |
+| `--cminRunAllDiscreteCombinations` | as Combine (`multipleMinimize`): a fit of all parameters for every choice of one index, then, with several indices, again around the best choice, dropping alternatives more than 5 in NLL above it, then for every combination of those left, and a last fit at the best. Without it, Combine's default short combinations. At most 10000 combinations |
 
 `--freezeParameters` reads `rgx{regex}` as Combine does: the ModelConfig nuisance
 parameters the regex matches in full; a regex matching none freezes none. A `rgx{}`

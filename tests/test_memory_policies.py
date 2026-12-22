@@ -267,3 +267,23 @@ def test_a_fixed_choice_fit_and_its_seed_compile_concurrently_to_the_same_fit(mu
         fits[workers] = (np.asarray(values), record['value'], record['iteration'])
     np.testing.assert_array_equal(fits[4][0], fits[1][0])
     assert fits[4][1:] == fits[1][1:]
+
+
+def test_a_cgroup_limit_bounds_the_memory_room(tmp_path):
+    from combine_jax.tensor.profile_compiler import _cgroup_room
+    membership = tmp_path/'cgroup'
+    membership.write_text('0::/job/step\n')
+    def write(path, maximum, current, inactive):
+        path.mkdir(parents=True, exist_ok=True)
+        (path/'memory.max').write_text(maximum)
+        (path/'memory.current').write_text(str(current))
+        (path/'memory.stat').write_text(f'anon 1\ninactive_file {inactive}\n')
+    root = tmp_path/'fs'
+    write(root/'job/step', 'max', 100, 0)
+    assert _cgroup_room(root, membership) is None
+    # The tightest limit of the hierarchy counts; reclaimable file cache is free.
+    write(root/'job', '1000', 700, 200)
+    assert _cgroup_room(root, membership) == 500
+    write(root/'job/step', '400', 100, 0)
+    assert _cgroup_room(root, membership) == 300
+    assert _cgroup_room(root, tmp_path/'missing') is None

@@ -144,6 +144,39 @@ def saved_outputs(ws, config, nuisances, pois):
     return values, indices
 
 
+def likelihood_parameters(mc, names):
+    """Stop on a POI of ``names`` the likelihood does not depend on, before the import.
+
+    Its profile would be flat. Combine cannot scan it either: with --saveFitResult MultiDimFit reads
+    it from the initial fit's result, where it is missing, and crashes (MultiDimFit.cc:226-233).
+    """
+    parameters = mc.GetPdf().getParameters(mc.GetObservables())
+    missing = [n for n in names if not parameters.find(n)]
+    if missing:
+        raise ValueError('The likelihood does not depend on '+', '.join(missing)+': no yield or shape of this '
+                         'workspace changes with it, so its profile is flat (DeltaNLL 0 everywhere) and there is '
+                         'nothing to fit. Combine crashes on such a scan')
+
+
+def background_only_model(R, ws, mc, poi):
+    """The ModelConfig Combine.cc generates from without --setParameters and --expectSignal:
+    ModelConfig_bonly's pdf, or the signal model's with the workspace's first POI at 0 when there is none."""
+    background = ws.genobj('ModelConfig_bonly')
+    model = R.RooStats.ModelConfig(mc)
+    if background:
+        model.SetPdf(background.GetPdf())
+        return model, 'ModelConfig_bonly'
+    zero = R.RooRealVar('_zero_', '', 0.)
+    customizer = R.RooCustomizer(mc.GetPdf(), '_model_bonly_')
+    customizer.replaceArg(ws.var(poi), zero)
+    pdf = customizer.build()
+    pdf.SetName('_model_bonly_')
+    model.SetPdf(pdf)
+    # Combine imports the copy in the workspace; here it stays outside what the import stage reads.
+    model._combine_jax_owned = (zero, customizer, pdf)
+    return model, 'ModelConfig with '+poi+' = 0'
+
+
 def apply_expect_signal(ws, value):
     """--expectSignal X with -t -1: Combine.cc generates the Asimov at r = X, over --setParameters."""
     r = ws.var('r')
@@ -407,6 +440,7 @@ def generate(request_path, directory):
     if not poi:
         raise ValueError('Unknown POI '+config['poi'])
     current_pois = [p.GetName() for p in mc.GetParametersOfInterest()]
+    first_poi = current_pois[0] if current_pois else requested_pois[0]
     # As --redefineSignalPOIs in Combine: the requested POIs replace the workspace's; the other
     # former POIs stay ordinary parameters (frozen if --freezeParameters names them).
     if multidim or (config['poi'] in current_pois and len(current_pois) > 1):
@@ -459,6 +493,8 @@ def generate(request_path, directory):
         poi.setMin(0.)
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
+    if multidim:
+        likelihood_parameters(mc, config.get('scan_pois') or requested_pois[:1])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
     # --X-rtd of both methods; AsymptoticLimits' native stage builds no NLL, so they change nothing there.
     definitions = config.get('runtime_definitions', {})
@@ -488,6 +524,7 @@ def generate(request_path, directory):
                (mc.GetNuisanceParameters(), mc.GetGlobalObservables()) for v in (collection or ())
                if v.InheritsFrom('RooAbsReal')}
     start = time.perf_counter()
+    generation_model = None if selected else 'ModelConfig'
     generation_values = {n: float(ws.var(n).getVal()) for n in requested_pois}
     signal_strength = generation_values[requested_pois[0]] if multidim else 0.
     generation_values[requested_pois[0]] = signal_strength
@@ -507,11 +544,14 @@ def generate(request_path, directory):
         if data.numEntries() <= 0 or data.sumEntries() <= 0:
             raise RuntimeError('Empty selected dataset')
     else:
-        data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
+        model = mc
+        if config.get('background_only'):
+            model, generation_model = background_only_model(R, ws, mc, first_poi)
+        data = R.asimovutils.asimovDatasetNominal(model, signal_strength, -1)
         if not data or data.sumEntries() <= 0:
             raise RuntimeError('Empty native Asimov dataset')
         if deviation and deviation['variable_width_channels']:
-            data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
+            data, deviation['corrected_channels'] = density_asimov(R, model, data, deviation['variable_width_channels'])
         for name, value in nominal.items():
             if ws.var(name).getVal() != value:
                 raise RuntimeError('Generation changed nominal '+name)
@@ -573,7 +613,7 @@ def generate(request_path, directory):
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
+        signal_strength=signal_strength, generation_model=generation_model, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
         saved_nuisances=saved_nuisances, saved_indices=saved_indices,
         native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=minos_error_level(R, mc.GetPdf()),

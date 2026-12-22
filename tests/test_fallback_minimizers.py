@@ -7,7 +7,7 @@ from combine_jax.runtime.combine_args import fallback_algorithm
 from combine_jax.tensor.limit_profile import LimitProfiler
 from combine_jax.tensor.model import from_workspace
 from combine_jax.tensor.multidim_profile import MultiDimProfiler
-from combine_jax.tensor.profile_compiler import fallback_plan
+from combine_jax.tensor.profile_compiler import fallback_plan, fallback_program
 from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 from test_impact_methods_discrete import multipdf_model
 from test_strategy_limits_discrete import counting_model
@@ -61,8 +61,39 @@ def test_fallbacks_run_in_order_until_one_converges(counting_path):
     statuses = [(r.get('fallback'), r['status'] == 0) for r in driver.records]
     # The tight fallback fails too; the next one converges and the third never runs.
     assert statuses == [(None, False), ('Minuit2,0:0.2', False), ('Minuit2,0:1000', True)]
-    assert {'global_fallback0', 'global_fallback1'} <= set(driver.executables)
-    assert 'global_fallback2' not in driver.executables
+    # The tolerance is a run-time value: every fallback ran in the fit's own executable.
+    assert not any('fallback' in name for name in driver.executables)
+
+
+def test_only_a_strategy_with_another_program_compiles_a_fallback(counting_path):
+    assert fallback_program('minuit', 'estimated') == 'minuit' and fallback_program('estimated', 'minuit') == 'minuit'
+    assert fallback_program('estimated', 'estimated') == 'estimated'
+    assert fallback_program('minuit', 'exact_hessian') == 'exact_hessian'
+    model = counting_model(counting_path)
+    # Strategy 0 in strategy 1's program computes no Hessian, as strategy 0's own.
+    driver = MultiDimProfiler(model, conditional_parameters=[('r',)], max_iterations=1, edm_validation='minuit',
+                              fallback_algorithms=[fallback_algorithm('Minuit2,0:1000')])
+    assert driver.global_minimum()['hessian_evaluations'] == 0 and 'global_fallback_estimated' not in driver.executables
+    driver = MultiDimProfiler(model, conditional_parameters=[('r',)], max_iterations=1,
+                              fallback_algorithms=[fallback_algorithm('Minuit2,2:1000')])
+    assert driver.global_minimum()['hessian_evaluations'] > 0 and 'global_fallback_exact_hessian' in driver.executables
+
+
+@pytest.mark.parametrize('discrete', [False, True])
+def test_low_memory_keeps_one_fit_loaded_and_changes_no_result(counting_path, multipdf_path, discrete):
+    model = multipdf_model(multipdf_path) if discrete else counting_model(counting_path)
+
+    def run(low_memory):
+        driver = MultiDimProfiler(model, conditional_parameters=[('r',)], defer_compile=True)
+        driver.low_memory = low_memory
+        driver.compile()
+        values = [driver.global_minimum()['value']]
+        loaded = {'global', 'conditional_1'} & set(driver.executables)
+        values += [driver.profile({'r': x})[1]['value'] for x in (.5, 1.5)]
+        return values, loaded, {'global', 'conditional_1'} & set(driver.executables)
+    values, *_ = run(False)
+    low, first, second = run(True)
+    assert low == values and first == {'global'} and second == {'conditional_1'}
 
 
 @pytest.mark.parametrize('discrete', [False, True])

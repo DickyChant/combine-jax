@@ -2,7 +2,7 @@
 import math
 import time
 
-from .profile_compiler import ProfileCompiler, fallback_plan
+from .profile_compiler import ProfileCompiler, fallback_plan, fallback_program, fit_controls
 
 # EDM validations whose fit executables contain an exact AD Hessian.
 HESSIAN_EDM_VALIDATIONS = ('minuit', 'exact_hessian')
@@ -193,7 +193,8 @@ class MultiDimProfiler(ProfileCompiler):
                  compile_progress=None, fit_progress=None, defer_compile=False,
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
                  progress_path=False, hessian_batch_size=1, minimizer_tolerance=.1, discrete_tolerance=.001,
-                 seed_batch_size=1, minimizer='bfgs', seed_method='direct', fallback_algorithms=()):
+                 seed_batch_size=1, minimizer='bfgs', seed_method='direct', fallback_algorithms=(),
+                 all_discrete_combinations=False):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -203,8 +204,8 @@ class MultiDimProfiler(ProfileCompiler):
         minimum of a near-degenerate valley; strategy 1's check
         (``edm_validation='minuit'``) catches it. ``fallback_algorithms`` are the parsed
         --cminFallbackAlgo entries: a fit that fails is continued with each in turn until one
-        converges, as Combine's CascadeMinimizer (``profile_compiler.fallback_plan``); their
-        executables compile when first needed. Every attempt is in ``records``; a failed one
+        converges, as Combine's CascadeMinimizer (``profile_compiler.fallback_plan``); a
+        fallback whose strategy needs another executable compiles it when first needed. Every attempt is in ``records``; a failed one
         that a fallback rescued says ``rescued_by_fallback``."""
         import jax
         import numpy as np
@@ -280,6 +281,7 @@ class MultiDimProfiler(ProfileCompiler):
         # resets the requested global delta68 error definition to 0.5.
         up = .5
         self._minimizer_tolerance, self._up = minimizer_tolerance, up
+        self._global_edm_validation = global_edm_validation
         self._fallbacks = list(fallback_algorithms or ())
         # The nominal EDM check of each fit executable: its fallbacks' strategy -1.
         self._validations = {}
@@ -326,7 +328,10 @@ class MultiDimProfiler(ProfileCompiler):
             # Independent shapes use the sequential native ordering; shared
             # shapes (e.g. HIG-23-006) need the native masking replay driver.
             self.discrete_driver = model.metadata['discrete_profile'].get('driver', 'independent')
-            if self.discrete_driver == 'native_batched':
+            if all_discrete_combinations:
+                self.discrete_driver = 'all_combinations'
+                from .discrete_combinations import make_all_combinations_fit_function as factory
+            elif self.discrete_driver == 'native_batched':
                 from .discrete_batched_fit import make_batched_discrete_fit_function as factory
             elif self.discrete_driver == 'independent':
                 from .discrete_fit import make_discrete_fit_function as factory
@@ -343,18 +348,13 @@ class MultiDimProfiler(ProfileCompiler):
             # Built now, for every memory policy (``_economize``), so that the
             # returned closures hold no reference to the host model. The
             # strategy 1 and 2 checks see only the active parameters (``active_free``).
+            # The EDM checks of fallbacks that need a program of their own (``fallback_program``).
+            extra = {fallback_program(nominal, plan['edm_validation']) for nominal in {edm_validation, global_edm_validation}
+                     for plan in fallback_plan(self._fallbacks, minimizer_tolerance, nominal)}
             self._discrete_fits = {(validation, policy, linearization): discrete_fit(policy, dict(
                 self._fit_options, edm_validation=validation, curvature_linearization=linearization))
-                for validation in {edm_validation, global_edm_validation} for policy in self._functions
+                for validation in {edm_validation, global_edm_validation, *extra} for policy in self._functions
                 for linearization in ('reuse', 'recompute')}
-            # The fallbacks' discrete fits, also built now: (validation, policy, linearization, tolerance).
-            fallbacks = {(plan['edm_validation'], plan['tolerance']) for nominal in {edm_validation, global_edm_validation}
-                         for plan in fallback_plan(self._fallbacks, minimizer_tolerance, nominal)}
-            self._discrete_fits.update({(validation, policy, linearization, tolerance): discrete_fit(policy, dict(
-                self._fit_options, edm_validation=validation, curvature_linearization=linearization,
-                edm_tolerance=.002*tolerance*up))
-                for validation, tolerance in fallbacks for policy in self._functions
-                for linearization in ('reuse', 'recompute')})
         for count, group in representatives.items():
             self._register(count, group, global_edm_validation if not count else edm_validation)
         # The global fit takes Migrad's seed (g2) at its start, so the direct seed
@@ -400,7 +400,9 @@ class MultiDimProfiler(ProfileCompiler):
     def _coordinate_template(self, fixed):
         from .parameter_info import fit_coordinates, COORDINATE_FIELDS
         coordinates = fit_coordinates(self.info, fixed=fixed)
-        return {n: coordinates[n][None, ...] for n in COORDINATE_FIELDS}
+        validation = self._fit_options['edm_validation'] if fixed else self._global_edm_validation
+        return {**{n: coordinates[n][None, ...] for n in COORDINATE_FIELDS},
+                **fit_controls(self._minimizer_tolerance, self._up, validation)}
 
     def _seed(self, point, arrays):
         """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use (``seed.py``)."""
@@ -414,33 +416,29 @@ class MultiDimProfiler(ProfileCompiler):
             self._seed_point = self.global_point
         return self.seed_scale
 
-    def _scan_builder(self, edm_validation, tolerance=None):
+    def _scan_builder(self, edm_validation):
         """The profile scan for the driver's current memory policies: built now, and
-        again only if a guard trip switches them before it compiles. ``tolerance``
-        (a fallback's) replaces the nominal minimizer tolerance."""
+        again only if a guard trip switches them before it compiles."""
         import jax
         from .profiling import make_profile_scan_function
         built = {}
-        extra = {} if tolerance is None else dict(edm_tolerance=.002*tolerance*self._up)
 
         def current():
             policy = self.gradient_policy, self.curvature_linearization
             if policy not in built:
                 built[policy] = jax.jit(make_profile_scan_function(self._function, seed_metric=True, **dict(
-                    self._fit_options, edm_validation=edm_validation, curvature_linearization=policy[1], **extra)))
+                    self._fit_options, edm_validation=edm_validation, curvature_linearization=policy[1])))
             return built[policy]
         current()
         return current
 
-    def _discrete_builder(self, edm_validation, tolerance=None):
+    def _discrete_builder(self, edm_validation):
         """The discrete profile scan for the current Hessian linearization, as ``_scan_builder``."""
         import jax
         built = {}
 
         def current():
             key = edm_validation, self.gradient_policy, self.curvature_linearization
-            if tolerance is not None:
-                key += (tolerance,)
             if key not in built:
                 built[key] = jax.jit(discrete_scan(self._discrete_fits[key]))
             return built[key]
@@ -468,30 +466,36 @@ class MultiDimProfiler(ProfileCompiler):
         pending, self._pending_compile = self._pending_compile, {}
         entries = {name: (build, argument, kind if callable(kind) else (lambda kind=kind: self._economize(kind)))
                    for name, (build, argument, kind) in pending.items()}
-        self.executables.update(self._compile_all(entries, self._compiler_memory_limit_gib))
+        fits = {name: entries.pop(name) for name in list(entries) if name in self._validations}
+        if self.low_memory:
+            self._compile_fits(fits)
+            fits = {}
+        self.executables.update(self._compile_all({**entries, **fits}, self._compiler_memory_limit_gib))
+        self._fit_entries = {**(self._fit_entries or {}), **fits}
 
     def _fit(self, key, coordinates, fixed, arrays):
-        """Run the ``key`` fit, then its fallbacks (``fallback_plan``) while it fails."""
+        """Run the ``key`` fit, then its fallbacks (``fallback_plan``) while it fails. A fallback runs in the
+        fit's own executable unless its strategy needs another (``fallback_program``)."""
+        import jax
         result, record = self._attempt(key, coordinates, fixed, arrays)
         failed = []
         plans = fallback_plan(self._fallbacks, self._minimizer_tolerance, self._validations[key]) \
             if self._fallbacks and record['status'] != 0 else []
-        for j, plan in enumerate(plans):
+        for plan in plans:
             if record['status'] == 0:
                 break
             failed.append(record)
-            name = f'{key}_fallback{j}'
             # A discrete search (global and --robustFit-like conditional fits) or a continuous fit
             # (no RooMultiPdf, or at the global choices: ``_fixed_choice_executable``).
             search = self.discrete and not key.endswith('_fixed_choice')
-            if name not in self.executables:
+            program = fallback_program(self._validations[key], plan['edm_validation'])
+            name = key if program == self._validations[key] else f'{key}_fallback_{program}'
+            if name not in self._validations:
                 builder = self._discrete_builder if search else self._scan_builder
-                kind = _executable_kind(plan['edm_validation'])
+                kind = _executable_kind(program)
                 template = self._coordinates[key.removesuffix('_fixed_choice')]
-                self.executables.update(self._compile_all(
-                    {name: (builder(plan['edm_validation'], plan['tolerance']), template,
-                            lambda: self._economize(kind))}, self._compiler_memory_limit_gib))
-                self._validations[name] = plan['edm_validation']
+                self._compile_fits({name: (builder(program), template, lambda kind=kind: self._economize(kind))})
+                self._validations[name] = program
             # Combine continues the failed minimization from where it stopped, RooMultiPdf
             # indices included; a fresh Migrad seeds there.
             reference = result['values']
@@ -505,6 +509,7 @@ class MultiDimProfiler(ProfileCompiler):
                            'upper': (c['physical_upper']-reference[:, free])/c['scale']}
             else:
                 restart = seeded(c, reference, self._seed(reference[0], arrays))
+            restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up, plan['edm_validation'])))
             result, record = self._attempt(name, restart, fixed, arrays, fallback=plan)
         if record['status'] != 0:
             raise RuntimeError('Nonconverged MultiDimFit profile: '+repr(record))
@@ -515,12 +520,13 @@ class MultiDimProfiler(ProfileCompiler):
     def _attempt(self, key, coordinates, fixed, arrays, fallback=None):
         import jax
         from .progress import task
+        executable = self._fit_executable(key)  # with --jax-low-memory it may compile here
         start = time.perf_counter()
         name = ','.join(f'{n}={v:g}' for n, v in fixed.items()) or 'global fit'
         if fallback is not None:
             name += ' (fallback '+fallback['option']+')'
         with task(name):
-            result = jax.block_until_ready(self.executables[key](coordinates, arrays))
+            result = jax.block_until_ready(executable(coordinates, arrays))
         elapsed = time.perf_counter()-start
         self.timings['execution_seconds'] += elapsed
         fields = ('status', 'value', 'iteration', 'function_evaluations',
@@ -610,7 +616,7 @@ class MultiDimProfiler(ProfileCompiler):
         if self.global_point is None:
             raise RuntimeError('Run a converged global fit before profiles')
         key = 'conditional_'+str(len(fixed))
-        if key not in self.executables:
+        if key not in self._validations:
             raise ValueError('This fixed-parameter count was not compiled')
         # Host validation uses the small immutable metadata, never copies the
         # current nuisance vector from the accelerator.
@@ -636,7 +642,7 @@ class MultiDimProfiler(ProfileCompiler):
         """The continuous conditional fit of a RooMultiPdf model at fixed indices, compiled
         at first use together with the seed it starts from (``_compile_all``)."""
         name = key+'_fixed_choice'
-        if name not in self.executables:
+        if name not in self._validations:
             validation = self._fit_options['edm_validation']
             self._validations[name] = validation
             kind = _executable_kind(validation)
@@ -644,14 +650,17 @@ class MultiDimProfiler(ProfileCompiler):
                               lambda: self._economize(kind))}
             if self.seed_method == 'direct' or self._seed_terms is None:
                 entries.setdefault('seed_scale', self._seed_entry())
+            if self.low_memory:
+                self._compile_fits({name: entries.pop(name)})
             self.executables.update(self._compile_all(
                 {n: e for n, e in entries.items() if n not in self.executables}, self._compiler_memory_limit_gib))
+            self._fit_entries.update({name: entries[name]} if name in entries else {})
         return name
 
     def ensure_conditional(self, count):
         """Compile the executable for ``count`` fixed parameters if it is missing."""
         key = 'conditional_'+str(count)
-        if key in self.executables:
+        if key in self._validations:
             return
         a = self.info.arrays
         group = [n for n, lo, hi in zip(self.names, a['lower'], a['upper'], strict=True) if lo != hi][:count]
@@ -764,6 +773,7 @@ class MultiDimProfiler(ProfileCompiler):
             key = name+(f'_columns{width}' if width > 1 else '')
             if key in self.executables:
                 break
+            self._evict_fits()
             try:
                 self.executables[key] = self._compile(
                     jax.jit(make_global_curvature(function(), column_batch_size=width,
@@ -878,6 +888,7 @@ class MultiDimProfiler(ProfileCompiler):
             key = f'impact_lanes_{len(padded)}x{width}'+('' if discrete_every_fit or not self.discrete else '_edges')
             if key in self.executables:
                 break
+            self._evict_fits()
             run = make_impact_lanes(self._function, batch_size=width, tolerance=tolerance,
                                     max_rounds=max_rounds, discrete_every_fit=discrete_every_fit,
                                     discrete_fit=(self._discrete_fits[self._fit_options['edm_validation'],

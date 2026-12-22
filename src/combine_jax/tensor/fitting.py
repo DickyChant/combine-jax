@@ -209,6 +209,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     def fit(coordinates,arrays):
         c=coordinates;n=c['free_indices'].shape[0];total=c['reference'].shape[0]
         data=dict(coordinates=c,model=arrays)
+        # Optional run-time fields (--cminFallbackAlgo, ``profile_compiler``): ``edm_target`` replaces
+        # edm_tolerance, and ``dcovar_limit`` the Dcovar above which strategy 1 computes the
+        # Hessian (infinity: never, as strategy 0).
+        target=c.get('edm_target');edm_target=edm_tolerance if target is None else target
+        dcovar_limit=c.get('dcovar_limit',MINUIT_DCOVAR_LIMIT)
         # An optional initial_inverse field (free x free, scaled coordinates)
         # seeds the BFGS search metric, e.g. from a nearby exact covariance.
         # Estimated-EDM acceptance still needs one accepted secant update
@@ -229,9 +234,9 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             usable=jnp.all(jnp.isfinite(seed_inverse))
             result=optimize(start,data,c['lower'],c['upper'],
                             initial_inverse=jnp.where(usable,seed_inverse,jnp.eye(n,dtype=h0.dtype)),
-                            initial_inverse_uncertainty=jnp.where(usable&~seed_made,0.,1.),first_step=True)
+                            initial_inverse_uncertainty=jnp.where(usable&~seed_made,0.,1.),first_step=True,edm_target=target)
         else:
-            result=optimize(start,data,c['lower'],c['upper'],initial_inverse=c.get('initial_inverse'))
+            result=optimize(start,data,c['lower'],c['upper'],initial_inverse=c.get('initial_inverse'),edm_target=target)
         if n and (covariance or hessian_check):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)
@@ -262,7 +267,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             invalid=jnp.full((n,n),jnp.nan,dtype=jnp.float64)
             def uncertain(state):
                 # Minuit2 strategy 1: MnHesse only while Dcovar > 0.05.
-                return (state['status']==0)&(state['inverse_uncertainty']>MINUIT_DCOVAR_LIMIT)
+                return (state['status']==0)&(state['inverse_uncertainty']>dcovar_limit)
             def computes(state):
                 return uncertain(state) if minuit and not covariance else state['status']==0
             def check(state):
@@ -280,8 +285,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                     edm=exact_edm(state,curvature_result[5])
                     if minuit:
                         return uncertain(state)&jnp.all(jnp.isfinite(curvature_result[5]))&(
-                            (edm>=factor*edm_tolerance)|~jnp.isfinite(edm))
-                    return (state['status']==0)&(curvature_result[2]==0)&((edm>=edm_tolerance)|(edm<0)|~jnp.isfinite(edm))
+                            (edm>=factor*edm_target)|~jnp.isfinite(edm))
+                    return (state['status']==0)&(curvature_result[2]==0)&((edm>=edm_target)|(edm<0)|~jnp.isfinite(edm))
                 def condition(state):
                     current,matrices,count,calls=state
                     return (count<max_edm_refinements)&(current['iteration']<max_iterations)&needs_refinement(current,matrices)
@@ -290,7 +295,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                     current=optimize(previous['x'],data,c['lower'],c['upper'],
                         initial_inverse=matrices[5],initial_inverse_uncertainty=0.,
                         iteration_budget=max_iterations-previous['iteration'],
-                        progress_offset=previous['iteration'])
+                        progress_offset=previous['iteration'],edm_target=target)
                     for key in ('iteration','function_evaluations','gradient_evaluations','line_search_evaluations',
                                 'resets','skipped_updates','accepted_steps','roundoff_accepts'):
                         current[key]=current[key]+previous[key]
@@ -304,7 +309,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             h,inv,code,asymmetry,residual,metric,made=checked
             result['hessian_made_posdef']=made
             result['hessian_edm']=.5*jnp.dot(result['projected_gradient'],metric@result['projected_gradient'])
-            result['edm_curvature_validated']=(code==0)&jnp.isfinite(result['hessian_edm'])&(result['hessian_edm']>=0)&(result['hessian_edm']<edm_tolerance)
+            result['edm_curvature_validated']=(code==0)&jnp.isfinite(result['hessian_edm'])&(result['hessian_edm']>=0)&(result['hessian_edm']<edm_target)
             result['edm_refinements']=refinements
             result['hessian_evaluations']=hessian_evaluations
             code=jnp.where(result['status']==0,code,1)

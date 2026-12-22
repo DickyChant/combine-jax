@@ -60,6 +60,8 @@ def make_batched_discrete_fit_function(model, *, _full_function=None, _channel_f
         return channels(point,{**arrays,'binned__discrete_indices':indices})
 
     def fit(coordinates,short_coordinates,arrays):
+        if 'edm_target' in coordinates:  # a fallback's run-time tolerance, also of the candidate fits
+            short_coordinates={**short_coordinates,'edm_target':coordinates['edm_target']}
         coordinates=condition_shape_scales(coordinates,arrays)
         short_coordinates=condition_shape_scales(short_coordinates,arrays)
         indices=arrays['binned__discrete_indices']

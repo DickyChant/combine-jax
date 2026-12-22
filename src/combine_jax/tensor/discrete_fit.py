@@ -90,6 +90,8 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
         result['values']=jnp.where(active,result['values'],coordinates['reference'])
         return {name:result[name] for name in PROFILE_FIELDS}
     def fit(coordinates,short_coordinates,arrays):
+        if 'edm_target' in coordinates:  # a fallback's run-time tolerance, also of the candidate fits
+            short_coordinates={**short_coordinates,'edm_target':coordinates['edm_target']}
         coordinates=condition_shape_scales(coordinates,arrays)
         short_coordinates=condition_shape_scales(short_coordinates,arrays)
         initial_indices=arrays['binned__discrete_indices']

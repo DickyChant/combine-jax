@@ -108,8 +108,7 @@ def test_multidim_cli_dataset_selection():
     assert config['run'] == 'selected' and not config['no_fit_asimov']
     with pytest.raises(ValueError, match='at most one of -t -1'):
         request(parser.parse_args(base+['-t', '-1', '-D', 'toys/toy_asimov']))
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        request(parser.parse_args(base+['-t', '-1']))
+    assert request(parser.parse_args(base+['-t', '-1']))['background_only']
     config = request(parser.parse_args(base+['-t', '-1', '--setParameters', 'r=1']))
     assert config['signal_strength'] == 1. and config['float64']
     assert config['host_memory_limit_gib']==11.

@@ -230,10 +230,13 @@ def main(request_path, preparation_path, output):
             discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
             seed_method=config.get('seed_method', 'direct'),
             fallback_algorithms=config.get('fallback_algorithms', ()),
+            max_iterations=config.get('max_iterations', 10000),
+            all_discrete_combinations=config.get('all_discrete_combinations', False),
             progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         del model
         # Concurrent compilations stay within the RSS limit the controller enforces.
         driver.host_memory_limit_gib = config.get('host_memory_limit_gib', 11.)
+        driver.low_memory = config.get('low_memory', False)
         generation = preparation['generation']
         # Start values of what rows name but the model does not fit (it holds them constant).
         driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),

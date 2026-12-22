@@ -27,7 +27,7 @@ def dataset_kind(name):
 
 def add_multidim_command(commands):
     from .cpu_threads import add_threads_option
-    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+    from .combine_args import (add_backend, add_discrete_policy, add_execution, add_input, add_minimizer, add_pois,
                                add_runtime_definitions, non_native)
     parser = commands.add_parser('multidim', help='MultiDimFit on a generated Asimov (-t -1) or a selected dataset (-D)')
     add_input(parser)
@@ -113,6 +113,7 @@ def add_multidim_command(commands):
                             'parameters), or native-batched (shared shapes, as native '
                             'MINIMIZER_multiMin_maskChannels=2; needs the workspace discreteParams order)')
     add_static_memory_option(extra)
+    add_execution(extra)
     extra.add_argument('--jax-global-restarts', dest='global_restarts', type=int, default=MAX_GLOBAL_RESTARTS,
                        help='Global refits allowed when a grid point, impact lane or interval fit ends more than '
                             '0.01 below the global fit (default %(default)s); each restarts the method from the '
@@ -188,7 +189,7 @@ def grid_counts(args, pois):
 
 def request(args):
     from ..methods.multidim import grid_points
-    from .combine_args import (assigned_value, edm_validation, freeze_patterns, minimizer_request, resolve_input,
+    from .combine_args import (assigned_value, edm_validation, execution_request, freeze_patterns, minimizer_request, resolve_input,
                                resolve_strategy, threads_backend)
     resolve_input(args)
     threads_backend(args)
@@ -222,11 +223,9 @@ def request(args):
     expect_signal = args.expectSignal if args.toys is not None and 'r' in pois else None
     if expect_signal is not None and not math.isfinite(expect_signal):
         raise ValueError('--expectSignal must be finite')
-    if selection is None and not values and args.expectSignal is None:
-        # Combine.cc generates from the background-only ModelConfig when neither --setParameters nor
-        # --expectSignal is given; that model is not implemented here.
-        raise ValueError('Explicit nominal Asimov --setParameters (or --expectSignal) values required: '
-                         'without them Combine generates from the background-only ModelConfig')
+    # Combine.cc generates from the background-only ModelConfig when neither --setParameters nor
+    # --expectSignal is given.
+    background_only = selection is None and not values and args.expectSignal is None
     if (selection is None and expect_signal is None and 'r' in pois and 'r' not in values
             and not args.snapshotName):
         # Combine.cc: a POI r that neither --expectSignal nor a literal r= in --setParameters sets is
@@ -332,6 +331,6 @@ def request(args):
         save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult and args.algo in FIT_RESULT_ALGOS,
         impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
-        seed_method=args.seed_method,
+        seed_method=args.seed_method, background_only=background_only, **execution_request(args),
         progress_every=progress_every(args), progress_path=bool(getattr(args, 'save_fit_path', None)))
     return config if args.backend == 'auto' else device_widths(config)

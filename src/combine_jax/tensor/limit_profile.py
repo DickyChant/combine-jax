@@ -3,7 +3,7 @@ import math
 import time
 
 
-from .profile_compiler import ProfileCompiler, fallback_plan
+from .profile_compiler import ProfileCompiler, fallback_plan, fallback_program, fit_controls
 
 
 class LimitProfiler(ProfileCompiler):
@@ -25,7 +25,8 @@ class LimitProfiler(ProfileCompiler):
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
                  defer_compile=False, progress_every=0, progress_path=False,
                  minimizer_tolerance=.1, discrete_tolerance=.001, edm_validation='estimated',
-                 minimizer='bfgs', seed_batch_size=1, seed_method='direct', fallback_algorithms=()):
+                 minimizer='bfgs', seed_batch_size=1, seed_method='direct', fallback_algorithms=(),
+                 all_discrete_combinations=False):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -146,17 +147,20 @@ class LimitProfiler(ProfileCompiler):
         # built now, so no closure keeps the host model.
         self.curvature_linearization = 'reuse'
         self.fallback_plan = fallback_plan(fallback_algorithms, minimizer_tolerance, edm_validation)
-        self._fallback_variants = {}
+        self._fallback_variants, self._up = {}, {}
 
-        def build(up, tolerance, validation):
+        def build(up, validation):
             variants = {}
             linearizations = ('reuse', 'recompute') if validation != 'estimated' else ('reuse',)
             for linearization in linearizations:
                 options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                    edm_tolerance=.002*tolerance*up,edm_validation=validation,hessian_seed=None,column_batch_size=1,
+                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=validation,hessian_seed=None,column_batch_size=1,
                     curvature_linearization=linearization,progress_every=progress_every,progress_path=progress_path)
                 if self.discrete:
-                    from .discrete_fit import make_discrete_fit_function
+                    if all_discrete_combinations:
+                        from .discrete_combinations import make_all_combinations_fit_function as make_discrete_fit_function
+                    else:
+                        from .discrete_fit import make_discrete_fit_function
                     discrete_fit=make_discrete_fit_function(model,_full_function=function,
                         _channel_function=short_function,discrete_tolerance=discrete_tolerance,**options)
                     def scan(coordinates,arrays,discrete_fit=discrete_fit):
@@ -169,10 +173,13 @@ class LimitProfiler(ProfileCompiler):
         for name, up in [('global', up_global), ('conditional', .5)]:
             if name not in compile_kinds:
                 continue
-            self._pending_compile[name] = (build(up, minimizer_tolerance, edm_validation), self.coordinates[name])
+            self._up[name] = up
+            self.coordinates[name].update(jax.device_put(fit_controls(minimizer_tolerance, up, edm_validation)))
+            self._pending_compile[name] = (build(up, edm_validation), self.coordinates[name])
             # Built now (not compiled), so that no closure keeps the host model.
-            for j, plan in enumerate(self.fallback_plan):
-                self._fallback_variants[name, j] = build(up, plan['tolerance'], plan['edm_validation'])
+            for program in {fallback_program(edm_validation, plan['edm_validation'])
+                            for plan in self.fallback_plan}-{edm_validation}:
+                self._fallback_variants[name, program] = build(up, program)
         if 'unprofiled' in compile_kinds:
             self._pending_compile['unprofiled'] = ({'reuse': jax.jit(function)}, self.warm)
         # Migrad's seed (MnSeedGenerator): the global fit's at its start, the
@@ -209,8 +216,14 @@ class LimitProfiler(ProfileCompiler):
         workers are created, while device buffers and objective metadata remain.
         """
         pending, self._pending_compile = self._pending_compile, {}
-        self.executables.update(self._compile_all({name: self._entry(*value) for name, value in pending.items()},
-                                                  self._compiler_memory_limit_gib))
+        entries = {name: self._entry(*value) for name, value in pending.items()}
+        fits = {name: entry for name, entry in entries.items() if name != 'unprofiled'}
+        if self.low_memory:
+            self._compile_fits(fits)
+            entries = {name: entry for name, entry in entries.items() if name not in fits}
+        else:
+            self._fit_entries = {**(self._fit_entries or {}), **fits}
+        self.executables.update(self._compile_all(entries, self._compiler_memory_limit_gib))
 
     def _entry(self, variants, coordinates):
         def retry():
@@ -235,18 +248,18 @@ class LimitProfiler(ProfileCompiler):
     def _execute(self, name, coordinates, kind, mu):
         """Run the ``name`` fit, then its fallbacks while it fails; accept the converged result."""
         jax = self._jax
-        result = jax.block_until_ready(self.executables[name](coordinates, self.arrays))
+        result = jax.block_until_ready(self._fit_executable(name)(coordinates, self.arrays))
         summary = self._record(result, kind, mu)
         failed = []
-        for j, plan in enumerate(self.fallback_plan):
+        for plan in self.fallback_plan:
             if summary['status'] == 0:
                 break
             failed.append(summary)
-            key = f'{name}_fallback{j}'
-            if key not in self.executables:
-                self.executables.update(self._compile_all(
-                    {key: self._entry(self._fallback_variants[name, j], self.coordinates[name])},
-                    self._compiler_memory_limit_gib))
+            # The fit's own executable at the fallback's tolerance, unless its strategy needs another.
+            program = fallback_program(self.edm_validation, plan['edm_validation'])
+            key = name if program == self.edm_validation else f'{name}_fallback_{program}'
+            if key not in (self._fit_entries or {}):
+                self._compile_fits({key: self._entry(self._fallback_variants[name, program], self.coordinates[name])})
             # Combine continues the failed minimization from where it stopped, RooMultiPdf
             # indices included, with the fallback's tolerance and strategy.
             reference = result['values']
@@ -261,7 +274,8 @@ class LimitProfiler(ProfileCompiler):
                 restart = {**c, 'reference': reference,
                            'lower': (c['physical_lower']-reference[:, free])/c['scale'],
                            'upper': (c['physical_upper']-reference[:, free])/c['scale']}
-            result = jax.block_until_ready(self.executables[key](restart, arrays))
+            restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up[name], plan['edm_validation'])))
+            result = jax.block_until_ready(self._fit_executable(key)(restart, arrays))
             summary = self._record(result, kind, mu, fallback=plan)
         if summary['status'] != 0:
             raise RuntimeError(f'{kind} fit failed at {self.poi}={mu}: {summary}')

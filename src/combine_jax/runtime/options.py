@@ -76,7 +76,7 @@ def ranges(text):
 def add_limits_command(commands):
     from pathlib import Path
     from .cpu_threads import add_threads_option
-    from .combine_args import (add_backend, add_discrete_policy, add_input, add_minimizer, add_pois,
+    from .combine_args import (add_backend, add_discrete_policy, add_execution, add_input, add_minimizer, add_pois,
                                add_runtime_definitions, non_native)
     parser = commands.add_parser('limits', help='AsymptoticLimits (expected only), as combine -M AsymptoticLimits')
     add_input(parser)
@@ -111,6 +111,7 @@ def add_limits_command(commands):
     extra = non_native(parser)
     add_host_memory_option(extra)
     add_static_memory_option(extra)
+    add_execution(extra)
     add_threads_option(extra)
     extra.add_argument('--jax-channel-card', dest='datacard', type=Path,
                        help='Datacard used only to cross-check the workspace channel set')
@@ -135,7 +136,7 @@ def add_limits_command(commands):
 
 
 def request(args):
-    from .combine_args import (edm_validation, freeze_patterns, minimizer_request, resolve_input,
+    from .combine_args import (edm_validation, execution_request, freeze_patterns, minimizer_request, resolve_input,
                                resolve_strategy, split_runtime_definitions, threads_backend)
     resolve_input(args)
     threads_backend(args)
@@ -176,5 +177,5 @@ def request(args):
         template_convention='v10_density', float64=True, static_guard_gib=args.static_memory_limit_gib,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         seed=args.seed, confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
-        r_rel_accuracy=args.rRelAcc, progress_every=progress_every(args),
+        r_rel_accuracy=args.rRelAcc, **execution_request(args), progress_every=progress_every(args),
         progress_path=bool(getattr(args, 'save_fit_path', None)))

@@ -109,8 +109,7 @@ def test_minimizer_tolerance_reaches_the_request(name):
     ('limits', '--cminDefaultMinimizerTolerance 0', '--cminDefaultMinimizerTolerance'),
     ('grid', '--cminDefaultMinimizerTolerance nan', '--cminDefaultMinimizerTolerance'),
     ('singles', '--cminDiscreteMinTol -1', '--cminDiscreteMinTol'),
-    ('limits', '--cminRunAllDiscreteCombinations', '--cminRunAllDiscreteCombinations'),
-    ('impact', '--cminRunAllDiscreteCombinations', '--cminRunAllDiscreteCombinations'),
+    ('limits', '--jax-max-iterations 0', '--jax-max-iterations'),
     ('impact', '--cminFallbackAlgo Minuit2', '--cminFallbackAlgo'),
     ('limits', '--cminFallbackAlgo Minuit2,Fumili,0', '--cminFallbackAlgo'),
     ('grid', '--cminFallbackAlgo Minuit2,0:x', '--cminFallbackAlgo'),
@@ -453,9 +452,12 @@ def test_save_specified_and_expect_signal_options():
     assert both['expect_signal'] == 1. and both['signal_strength'] == 1.
     unset_r = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs kl,r')+'--setParameters kl=2')
     assert unset_r['expect_signal'] == 0. and unset_r['signal_strength'] == 2.
-    # Neither: Combine generates from the background-only ModelConfig, not implemented here.
-    with pytest.raises(ValueError, match='Explicit nominal'):
-        parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl')
+    # Neither: Combine generates from the background-only ModelConfig, with r at --expectSignal's default 0.
+    background = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl')
+    assert background['background_only'] and background['signal_strength'] is None
+    background = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r')
+    assert background['background_only'] and background['expect_signal'] == 0.
+    assert not other['background_only'] and not both['background_only'] and not selected['background_only']
     # --expectSignal alone also selects the full model, though without a POI r it sets nothing.
     alone = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
     assert alone['expect_signal'] is None and alone['signal_strength'] is None
@@ -464,3 +466,15 @@ def test_save_specified_and_expect_signal_options():
     assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.
     limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind --expectSignal 1')
     assert limits['expect_signal'] is None
+
+
+@pytest.mark.parametrize('name', ['limits', 'singles'])
+def test_execution_options_reach_the_request(name, tmp_path):
+    base = COMMANDS[name]+' -t -1 --setParameters r=1 --redefineSignalPOIs r '
+    config = parse(base)
+    assert (config['cache_dir'], config['low_memory'], config['max_iterations'],
+            config['all_discrete_combinations']) == (None, False, 10000, False)
+    config = parse(base+f'--jax-cache-dir {tmp_path} --jax-low-memory --jax-max-iterations 500 '
+                   '--cminRunAllDiscreteCombinations')
+    assert (config['cache_dir'], config['low_memory'], config['max_iterations'],
+            config['all_discrete_combinations']) == (str(tmp_path), True, 500, True)

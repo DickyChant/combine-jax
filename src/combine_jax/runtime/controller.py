@@ -276,6 +276,11 @@ def run_limits(args, *, method='AsymptoticLimits'):
             print('Backend auto:',config['backend'],flush=True)
         # The compiler guard is checked against the RSS guard once the backend is known.
         check_cpu_memory_guards(config)
+        if config.get('cache_dir'):
+            # Every compilation, also the short ones: the many small programs add up to seconds.
+            Path(config['cache_dir']).mkdir(parents=True,exist_ok=True)
+            environment.update(JAX_COMPILATION_CACHE_DIR=config['cache_dir'],JAX_ENABLE_COMPILATION_CACHE='true',
+                JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS='0',JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES='-1')
         # cuda stays the default platform; progress records need the host CPU platform too.
         environment['JAX_PLATFORMS'] = 'cuda,cpu' if config['backend']=='gpu' else 'cpu'
         if config['backend'] == 'cpu' and config.get('cpu_threads') is not None:
