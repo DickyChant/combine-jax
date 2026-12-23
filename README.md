@@ -336,7 +336,8 @@ likelihood's constant parameters, frozen parameters and fixed POIs with their st
 and the RooMultiPdf indices at the chosen values; the nuisances fitted without their ranges
 (`optimizeBounds`) have none, as in Combine's. The initial values are the fitted ones and the
 minimum NLL is 0, as in Combine's, whose Hesse step reruns Migrad at the best fit and offsets
-the NLL there. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
+the NLL there. A parameter's error in a finite range is Minuit's, through its sine coordinate (0.9896 for a
+unit Gaussian constraint in [-4, 4]); the covariance matrix keeps the untransformed one. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
 `err68` range: with `--saveFitResult` Combine's initial fit runs Minos, or the `--robustFit`
 search, on them (MultiDimFit.cc:201-203), so `--algo none` computes the POIs' intervals as
 `singles` does and writes only the best-fit row. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives

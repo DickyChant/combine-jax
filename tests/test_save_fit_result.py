@@ -138,7 +138,9 @@ def assert_as_combine(ours, reference, tolerance=5e-3):
     assert np.max(np.abs(ours['covariance'][np.ix_(order, order)]-reference['covariance'])/scale) < tolerance
     np.testing.assert_allclose(ours['correlation'][np.ix_(order, order)], reference['correlation'], atol=tolerance)
     np.testing.assert_allclose(ours['global_correlations'][order], reference['global_correlations'], atol=tolerance)
-    np.testing.assert_allclose(ours['errors'], np.sqrt(np.diag(ours['covariance'])), rtol=1e-12)
+    # Errors in a finite range are Minuit's, below the covariance's (native_fit_result.reported_errors).
+    assert np.all(ours['errors'] <= np.sqrt(np.diag(ours['covariance']))*(1+1e-12))
+    np.testing.assert_allclose(ours['errors'][order], reference['errors'], rtol=2*tolerance)
     # The POI's interval, from Minos or the robust search, on the final values only: range err68 within
     # 0.01 of its error; the asymmetric errors, taken from each fit's own best fit, within 0.02 as the values.
     assert set(ours['err68']) == set(ours['asymmetric']) == set(reference['err68']) == set(reference['asymmetric'])
@@ -399,6 +401,13 @@ def test_controller_writes_fit_mdf_beside_the_output(tmp_path, monkeypatch):
     target = output.parent/'multidimfit.hesse.root'
     assert receipt['saved_fit_result']['file'] == str(target) and target.read_bytes() == b'stand-in'
     assert receipt['saved_fit_result']['sha256'] == digest(target) and output.exists()
+
+
+def test_errors_in_a_range_are_minuits():
+    from combine_jax.runtime.native_fit_result import reported_errors
+    inf = np.inf
+    errors = reported_errors([0., 0., 5., 4.], [1., 1., 2., .5], [-4., -inf, -inf, -4.], [4., inf, inf, 4.])
+    np.testing.assert_allclose(errors, [4*np.sin(.25), 1., 2., .5], rtol=1e-12)
 
 
 def test_the_native_script_finds_the_shared_value_check(tmp_path):

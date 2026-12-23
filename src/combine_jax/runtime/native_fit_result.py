@@ -21,6 +21,21 @@ else:  # Run by the native stack's Python, beside native_library.py and native_s
 NAME = 'fit_mdf'
 
 
+def reported_errors(values, sigmas, lower, upper):
+    """The errors Minuit reports (``tensor/reported_errors.py``, loaded by path: this script runs without
+    the package): in a finite range, half the change of the parameter over +-sigma of Minuit's internal
+    sine coordinate, so 0.9896 for a unit Gaussian in [-4, 4]. At a range's edge, the covariance's."""
+    import importlib.util
+    import numpy as np
+    path = Path(__file__).resolve().parents[1]/'tensor'/'reported_errors.py'
+    spec = importlib.util.spec_from_file_location('combine_jax_reported_errors', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    errors, status = module.minuit_reported_errors(*(np.asarray(a, dtype=np.float64)
+                                                     for a in (values, sigmas, lower, upper)))
+    return np.where((status == 0) & (np.asarray(sigmas) > 0), errors, sigmas)
+
+
 def fit_result(R, generation, summary, matrices, output):
     import numpy as np
     if digest(generation['workspace']) != generation['workspace_sha256']:
@@ -53,15 +68,20 @@ def fit_result(R, generation, summary, matrices, output):
         return copy
     try:
         ws = source.Get('w')
-        floating, constant = R.RooArgList(), R.RooArgList()
+        floating, constant, finals = R.RooArgList(), R.RooArgList(), []
         for name, value, error in zip(names, values, np.sqrt(np.diag(covariance))):
             variable = ws.var(name)
             if not variable:
                 raise ValueError('Fitted parameter is not a workspace variable: '+name)
             final = clone(variable, name, value)
             final.setConstant(False)
-            final.setError(float(error))
             floating.add(final)
+            finals.append((final, float(error)))
+        lower, upper = ([(b if b is not None else edge) for b in bounds] for edge, bounds in (
+            (-np.inf, [f.getMin() if f.hasMin() else None for f, _ in finals]),
+            (np.inf, [f.getMax() if f.hasMax() else None for f, _ in finals])))
+        for (final, _), error in zip(finals, reported_errors(values, [e for _, e in finals], lower, upper)):
+            final.setError(float(error))
         for name, value in zip(matrices['constant_names'], matrices['constant_values']):
             variable = ws.var(str(name))
             if variable:
