@@ -399,6 +399,55 @@ def minos_error_level(R, pdf):
     return .5*R.Math.chisquared_quantile_c(1-.68, 1)
 
 
+def toy_state(R, ws, mc, handle, frequentist, generated):
+    """Combine's state at the start of toy 1's fit: the 'clean' snapshot, with the toy's global observables.
+
+    With --toysFrequentist the toys come from a fit to data (or, with --bypassFrequentistFit, from the values
+    at hand), and every toy fit starts from its nuisance parameters. ``generated`` files (written by the
+    toys stage) hold that state as snapshot 'clean' of their workspace w. As in Combine, a --toysFile brings
+    the global observables only.
+    """
+    if not frequentist:
+        return
+    snapshot = handle.Get('toys/toy_1_snapshot')
+    if not snapshot:
+        raise ValueError('Snapshot of global observables toy_1_snapshot not found in '+handle.GetName())
+    observed = {v.GetName(): float(v.getVal()) for v in snapshot}
+    if generated:
+        source = handle.Get('w')
+        if not source or not source.loadSnapshot('clean'):
+            raise RuntimeError('The generated toy file has no clean snapshot')
+        for variable in source.allVars():
+            target = ws.var(variable.GetName())
+            if target and not target.isConstant() and variable.GetName() not in observed:
+                target.setVal(variable.getVal())
+        for category in source.allCats():
+            target = ws.cat(category.GetName())
+            if target and not mc.GetObservables().find(category.GetName()):
+                target.setIndex(category.getIndex())
+    for name, value in observed.items():
+        ws.var(name).setVal(value)
+
+
+def tracked_parameters(ws, text):
+    """--trackParameters as Combine.cc: names, or rgx{regex} over the workspace's RooRealVars; name -> value."""
+    result = {}
+    for pattern in filter(None, freeze_tokens(text)):
+        expression = regex(pattern)
+        names = ([v.GetName() for v in ws.allVars() if expression.fullmatch(v.GetName())] if expression else [pattern])
+        for name in names:
+            variable = ws.var(name)
+            if not variable:
+                raise ValueError('--trackParameters: no RooRealVar '+name)
+            result[name] = float(variable.getVal())
+    return result
+
+
+def freeze_tokens(text):
+    """Split a comma-separated list whose rgx{...} entries may contain commas."""
+    return re.findall(r'rgx\{[^}]*\}|[^,]+', text or '')
+
+
 def generate(request_path, directory):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -441,9 +490,18 @@ def generate(request_path, directory):
         raise ValueError('Unknown POI '+config['poi'])
     current_pois = [p.GetName() for p in mc.GetParametersOfInterest()]
     first_poi = current_pois[0] if current_pois else requested_pois[0]
+    goodness = config.get('goodness_of_fit')
+    if config.get('workspace_pois') and current_pois:
+        # GoodnessOfFit without --redefineSignalPOIs: every POI of the workspace floats (Combine.cc:625-628).
+        requested_pois = current_pois
+        poi = ws.var(first_poi)
+        for name in current_pois:
+            ws.var(name).setConstant(False)
     # As --redefineSignalPOIs in Combine: the requested POIs replace the workspace's; the other
     # former POIs stay ordinary parameters (frozen if --freezeParameters names them).
-    if multidim or (config['poi'] in current_pois and len(current_pois) > 1):
+    if config.get('workspace_pois') and current_pois:
+        pass
+    elif multidim or (config['poi'] in current_pois and len(current_pois) > 1):
         new_pois = R.RooArgSet()
         for poi_name in requested_pois:
             variable = ws.var(poi_name)
@@ -482,18 +540,25 @@ def generate(request_path, directory):
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    frozen = freeze_parameters(ws, config, nuisances, requested_pois)
+    # GoodnessOfFit has no scan: a frozen POI is just a constant there, as in Combine.
+    frozen = freeze_parameters(ws, config, nuisances, [] if goodness else requested_pois)
     if multidim and config.get('expect_signal') is not None:
         apply_expect_signal(ws, config['expect_signal'])
+    toys = config.get('toys_file')
+    if toys:
+        toys_handle = R.TFile.Open(toys, 'READ')
+        if not toys_handle or toys_handle.IsZombie():
+            raise OSError(toys)
+        toy_state(R, ws, mc, toys_handle, config.get('toys_frequentist'), config.get('toys_generated'))
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
-    poi.setConstant(False)
+    poi.setConstant(poi.GetName() in frozen)
     if not multidim:
         poi.setMin(0.)
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
-    if multidim:
+    if multidim and not goodness:
         likelihood_parameters(mc, config.get('scan_pois') or requested_pois[:1])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
     # --X-rtd of both methods; AsymptoticLimits' native stage builds no NLL, so they change nothing there.
@@ -532,7 +597,7 @@ def generate(request_path, directory):
         name = config['dataset']['name']
         data = ws.data(name)
         if not data:
-            data = handle.Get(name)
+            data = (toys_handle if toys else handle).Get(name)
             if not data or not data.InheritsFrom('RooAbsData'):
                 raise ValueError('Dataset not found in the workspace or the input file: '+name)
             name = 'combine_jax_selected_data'
@@ -563,11 +628,14 @@ def generate(request_path, directory):
         data.convertToTreeStore()
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
-    poi.setVal(signal_strength); poi.setConstant(False)
-    fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
+    poi.setVal(signal_strength); poi.setConstant(poi.GetName() in frozen)
+    if config.get('gof_fixed_poi') is not None:
+        poi.setVal(config['gof_fixed_poi'])  # after the generation, which has its own signal strength
+    fixed_pois = fix_pois(ws, [poi.GetName()] if config.get('gof_fixed_poi') is not None
+                          else config.get('fixed_pois', []))
     saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
                                                    requested_pois)
-    nll0 = None
+    nll0 = toy_nll0 = None
     removed_bounds = {}
     if multidim:
         # FitterAlgoBase applies OPTIMIZE_BOUNDS (default 1) before constructing its NLL.
@@ -591,6 +659,16 @@ def generate(request_path, directory):
         nll0 = float(R.combine_jax_initial_nll(mc, data))
         if not math.isfinite(nll0):
             raise RuntimeError('Nonfinite native initial offset NLL')
+        toy_nll0 = [nll0]
+        for i in range(2, config['toys']+1 if toys else 2):
+            for v in toys_handle.Get(f'toys/toy_{i}_snapshot') if config.get('toys_frequentist') else ():
+                ws.var(v.GetName()).setVal(v.getVal())
+            toy_nll0.append(float(R.combine_jax_initial_nll(mc, toys_handle.Get(f'toys/toy_{i}'))))
+            if not math.isfinite(toy_nll0[-1]):
+                raise RuntimeError(f'Nonfinite native initial NLL of toy {i}')
+        if toys and config.get('toys_frequentist'):
+            for v in toys_handle.Get('toys/toy_1_snapshot'):
+                ws.var(v.GetName()).setVal(v.getVal())
         for variable_name, bounds in removed_bounds.items():
             variable = ws.var(variable_name)
             if math.isfinite(bounds[0]): variable.setMin(bounds[0])
@@ -615,7 +693,9 @@ def generate(request_path, directory):
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
         signal_strength=signal_strength, generation_model=generation_model, mode='prefit', frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
         saved_nuisances=saved_nuisances, saved_indices=saved_indices,
-        native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
+        tracked_parameters=tracked_parameters(ws, config.get('track_parameters')),
+        native_initial_offset_nll=nll0, toy_initial_offset_nll=toy_nll0 if toys else None,
+        start_nuisances={n: float(ws.var(n).getVal()) for n in nuisances if ws.var(n)}, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=minos_error_level(R, mc.GetPdf()),
         root_version=R.gROOT.GetVersion(), combine_version=version,
         version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')

@@ -262,6 +262,40 @@ def seed_scale(driver, point, arrays):
     return scale
 
 
+def common_scale(driver, point, arrays):
+    """Migrad's seed scales at ``point`` for the parameters outside every RooMultiPdf, the full vector.
+
+    A discrete search (``discrete_fit``) keeps the scales of the alternatives' own shape parameters
+    (``condition_shape_scales``); every other parameter takes 1/sqrt(g2), as Migrad starts, instead of its
+    stored error or a tenth of its value. A weakly constrained parameter has a small gradient: on a scale
+    far below its uncertainty the estimated EDM then passes at the start (strategy 0), with the NLL still
+    above the minimum. Taken once per dataset, at the global fit's start (2 NLL evaluations a parameter).
+    """
+    import jax
+    import numpy as np
+    if driver.common_seed is not None:
+        return driver.common_seed
+    from .multidim_profile import make_seed_scale
+    free = np.asarray(jax.device_get(driver._seed_free))
+    free = free[~np.asarray(driver.union)[free]]
+    if not len(free):
+        driver.common_seed = driver._seed_inputs[3]
+        return driver.common_seed
+    while 'seed_common' not in driver.executables:
+        evaluate = make_seed_scale(driver._function, free, batch_size=driver.seed_batch_size)
+        function = jax.jit(lambda q, arrays: evaluate(q[1].at[0].set(q[0]), arrays))
+        try:
+            driver.executables['seed_common'] = driver._compile(function, ((point, driver._seed_inputs), arrays),
+                                                                'seed_common', driver._compiler_memory_limit_gib)
+        except MemoryError:
+            if not halve_seed_batch(driver):
+                raise
+    start = time.perf_counter()
+    driver.common_seed = jax.block_until_ready(driver.executables['seed_common']((point, driver._seed_inputs), arrays))
+    driver.timings['seed_seconds'] = driver.timings.get('seed_seconds', 0.)+time.perf_counter()-start
+    return driver.common_seed
+
+
 def _direct(driver, reason):
     n = len(driver._seed_free)
     driver.seed_report.update(method='direct', reason=reason, evaluations_per_seed=2*n+1, free_parameters=n)

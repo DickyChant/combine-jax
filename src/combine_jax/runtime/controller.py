@@ -207,15 +207,71 @@ def resolve_backend(config, backend):
     return config
 
 
+def out_of_memory(error, log):
+    """Whether the fit stage stopped on host memory: its RSS limit, or XLA out of memory maps
+    (vm.max_map_count, which JAX before 0.12 reaches with several large executables loaded)."""
+    if isinstance(error, MemoryError):
+        return True
+    text = log.read_text(errors='replace')[-200000:] if log.exists() else ''
+    return any(message in text for message in ('Host RSS guard exceeded', 'Unable to allocate section memory', 'Failed to materialize symbols',
+                                               'LLVM compilation error: Cannot allocate memory'))
+
+
 def select_runtime(args):
     """--runtime or DHI_COMBINE_JAX names a CMSSW runtime; without either, pip mode."""
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
     return CmsswRuntime(Path(prefix).resolve()) if prefix else PipRuntime()
 
 
+def run_generate_only(argv):
+    """-M GenerateOnly: native Combine's own generation, with the arguments as they are.
+
+    combine-jax reads its toys with --toysFile, or with -D toys/toy_asimov from the file."""
+    import argparse
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--runtime', type=Path)
+    options, rest = parser.parse_known_args(argv)
+    launcher = select_runtime(options)
+    command, environment = launcher.native(launcher.native_script('native_combine.py', str(Path.cwd()),
+                                                                  '-M', 'GenerateOnly', *rest), dict(os.environ))
+    code = subprocess.run(command, env=environment).returncode
+    if code:
+        raise SystemExit(code)
+
+
+def toy_command(args, config, workspace):
+    """The native Combine call that generates -t N's toys: the generation options of this command line."""
+    command = ['-M', 'GenerateOnly', str(workspace), '-t', str(config['toys']), '-s', str(args.seed), '-n', args.name,
+               '-m', repr(float(args.mass)), '--saveToys']
+    for option, value in (('--redefineSignalPOIs', args.poi if args.poi_given else ''), ('--setParameters', args.setParameters),
+                          ('--setParameterRanges', args.setParameterRanges), ('--freezeParameters', args.freezeParameters),
+                          ('--freezeNuisanceGroups', args.freezeNuisanceGroups), ('--freezeWithAttributes', args.freezeWithAttributes),
+                          ('--snapshotName', args.snapshotName), ('-D', args.dataset)):
+        if value:
+            command += [option, value]
+    if args.expectSignal is not None:
+        command += ['--expectSignal', repr(args.expectSignal)]
+    for option in ('toysFrequentist', 'bypassFrequentistFit', 'toysNoSystematics'):
+        command += ['--'+option]*getattr(args, option)
+    if args.toysFrequentist:
+        # The state every toy fit starts from: snapshot 'clean' of the saved workspace (native_asimov.toy_state).
+        command.append('--saveWorkspace')
+        # The minimizer of the fit to data.
+        command += ['--cminDefaultMinimizerStrategy', str(args.cminDefaultMinimizerStrategy),
+                    '--cminDefaultMinimizerTolerance', repr(args.cminDefaultMinimizerTolerance)]
+        for algorithm in args.cminFallbackAlgo:
+            command += ['--cminFallbackAlgo', algorithm]
+    for definition in args.runtime_definitions:
+        command += ['--X-rtd', definition]
+    return command
+
+
 def run_limits(args, *, method='AsymptoticLimits'):
     started = time.perf_counter()
-    multidim = method == 'MultiDimFit'
+    goodness = method == 'GoodnessOfFit'
+    # GoodnessOfFit runs MultiDimFit's stages: a global fit per dataset, against the saturated likelihood.
+    multidim = goodness or method == 'MultiDimFit'
+    args.poi_given = bool(getattr(args, 'poi', None))
     if multidim:
         from .multidim_options import request as multidim_request
         config = multidim_request(args)
@@ -235,8 +291,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     runtime = launcher.record
     config.update(native_version=runtime['native_version'],
                   native_library_sha256=runtime['native_library_sha256'], native_mode=launcher.mode)
-    # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
-    seed_name = f'{args.seed}.' if args.seed != 123456 else ''
+    # Combine adds the seed to the file name for toys and for a non-default seed (-t -1 is not a toy run).
+    seed_name = f'{args.seed}.' if args.seed != 123456 or (config.get('toys') or 0) > 0 else ''
     output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
     # As Combine, a rerun replaces the output (written to a temporary file, then renamed) and its sidecar.
     sidecar = output.with_suffix('.json')
@@ -302,13 +358,24 @@ def run_limits(args, *, method='AsymptoticLimits'):
                                    'The lines above probably contain more information about the error.') from error
             config['workspace'] = str(converted)
             save_json(config_path,config)
+        if config.get('toys_generated'):
+            run('native_toys',*launcher.native(launcher.native_script('native_combine.py',str(workdir),
+                *toy_command(args,config,config['workspace'])),environment))
+            generated = sorted(workdir.glob(f'higgsCombine{args.name}.GenerateOnly.*.root'))
+            if len(generated) != 1:
+                raise RuntimeError('Native Combine wrote no toy file; see '+str(workdir/'native_toys.log'))
+            config['toys_file'] = str(generated[0])
+            save_json(config_path,config)
         native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
         run(native_stage,*launcher.native(launcher.native_script('native_asimov.py',
             str(config_path),str(workdir/'native')),environment))
         run('import',*launcher.importer([str(config_path),str(workdir/'native/generation.json'),
             str(workdir/'import')],environment))
         fit_environment, follow = environment, None
-        if config.get('progress_every'):
+        if config.get('cache_dir') and config.get('progress_path'):
+            print('--save-fit-path: the fits call back to the host at each update, and JAX does not keep such '
+                  'programs in --jax-cache-dir; they are compiled again in every run', flush=True)
+        if config.get('progress_every') or config.get('progress_fits'):
             from .progress_follow import ProgressFollower
             fit_environment = dict(environment, COMBINE_JAX_PROGRESS=str(workdir/'progress.jsonl'))
             recorder = None
@@ -317,11 +384,24 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 recorder = FitPath()
             follow = ProgressFollower(workdir/'progress.jsonl', show=bool(args.show_progress), recorder=recorder,
                 lanes=args.show_progress == 'lanes',
-                total=1+len(config['points']) if config.get('algo') in ('none', 'grid') else None)
-        try:
+                total=(1+len(config['points']))*max(config.get('toys') or 1, 1)
+                if config.get('algo') in ('none', 'grid') else None)
+        def run_fit(env):
             run('fit',*launcher.jax(['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',
-                str(config_path),str(workdir/'import/preparation.json'),str(workdir/'fit.json')],fit_environment),
+                str(config_path),str(workdir/'import/preparation.json'),str(workdir/'fit.json')],env),
                 on_poll=follow.poll if follow else None)
+        try:
+            try:
+                run_fit(fit_environment)
+            except (RuntimeError, MemoryError) as error:
+                if config.get('low_memory') or not out_of_memory(error,workdir/'fit.log'):
+                    raise
+                print('The fit stage ran out of memory or memory maps while compiling; running it again with '
+                      '--jax-low-memory',flush=True)
+                report['low_memory_retry'] = repr(error)[:1000]
+                (workdir/'fit.log').rename(workdir/'fit_first_attempt.log')
+                report['stages']['fit_first_attempt'] = report['stages'].pop('fit',None)
+                run_fit(dict(fit_environment,COMBINE_JAX_LOW_MEMORY='1'))
         finally:
             if follow:
                 follow.close()
@@ -364,7 +444,11 @@ def run_limits(args, *, method='AsymptoticLimits'):
             report['output_files'] = output_files
             checksum = None
         else:
-            if multidim:
+            if goodness:
+                from ..methods.multidim_output import write_test_statistic_tree
+                def writer(path,rows,*,toy,**fields):
+                    write_test_statistic_tree(path,rows,**fields)
+            elif multidim:
                 from ..methods.multidim_output import write_multidim_tree as writer
             else:
                 from ..methods.root_output import write_limit_tree as writer
@@ -393,9 +477,14 @@ def run_limits(args, *, method='AsymptoticLimits'):
             report['saved_fit_result'] = dict(json.loads((workdir/'fit_result.json').read_text()),file=str(target))
             shutil.move(staged,target)
             report['saved_fit_result']['sha256'] = sha(target)
+        if config.get('save_toys'):
+            # Combine's name for them, beside the output.
+            toys_target = output.parent/Path(config['toys_file']).name
+            shutil.copyfile(config['toys_file'],toys_target)
+            report['saved_toys'] = dict(path=str(toys_target),sha256=sha(toys_target))
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('backend_probe','device_check','text2workspace',native_stage,'import')
+                for n in ('backend_probe','device_check','text2workspace','native_toys',native_stage,'import')
                 if n in report['stages']),
             receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
                          dataset=config.get('dataset'),root_sha256=checksum,
@@ -403,7 +492,13 @@ def run_limits(args, *, method='AsymptoticLimits'):
         if not multidim:
             print('Expected quantiles:',[(r['quantile'],r['limit'],r['status']) for r in fit['rows']],flush=True)
         else:
-            print('MultiDimFit complete:',config['algo'],flush=True)
+            failed = [t['toy'] for t in fit.get('toys') or () if t['status'] != 'complete']
+            if failed:
+                print(f'{len(failed)} of {config["toys"]} toy fits failed and have no entry:',failed,flush=True)
+            if goodness:
+                for row in fit['rows'][:5]:
+                    print('Test statistic, iToy',str(row['toy'])+':',row['limit'],flush=True)
+            print(method+' complete:',config['goodness_of_fit'] or config['algo'],flush=True)
             if 'saved_workspace' in report:
                 saved = report['saved_workspace']
                 print('Saved workspace w with snapshot',saved['snapshot']+'; start Combine from it with:',

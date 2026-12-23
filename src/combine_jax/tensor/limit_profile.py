@@ -148,6 +148,8 @@ class LimitProfiler(ProfileCompiler):
         self.curvature_linearization = 'reuse'
         self.fallback_plan = fallback_plan(fallback_algorithms, minimizer_tolerance, edm_validation)
         self._fallback_variants, self._up = {}, {}
+        self._fit_options = dict(progress_every=progress_every, max_iterations=max_iterations,
+                                 edm_tolerance=.002*minimizer_tolerance*.5)
 
         def build(up, validation):
             variants = {}
@@ -187,8 +189,11 @@ class LimitProfiler(ProfileCompiler):
         self.global_seed_scale = self.seed_scale = self._seed_point = None
         self.seed_method, self.seed_report = seed_method, {}
         self._seed_terms = self._seed_plan = None
-        if self.migrad:
-            if seed_method == 'compressed':
+        self.common_seed = None  # a discrete search's scales (``seed.common_scale``)
+        self.union = (np.asarray(model.arrays['discrete_profile__parameter_union']).copy() if self.discrete
+                      else np.zeros(len(names), dtype=bool))
+        if self.migrad or self.discrete:
+            if self.migrad and seed_method == 'compressed':
                 from .model import make_model_terms, LIKELIHOOD_KINDS
                 if model.metadata.get('kind') in LIKELIHOOD_KINDS:
                     self._seed_terms = make_model_terms(model, binned_gradient='structural_sequential')
@@ -245,6 +250,18 @@ class LimitProfiler(ProfileCompiler):
             self.seed_scale, self._seed_point = self._seed(anchor), anchor
         return self.seed_scale
 
+    def _start(self, c, reference):
+        """BFGS coordinates around ``reference``; with RooMultiPdf indices on Migrad's seed scales for the
+        parameters common to every choice (``seed.common_scale``)."""
+        if self.discrete:
+            from .multidim_profile import seeded
+            from .seed import common_scale
+            return seeded(c, reference, common_scale(self, reference[0], self.arrays))
+        free = c['free_indices'][0]
+        return {**c, 'reference': reference,
+                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
+                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+
     def _execute(self, name, coordinates, kind, mu):
         """Run the ``name`` fit, then its fallbacks while it fails; accept the converged result."""
         jax = self._jax
@@ -270,10 +287,7 @@ class LimitProfiler(ProfileCompiler):
                 from .multidim_profile import seeded
                 restart = seeded(c, reference, self._seed(reference[0]))
             else:
-                free = c['free_indices'][0]
-                restart = {**c, 'reference': reference,
-                           'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-                           'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+                restart = self._start(c, reference)
             restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up[name], plan['edm_validation'])))
             result = jax.block_until_ready(self._fit_executable(key)(restart, arrays))
             summary = self._record(result, kind, mu, fallback=plan)
@@ -312,6 +326,8 @@ class LimitProfiler(ProfileCompiler):
         if 'edm_close_to_limit' in result:
             summary['edm_close_to_limit'] = bool(jax.device_get(result['edm_close_to_limit'][0]))
         self.records.append(summary)
+        from .progress import fit_finished
+        fit_finished(summary, self._fit_options)
         if self.fit_progress is not None:
             self.fit_progress(dict(summary))
         return summary
@@ -338,11 +354,8 @@ class LimitProfiler(ProfileCompiler):
             from .multidim_profile import seeded
             self.global_seed_scale = self._seed(reference[0])
             c = seeded(c, reference, self.global_seed_scale)
-        elif initial is not None:
-            free = c['free_indices'][0]
-            c = {**c, 'reference': reference,
-                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+        else:
+            c = self._start(c, reference)
         from .progress import task
         with task('global fit'):
             return self._execute('global', c, 'global', None)
@@ -384,9 +397,7 @@ class LimitProfiler(ProfileCompiler):
             from .multidim_profile import seeded
             dynamic = seeded(c, reference, self._conditional_seed(reference))
         else:
-            dynamic = {**c, 'reference': reference,
-                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+            dynamic = self._start(c, reference)
         from .progress import task
         name = f'{self.poi}={float(mu):g}'+(' (restart from global)' if kind != 'conditional' else '')
         with task(name):

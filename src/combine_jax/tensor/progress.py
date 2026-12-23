@@ -64,6 +64,21 @@ def deliver(record):
     (_sinks[-1] if _sinks else _write_file)(record)
 
 
+def fit_finished(record, options):
+    """One record per finished fit, sent by the host when the fits themselves send none.
+
+    JAX does not write a program that calls back to the host to its persistent compilation cache, so
+    with --jax-cache-dir the fits carry no callback and --show-progress reports each fit as it ends.
+    """
+    if options.get('progress_every') or not (_sinks or os.environ.get('COMBINE_JAX_PROGRESS')):
+        return
+    edm = record.get('corrected_estimated_edm')
+    deliver(dict(iteration=record['iteration'], value=record['value'], edm=float('nan') if edm is None else edm,
+                 max_gradient=float('nan'), tolerance=options['edm_tolerance'], edm_criterion=True, repairs=0,
+                 active=False, validating=False, budget=options['max_iterations'], final=True,
+                 status=record['status']))
+
+
 def _make_emit():
     import jax
     import jax.numpy as jnp

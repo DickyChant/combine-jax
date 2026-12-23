@@ -11,8 +11,22 @@ DELTA68 = .5*float(chdtri(1, .32))
 BELOW_GLOBAL_TOLERANCE = .01
 
 
+def below_global_allowance(driver, record):
+    """How far below the global fit a conditional fit may end before the global fit restarts from it.
+
+    At other RooMultiPdf choices the global fit is in a local minimum of the short-combination
+    search, which moves one index at a time and stops once a pass gains less than
+    --cminDiscreteMinTol: any larger difference counts. At the same choices, BELOW_GLOBAL_TOLERANCE.
+    """
+    chosen = record.get('discrete_indices')
+    here = getattr(driver, 'global_indices', None)
+    if chosen is None or here is None or np.array_equal(np.asarray(chosen), np.asarray(here)):
+        return BELOW_GLOBAL_TOLERANCE
+    return min(BELOW_GLOBAL_TOLERANCE, getattr(driver, 'discrete_tolerance', BELOW_GLOBAL_TOLERANCE))
+
+
 class BelowGlobalMinimum(RuntimeError):
-    """A conditional fit ended more than BELOW_GLOBAL_TOLERANCE below the global fit.
+    """A conditional fit ended below the global fit by more than ``below_global_allowance``.
 
     ``values`` is that fit's full parameter vector: the MultiDimFit runtime
     restarts the global fit from it (``MultiDimProfiler.global_minimum``)
@@ -21,12 +35,12 @@ class BelowGlobalMinimum(RuntimeError):
     """
 
     def __init__(self, record, values):
-        super().__init__('Conditional fit improves global baseline by more than 0.01: '+repr(record))
+        super().__init__('Conditional fit improves global baseline by more than the allowance: '+repr(record))
         self.record, self.values = record, values
 
 
 def below_global(driver, record, values):
-    """A conditional fit more than BELOW_GLOBAL_TOLERANCE below the global fit.
+    """A conditional fit below the global fit by more than ``below_global_allowance``.
 
     Raises BelowGlobalMinimum, for the runtime's global restart; or, when
     ``driver.below_global`` is a list (--jax-global-restarts 0), lists the
@@ -67,7 +81,16 @@ def grid_points(pois, ranges, counts, first=0, last=None, *, align_edges=True):
         for index in range(first, last+1)]
 
 
-def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0):
+def tracked_values(driver, point, tracked):
+    """--trackParameters at the fit ``point``: ``tracked`` (name: value before the fits) with the
+    parameters the fit moved, fitted or solved (autoMCStats)."""
+    if not tracked:
+        return {}
+    moved = [n for n in tracked if n in driver.names or n in driver.profile_names]
+    return dict(tracked=dict(tracked, **parameter_values(driver, point, moved)))
+
+
+def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0, tracked=None):
     """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
 
     ``pois`` are the scanned POIs. Every row also writes the parameters
@@ -84,17 +107,18 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     def indices(choices):
         return dict(indices=category_values(driver, choices, categories)) if categories else {}
     rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
-                 deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices))]
+                 deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices),
+                 **tracked_values(driver, driver.global_point, tracked))]
     for point in points:
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
         values, record = driver.profile(point)
         delta = record['value']-baseline
-        if delta < -BELOW_GLOBAL_TOLERANCE:
+        if delta < -below_global_allowance(driver, record):
             below_global(driver, record, values)
         rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
                          quantile=float(chdtrc(len(pois)+other_floating, max(0., 2*delta))), **common,
-                         **indices(record.get('discrete_indices'))))
+                         **indices(record.get('discrete_indices')), **tracked_values(driver, values, tracked)))
     return rows
 
 
@@ -123,7 +147,7 @@ def interval(driver, name, *, delta_nll=.5, relative_accuracy=1e-5, absolute_acc
     trace = []
     def evaluate(value):
         values, record = driver.profile({name: float(value)}, search=search)
-        if record['value'] < driver.global_value-BELOW_GLOBAL_TOLERANCE:
+        if record['value'] < driver.global_value-below_global_allowance(driver, record):
             below_global(driver, record, values)
         trace.append(dict(value=float(value), nll=record['value'], record=len(driver.records)-1))
         return record['value']-target

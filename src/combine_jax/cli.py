@@ -12,7 +12,8 @@ from .root_io import open_workspace, load_root
 
 
 # Combine method name -> internal subcommand.
-METHODS = {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim'}
+METHODS = {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim', 'GoodnessOfFit': 'goodness',
+           'GenerateOnly': 'generate'}
 
 
 def main():
@@ -34,6 +35,9 @@ def main():
     if method is not None:
         if method not in METHODS:
             parser.error(f'-M {method} is not implemented in combine-jax; available: '+', '.join(METHODS))
+        if method == 'GenerateOnly':
+            from .runtime.controller import run_generate_only
+            return run_generate_only(argv)
         argv = [METHODS[method], *argv]
     commands = parser.add_subparsers(dest="command", required=True)
     from .workflow_cli import add_commands,run as run_workflow
@@ -42,15 +46,16 @@ def main():
     add_limit_command(commands)
     from .runtime.options import add_limits_command
     add_limits_command(commands)
-    from .runtime.multidim_options import add_multidim_command
+    from .runtime.multidim_options import add_goodness_command, add_multidim_command
     add_multidim_command(commands)
+    add_goodness_command(commands)
     inspect = commands.add_parser("inspect", help="Inspect a workspace without fitting or modifying it")
     inspect.add_argument("path", type=Path)
     inspect.add_argument("--workspace", default="w")
     inspect.add_argument("--data", default="data_obs")
     inspect.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.command in ('fit', 'scan', 'limit', 'limits', 'multidim'):
+    if args.command in ('fit', 'scan', 'limit', 'limits', 'multidim', 'goodness'):
         from .runtime.cpu_threads import configure_cpu_threads
         from .runtime.combine_args import threads_backend
         threads_backend(args)
@@ -63,9 +68,9 @@ def main():
     if args.command == 'limits':
         from .runtime.controller import run_limits
         return run_limits(args)
-    if args.command == 'multidim':
+    if args.command in ('multidim', 'goodness'):
         from .runtime.controller import run_limits
-        return run_limits(args, method='MultiDimFit')
+        return run_limits(args, method='GoodnessOfFit' if args.command == 'goodness' else 'MultiDimFit')
     if args.command == "inspect":
         start = time.perf_counter()
         root = load_root()

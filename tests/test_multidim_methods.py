@@ -228,7 +228,8 @@ def test_minimizer_strategy_picks_the_edm_check():
 def test_method_dispatch_uses_combine_method_names(monkeypatch, capsys):
     import sys
     from combine_jax import cli
-    assert cli.METHODS == {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim'}
+    assert cli.METHODS == {'AsymptoticLimits': 'limits', 'MultiDimFit': 'multidim', 'GoodnessOfFit': 'goodness',
+                           'GenerateOnly': 'generate'}
     seen = {}
     def fake_run_limits(args, **kwargs):
         seen['command'] = args.command

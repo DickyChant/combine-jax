@@ -17,9 +17,11 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run blind`, `--run expected --noFitAsimov`; one POI | observed limits, `--run both` |
-| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`) |
+| `-M MultiDimFit` | Asimov data (`-t -1`), toys (`-t N`, see [below](#toys-and-goodness-of-fit)), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`), toys with impacts |
+| `-M GoodnessOfFit` | `--algo saturated`, on data, an Asimov or toys; `--fixedSignalStrength` | `KS`, `AD` |
+| `-M GenerateOnly` | runs native Combine with the same arguments | |
 
-Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
+Any other `-M` method (FitDiagnostics, Significance, ...) exits
 with an error that lists the implemented ones.
 
 These Combine options keep their meaning: the workspace given positionally or
@@ -311,7 +313,9 @@ separately; `--firstPoint` / `--lastPoint` partition the grid. `-P` may name a s
 in Combine (`-P cH --redefineSignalPOIs cH,r_gghh --floatOtherPOIs 1`): the grid runs over it, and
 the other POIs are profiled at each point (`--floatOtherPOIs 1`) or fixed (0, the grid default);
 `--saveInactivePOI 1` writes them. Each conditional fit starts from the saved global
-minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit
+minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit (more than
+`--cminDiscreteMinTol`, 0.001, when it chose other RooMultiPdf indices: the search moves one index at a
+time and can end in a local minimum)
 restarts the global fit from that point and reruns the method, up to `--jax-global-restarts`
 times (default 3). This departs from Combine, which writes such points with a negative deltaNLL
 (MultiDimFit.cc:907-919); with 0 combine-jax does the same and lists them in the JSON report
@@ -384,14 +388,17 @@ MultiDimFit and AsymptoticLimits; the host RSS guard `--host-memory-limit-gib` s
 `--jax-low-memory` compiles one executable at a time and keeps one fit executable loaded: the global
 fit's is unloaded before the conditional fit's compiles (memory-limited batch jobs, and the limit
 on memory maps of older JAX). By default executables compile together where the host, or the job's
-cgroup limit, has room. `--jax-max-iterations N` (default 10000) stops a minimization that does not
+cgroup limit, has room; a fit stage that runs out of memory or memory maps while compiling is run again
+once in this mode (`low_memory_retry` in the JSON report). `--jax-max-iterations N` (default 10000) stops a minimization that does not
 converge; `--cminFallbackAlgo` then continues it.
 
 `--jax-cache-dir DIR` keeps the compiled fits in `DIR`. Compiling can take most of a short job: a
 limit with 620 RooMultiPdf candidate fits spent 98 s compiling and 6 s fitting. With the
 directory filled, the same workspace compiles in 9 s, also at another kappa_lambda, grid point or
 tolerance. JAX keys the entries by program, JAX version and processor type, so jobs on other nodes
-can share a directory or a copy of it; a processor type it has not seen compiles again.
+can share a directory or a copy of it; a processor type it has not seen compiles again. JAX does not
+keep programs that call back to the host, so with this option `--show-progress` reports each fit as it
+ends, not its iterations; with `--save-fit-path`, which needs them, the fits compile again in every run.
 
 A scan of a parameter the likelihood does not depend on stops before the import, with its name.
 
@@ -541,6 +548,32 @@ PullsAndImpacts tasks copy the finished batch files; the fits run on the request
 HTCondor GPU. `PlotPullsAndImpacts` consumes the same merged result. Full covariance
 matrices, snapshot fits and discrete-component nuisance impacts are not supplied
 by this implementation.
+
+
+## Toys and goodness of fit
+
+```bash
+combine-jax -M MultiDimFit workspace.root -t 100 --toysFrequentist -s 1 --trackParameters 'rgx{.*}' ...
+combine-jax -M GoodnessOfFit workspace.root --algo saturated -t 100 --toysFrequentist -s 1 ...
+```
+
+Native Combine generates the toys (`-M GenerateOnly` with the generation options given), so they are the
+toys of `combine -t N` with the same seed: `--toysFrequentist` (also with `--bypassFrequentistFit`, e.g. from
+`--snapshotName`), `--toysNoSystematics`, or, by default, nuisance parameters drawn from their constraints.
+`--toysFile` reads them from a file of `combine --saveToys`; `--saveToys` keeps the generated file. All toys share
+one import of the model and one compiled fit; each has its own data and, with `--toysFrequentist`, global
+observables. With `--toysFrequentist` and no `--bypassFrequentistFit` the fit to data is native Combine's.
+
+The output has Combine's rows, `iToy` 1 to N, and with `--trackParameters` the branches
+`trackedParam_<name>`. A toy whose fit fails has no entry, as in Combine, and is listed in the JSON report
+(`fit.toys`). For toys after the first, Combine's `nll0` keeps an offset of the first toy's; here it is
+each toy's own. `nll`, `deltaNLL` and the parameters are not affected.
+
+The saturated statistic is 2 (NLL of the fit - NLL of the saturated model), the saturated model being, as in
+Combine, the data of each channel in the observables' own binning, also for unbinned channels, with every
+constraint at its optimum. On a card with a template channel with autoMCStats, a parametric channel and a
+counting channel it agrees with native Combine v11.1.0 within 2e-4 on data, Asimov and frequentist toys, and
+the toys' deltaNLL within 6e-5.
 
 ## Combine's minimizer options and patterns
 

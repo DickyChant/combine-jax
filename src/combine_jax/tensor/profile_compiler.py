@@ -98,6 +98,10 @@ def fallback_program(nominal, edm_validation):
         else edm_validation
 
 
+# Host memory of one compilation over what the process holds (``ProfileCompiler._compile_workers``).
+COMPILE_MEMORY = 3.5
+
+
 class _Lowered:
     """An executable lowered ahead of ``_compile``, which then only compiles it."""
 
@@ -212,9 +216,10 @@ class ProfileCompiler:
     def _compile_workers(self, count):
         """Concurrent compilations for ``count`` executables.
 
-        A compilation can take about as much host memory as the process holds,
-        so they stay within the RSS limit and what the host has free; at most
-        four, and half the CPUs this process may run on.
+        A compilation of a discrete fit takes up to COMPILE_MEMORY times the host memory
+        the process holds (3-5 GB each at 1.5 GB for 500-parameter discrete models on jax 0.10.1), so they stay
+        within the RSS limit and what the host has free; at most four, and half the CPUs
+        this process may run on.
         """
         if count < 2 or self.low_memory:
             return 1
@@ -227,7 +232,7 @@ class ProfileCompiler:
         if self.host_memory_limit_gib is not None:
             room = min(room, self.host_memory_limit_gib*2**30-rss)
         cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
-        return max(1, min(count, 4, cpus//2, int(room//max(rss, 2**30))))
+        return max(1, min(count, 4, cpus//2, int(room//max(COMPILE_MEMORY*rss, 2**30))))
 
     def _compile_all(self, entries, limit):
         """Compile ``entries``, name -> (build, argument, retry), under the static guard.

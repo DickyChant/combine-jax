@@ -2,7 +2,7 @@
 import argparse
 import math
 
-from ..progress_display import add_progress_options, progress_every
+from ..progress_display import add_progress_options, per_fit, progress_every
 
 
 def host_memory_limit_gib(value):
@@ -177,5 +177,5 @@ def request(args):
         template_convention='v10_density', float64=True, static_guard_gib=args.static_memory_limit_gib,
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         seed=args.seed, confidence_level=args.cl, r_abs_accuracy=args.rAbsAcc,
-        r_rel_accuracy=args.rRelAcc, **execution_request(args), progress_every=progress_every(args),
+        r_rel_accuracy=args.rRelAcc, **execution_request(args), progress_every=progress_every(args), progress_fits=per_fit(args),
         progress_path=bool(getattr(args, 'save_fit_path', None)))

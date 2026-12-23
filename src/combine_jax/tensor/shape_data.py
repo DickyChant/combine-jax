@@ -20,6 +20,8 @@ def prepare_shape_data(channels,*,compact=True,padding='pow2'):
     No template, observable range, normalization grid or profile input is changed.
     Only the extended RooAddPdf consumer uses these rows. Original numeric inputs
     are validated before selection, so invalid zero-weight data cannot be hidden.
+    A channel's ``minimum_rows`` (axes -> count, () for the rows; ``toys.minimum_rows``)
+    pads it as if it had that many, so that toys of different event counts share one layout.
     """
     output=[];layouts=[];arrays={}
     for i,ch in enumerate(channels):
@@ -32,7 +34,8 @@ def prepare_shape_data(channels,*,compact=True,padding='pow2'):
         if any(n not in coordinates or np.shape(coordinates[n])!=weights.shape or not np.all(np.isfinite(coordinates[n])) for n in names):
             raise UnsupportedModelError(f'{ch["name"]}: invalid data coordinates')
         selected=np.flatnonzero(weights>0) if compact else np.arange(len(weights))
-        count=len(selected);size=padded_size(count,padding) if compact else count
+        count=len(selected);minimum=int(ch.get('minimum_rows',{}).get((),0)) if compact else 0
+        size=padded_size(max(count,minimum),padding) if compact else count
         indices=np.full(size,int(selected[0]) if count else 0,dtype=np.int32);indices[:count]=selected
         mask=np.arange(size)<count
         packed_weights=np.zeros(size);packed_weights[:count]=weights[selected]
@@ -41,7 +44,7 @@ def prepare_shape_data(channels,*,compact=True,padding='pow2'):
         arrays[index_key]=indices;arrays[mask_key]=mask
         output.append({**ch,'weights':packed_weights,'coordinates':packed_coordinates})
         layouts.append(dict(name=ch['name'],masked=False,original_rows=len(weights),positive_rows=int(np.count_nonzero(weights)),
-            retained_rows=count,packed_rows=size,source_indices=index_key,source_mask=mask_key,
+            retained_rows=count,packed_rows=size,**(dict(minimum_rows=minimum) if minimum else {}),source_indices=index_key,source_mask=mask_key,
             observed_sum=float(np.sum(weights))))
     return output,layouts,arrays
 
@@ -55,7 +58,7 @@ def validate_shape_data(metadata,arrays):
     for q in layouts:
         if q['masked']:continue
         n,p,k,size=(q[v] for v in ('original_rows','positive_rows','retained_rows','packed_rows'))
-        if any(type(v) is not int or v<0 for v in (n,p,k,size)) or p>n or k!=(p if compact else n) or size!=(padded_size(k,padding) if compact else k):
+        if any(type(v) is not int or v<0 for v in (n,p,k,size)) or p>n or k!=(p if compact else n) or size!=(padded_size(max(k,q.get('minimum_rows',0)),padding) if compact else k):
             raise ValueError('Invalid shape data row counts')
         indices,mask=arrays[q['source_indices']],arrays[q['source_mask']]
         if indices.dtype!=np.int32 or indices.shape!=(size,) or np.any(indices<0) or np.any(indices>=n):
