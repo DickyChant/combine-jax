@@ -555,6 +555,8 @@ class MultiDimProfiler(ProfileCompiler):
         if self.discrete and 'discrete_indices' in result:
             record.update({n: jax.device_get(result[n][0]).tolist() for n in
                 ('discrete_indices', 'candidate_failures', 'continuous_fits', 'short_fits')})
+            if 'discrete_pass_limit' in result:
+                record['discrete_pass_limit'] = bool(jax.device_get(result['discrete_pass_limit'][0]))
         elif self.discrete:  # a fit at the global choice of every RooMultiPdf
             record['discrete_indices'] = jax.device_get(arrays['binned__discrete_indices']).tolist()
         self.records.append(record)
@@ -580,7 +582,8 @@ class MultiDimProfiler(ProfileCompiler):
             raise ValueError('Not arrays of the compiled model: '+', '.join(sorted(unknown)))
         self.arrays = {**self._first_arrays, **jax.device_put(dict(changes))}
         self.global_point = self.global_value = self.global_indices = None
-        self.global_seed_scale = self.seed_scale = self._seed_point = self.common_seed = None
+        # The common scales (``seed.common_scale``) stay: a starting metric, of the same model.
+        self.global_seed_scale = self.seed_scale = self._seed_point = None
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.global_hessian = None
         self.failed_lanes, self.impact_seed_covariance = [], None

@@ -489,6 +489,10 @@ def run_limits(args, *, method='AsymptoticLimits'):
             receipt=dict(expected_only=config.get('dataset') is None or config['dataset']['kind']=='asimov',
                          dataset=config.get('dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))
+        limited = sum(bool(r.get('discrete_pass_limit')) for r in fit.get('profiles') or fit.get('profile_fits') or ())
+        if limited:
+            print(f'{limited} fits ended at the last pass of the RooMultiPdf index search with the NLL still falling '
+                  '(kept, as Combine; discrete_pass_limit in the JSON report)',flush=True)
         if not multidim:
             print('Expected quantiles:',[(r['quantile'],r['limit'],r['status']) for r in fit['rows']],flush=True)
         else:

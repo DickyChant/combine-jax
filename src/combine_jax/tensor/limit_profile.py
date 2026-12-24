@@ -323,6 +323,8 @@ class LimitProfiler(ProfileCompiler):
             summary.update(fallback=fallback['option'], fallback_tolerance=fallback['tolerance'],
                            fallback_edm_validation=fallback['edm_validation'],
                            fallback_substituted=fallback['substituted'])
+        if 'discrete_pass_limit' in result:
+            summary['discrete_pass_limit'] = bool(jax.device_get(result['discrete_pass_limit'][0]))
         if 'edm_close_to_limit' in result:
             summary['edm_close_to_limit'] = bool(jax.device_get(result['edm_close_to_limit'][0]))
         self.records.append(summary)

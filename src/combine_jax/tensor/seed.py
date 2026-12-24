@@ -269,7 +269,8 @@ def common_scale(driver, point, arrays):
     (``condition_shape_scales``); every other parameter takes 1/sqrt(g2), as Migrad starts, instead of its
     stored error or a tenth of its value. A weakly constrained parameter has a small gradient: on a scale
     far below its uncertainty the estimated EDM then passes at the start (strategy 0), with the NLL still
-    above the minimum. Taken once per dataset, at the global fit's start (2 NLL evaluations a parameter).
+    above the minimum. Taken once, at the first global fit's start (2 NLL evaluations a parameter); toys
+    reuse them.
     """
     import jax
     import numpy as np

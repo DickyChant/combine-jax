@@ -330,8 +330,10 @@ def make_discrete_fit_function(model,*,discrete_tolerance=.001,maximum_discrete_
                 candidate_edm=trace['edm'],candidate_indices=trace['indices'])
         state=jax.lax.while_loop(condition,iteration,state)
         result={**state['result'],**state['counts']}
-        valid=(state['candidate_failures']==0)&(state['delta']<discrete_tolerance)
-        result['status']=jnp.where((result['status']==0)&~valid,6,result['status'])
+        # After the last pass Combine keeps the fit it has, converged or not in the indices
+        # (CascadeMinimizer.cc:472-477): so does this, and says so (``discrete_pass_limit``).
+        result['status']=jnp.where((result['status']==0)&(state['candidate_failures']!=0),6,result['status'])
+        result['discrete_pass_limit']=(result['status']==0)&~(state['delta']<discrete_tolerance)
         result.update(discrete_indices=state['indices'],discrete_iteration=state['discrete_iteration'],
             discrete_delta=state['delta'],candidate_failures=state['candidate_failures'],
             continuous_fits=state['continuous_fits'],short_fits=state['short_fits'])

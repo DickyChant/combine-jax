@@ -89,3 +89,18 @@ def test_candidate_lanes_inside_impact_lanes(independent_path, monkeypatch, batc
         np.testing.assert_allclose(together['value'], sequential['value'], rtol=1e-9)
         np.testing.assert_allclose(together['delta_nll'], sequential['delta_nll'], rtol=0, atol=1e-9)
         np.testing.assert_allclose(together['values'], sequential['values'], rtol=0, atol=1e-8)
+
+
+def test_the_last_pass_keeps_the_fit_as_combine(independent_path, monkeypatch):
+    # CascadeMinimizer stops after 15 passes and keeps the result; here after one, the indices still moving.
+    with open_workspace(independent_path) as workspace:
+        model = from_workspace(workspace, discrete_policy='profile')
+    original, found = discrete_fit.make_discrete_fit_function, {}
+    for passes in (1, 15):
+        monkeypatch.setattr(discrete_fit, 'make_discrete_fit_function',
+                            functools.partial(original, maximum_discrete_iterations=passes))
+        driver = MultiDimProfiler(model, conditional_parameters=[])
+        found[passes] = driver.global_minimum()
+    assert found[1]['status'] == found[15]['status'] == 0 and not found[15]['discrete_pass_limit']
+    assert found[1]['discrete_pass_limit'] and found[1]['continuous_fits'] == 2
+    assert found[1]['value'] >= found[15]['value']

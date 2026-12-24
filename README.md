@@ -570,6 +570,10 @@ The output has Combine's rows, `iToy` 1 to N, and with `--trackParameters` the b
 (`fit.toys`). For toys after the first, Combine's `nll0` keeps an offset of the first toy's; here it is
 each toy's own. `nll`, `deltaNLL` and the parameters are not affected.
 
+The search over RooMultiPdf indices moves one index a pass and stops after 15 passes, as Combine's. A toy moves every
+channel, so with many indices it can stop there with the NLL still falling: the fit is kept, as in Combine, and
+counted in the output (`discrete_pass_limit` of its record).
+
 The saturated statistic is 2 (NLL of the fit - NLL of the saturated model), the saturated model being, as in
 Combine, the data of each channel in the observables' own binning, also for unbinned channels, with every
 constraint at its optimum. On a card with a template channel with autoMCStats, a parametric channel and a
