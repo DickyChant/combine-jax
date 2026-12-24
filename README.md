@@ -400,6 +400,9 @@ tolerance. JAX keys the entries by program, JAX version and processor type, so j
 can share a directory or a copy of it; a processor type it has not seen compiles again. JAX does not
 keep programs that call back to the host, so with this option `--show-progress` reports each fit as it
 ends, not its iterations; with `--save-fit-path`, which needs them, the fits compile again in every run.
+With JAX before 0.12 add `--jax-low-memory`: storing a program loads it a second time, which fails on the memory-map
+limit while other large ones are loaded. On jax 0.10.1 a 500-parameter fit with 33 indices then compiled in 38 s
+instead of 287 s.
 
 A scan of a parameter the likelihood does not depend on stops before the import, with its name.
 
