@@ -234,7 +234,7 @@ def main(request_path, preparation_path, output):
                 discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
                 seed_method=config.get('seed_method', 'direct'),
                 fallback_algorithms=config.get('fallback_algorithms', ()),
-                max_iterations=config.get('max_iterations', 10000),
+                max_iterations=config.get('max_iterations', 10000), fit_seconds=config.get('fit_seconds'),
                 all_discrete_combinations=config.get('all_discrete_combinations', False),
                 progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
         driver = build(model)
@@ -339,7 +339,7 @@ def main(request_path, preparation_path, output):
                                  report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
         datasets = preparation.get('toys') or [dict(toy=None)]
         numbered = datasets[0]['toy'] is not None
-        rows, summaries, restarted = [], [], []
+        rows, summaries, restarted, skipped_points = [], [], [], []
         first = driver
         for dataset in datasets:
             i = dataset['toy']
@@ -374,6 +374,8 @@ def main(request_path, preparation_path, output):
                 continue
             for record in driver.records[before:]:
                 record.update(toy=i) if numbered else None
+            skipped_points += [dict(parameters=p, **({'toy': i} if numbered else {}))
+                               for p in getattr(driver, 'skipped_points', ())]
             summary.update(status='complete', nll=driver.global_value, seconds=time.perf_counter()-begun)
             if config.get('goodness_of_fit'):
                 saturated = dataset['saturated']
@@ -405,8 +407,9 @@ def main(request_path, preparation_path, output):
         unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})
         report.update(status='complete',
             all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') or r.get('rescued_by_fallback')
-                                   or r.get('toy_skipped')
+                                   or r.get('toy_skipped') or r.get('grid_point_skipped')
                                    for r in driver.records),
+            nonconverged_points=skipped_points,
             unresolved_searches=[dict(parameter=p, kind=k) for p, k in unresolved],
             unresolved_intervals=[dict(parameter=n, side=side, reason=res['interval'][side].get('reason'))
                                   for n, res in (report.get('impact_results') or {}).items()

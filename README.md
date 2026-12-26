@@ -391,7 +391,21 @@ fit's is unloaded before the conditional fit's compiles (memory-limited batch jo
 on memory maps of older JAX). By default executables compile together where the host, or the job's
 cgroup limit, has room; a fit stage that runs out of memory or memory maps while compiling is run again
 once in this mode (`low_memory_retry` in the JSON report). `--jax-max-iterations N` (default 10000) stops a minimization that does not
-converge; `--cminFallbackAlgo` then continues it.
+converge; `--cminFallbackAlgo` then continues it. `--jax-max-fit-seconds S` (MultiDimFit) ends a global or
+conditional fit, its RooMultiPdf search included, that has run for S seconds: it counts as not converged
+(`time_limit` in its record) and no fallback continues it. The fit reads the host clock every few iterations;
+a Hessian in progress is not interrupted, and the batched impact lanes have no limit. Such fits are not kept in
+`--jax-cache-dir`.
+
+The model must be a RooSimultaneous over channels, which text2workspace writes for every card except a
+counting card with one bin and no `shapes` line (its model is the bin's RooProdPdf). Such a workspace is
+refused with that reason; with the line `shapes * * FAKE` in the card the same likelihood is a
+RooSimultaneous.
+
+A grid point whose fit does not converge has no row, as in Combine (`MultiDimFit::doGrid` commits a point
+only when its minimization succeeded), and the grid goes on. The command names such points, and the JSON
+report lists them (`nonconverged_points`; `grid_point_skipped` in their fit records). A global fit that does
+not converge still stops the command.
 
 `--jax-cache-dir DIR` keeps the compiled fits in `DIR`. Compiling can take most of a short job: a
 limit with 620 RooMultiPdf candidate fits spent 98 s compiling and 6 s fitting. With the

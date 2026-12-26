@@ -148,6 +148,10 @@ def add_fit_command(commands, goodness=False):
                             'MINIMIZER_multiMin_maskChannels=2; needs the workspace discreteParams order)')
     add_static_memory_option(extra)
     add_execution(extra)
+    extra.add_argument('--jax-max-fit-seconds', dest='fit_seconds', type=float, default=None, metavar='S',
+                       help='Seconds after which one global or conditional fit, its RooMultiPdf search included, '
+                            'stops as not converged; no fallback continues it. A grid point then has no row, '
+                            'as any that does not converge. Default: no limit')
     extra.add_argument('--jax-global-restarts', dest='global_restarts', type=int, default=MAX_GLOBAL_RESTARTS,
                        help='Global refits allowed when a grid point, impact lane or interval fit ends more than '
                             '0.01 below the global fit (default %(default)s); each restarts the method from the '
@@ -362,6 +366,8 @@ def request(args):
             raise ValueError('--jax-impact-chunk must be at least 2')
     elif args.impact_top_max is not None or args.impact_top_chunk is not None or args.impact_top_ratio != 3.5:
         raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
+    if args.fit_seconds is not None and not (math.isfinite(args.fit_seconds) and args.fit_seconds > 0):
+        raise ValueError('--jax-max-fit-seconds must be positive')
     if args.global_restarts < 0:
         raise ValueError('--jax-global-restarts must not be negative')
     if args.hessian_batch is not None and args.hessian_batch < 1:
@@ -393,7 +399,7 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
-        global_restarts=args.global_restarts,
+        global_restarts=args.global_restarts, fit_seconds=args.fit_seconds,
         save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult and args.algo in FIT_RESULT_ALGOS,
         impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,

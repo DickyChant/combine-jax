@@ -121,7 +121,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
                       progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None,
-                      hessian_seed=False, lanes=None):
+                      hessian_seed=False, lanes=None, time_limit=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -172,7 +172,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     ``edm_guard_patience`` (directional validation only) and ``progress_every``
     are passed to the optimizer; see ``make_bfgs``. ``progress_path=True``
     adds the physical values of all parameters to every progress record,
-    for ``combine_jax.fit_path``; it never changes the fit.
+    for ``combine_jax.fit_path``; it never changes the fit. ``time_limit`` is ``make_bfgs``'s.
     ``seed_metric=True`` declares the coordinate ``scale`` to be Migrad's seed
     1/sqrt(g2) (``multidim_profile.make_seed_scale``), so the initial identity
     metric is diag(1/g2): the estimated EDM may then stop the fit after its
@@ -248,6 +248,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         edm_directional_check=edm_validation=='directional',
         edm_curvature_function=guard_objective if edm_curvature_function is not None else None,
         edm_guard_patience=edm_guard_patience,progress_every=progress_every,seed_metric=seed_metric,migrad=migrad,
+        time_limit=time_limit,
         migrad_internal_scale=(lambda z,data:minuit_internal_scale(z,data['coordinates'])) if migrad else None,
         progress_parameters=(lambda z,data:physical_parameters(z,data['coordinates'])) if progress_path else None)
     curvature=make_value_gradient_hessian(objective,column_batch_size=column_batch_size,

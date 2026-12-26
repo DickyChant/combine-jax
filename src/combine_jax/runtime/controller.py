@@ -375,6 +375,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
         if config.get('cache_dir') and config.get('progress_path'):
             print('--save-fit-path: the fits call back to the host at each update, and JAX does not keep such '
                   'programs in --jax-cache-dir; they are compiled again in every run', flush=True)
+        if config.get('cache_dir') and config.get('fit_seconds'):
+            print('--jax-max-fit-seconds: the fits read the host clock, and JAX does not keep such programs in '
+                  '--jax-cache-dir; they are compiled again in every run', flush=True)
         if config.get('progress_every') or config.get('progress_fits'):
             from .progress_follow import ProgressFollower
             fit_environment = dict(environment, COMBINE_JAX_PROGRESS=str(workdir/'progress.jsonl'))
@@ -496,6 +499,10 @@ def run_limits(args, *, method='AsymptoticLimits'):
         if not multidim:
             print('Expected quantiles:',[(r['quantile'],r['limit'],r['status']) for r in fit['rows']],flush=True)
         else:
+            skipped = fit.get('nonconverged_points') or ()
+            if skipped:
+                print(f'{len(skipped)} grid points did not converge and have no row, as in Combine '
+                      '(nonconverged_points in the JSON report):',[p['parameters'] for p in skipped][:20],flush=True)
             failed = [t['toy'] for t in fit.get('toys') or () if t['status'] != 'complete']
             if failed:
                 print(f'{len(failed)} of {config["toys"]} toy fits failed and have no entry:',failed,flush=True)

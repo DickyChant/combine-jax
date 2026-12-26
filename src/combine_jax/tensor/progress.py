@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import threading
+import time
 
 
 # Process-wide, not thread-local: XLA runs host callbacks on its own threads.
@@ -40,6 +41,58 @@ def task(name, **fields):
         yield
     finally:
         _task = previous
+
+
+# The time after which the fits of the current task end (``deadline``), on the host's clock.
+_deadline = None
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    """The fits compiled with ``time_limit`` that run in this context end, not converged, once
+    ``seconds`` have passed (None: no limit)."""
+    global _deadline
+    previous, _deadline = _deadline, None if seconds is None else time.perf_counter()+seconds
+    try:
+        yield
+    finally:
+        _deadline = previous
+
+
+def _host_expired(_):
+    import numpy as np
+    return np.asarray(_deadline is not None and time.perf_counter() > _deadline)
+
+
+def _make_expired():
+    import jax
+    import jax.numpy as jnp
+    from jax.custom_batching import custom_vmap
+    from jax.experimental import io_callback
+    shape = jax.ShapeDtypeStruct((), jnp.bool_)
+
+    @custom_vmap
+    def expired(iteration):
+        return io_callback(_host_expired, shape, iteration)
+
+    @expired.def_vmap
+    def expired_batched(axis_size, in_batched, iteration):
+        # One call for all lanes: they share the task and its deadline.
+        answer = io_callback(_host_expired, shape, jnp.max(iteration) if in_batched[0] else iteration)
+        return jnp.broadcast_to(answer, (axis_size,)), True
+    return expired
+
+
+_expired = None
+
+
+def expired(iteration):
+    """Whether the host's ``deadline`` has passed (a host call; ``iteration`` only orders it)."""
+    global _expired
+    require_host()
+    if _expired is None:
+        _expired = _make_expired()
+    return _expired(iteration)
 
 
 def _write_file(record):

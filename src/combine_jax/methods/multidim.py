@@ -96,9 +96,11 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     ``pois`` are the scanned POIs. Every row also writes the parameters
     ``saved`` (--saveSpecifiedNuis, the POIs not scanned with --saveInactivePOI)
     at its own fit, and the RooCategory indices ``categories``
-    (--saveSpecifiedIndex) as ``indices``. quantileExpected counts the scanned POIs and the
+    (--saveSpecifiedIndex) as ``indices``. A point whose fit does not converge has no row, as in
+    Combine, and is listed in ``driver.skipped_points``. quantileExpected counts the scanned POIs and the
     ``other_floating`` POIs that float in every fit (MultiDimFit's n + nOtherFloatingPoi_).
     """
+    from ..tensor.multidim_profile import NonconvergedFit
     if driver.global_point is None:
         driver.global_minimum()
     baseline = driver.global_value
@@ -109,10 +111,21 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
                  deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices),
                  **tracked_values(driver, driver.global_point, tracked))]
+    driver.skipped_points = []
     for point in points:
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
-        values, record = driver.profile(point)
+        first = len(driver.records)
+        try:
+            values, record = driver.profile(point)
+        except NonconvergedFit:
+            # MultiDimFit::doGrid commits a point only if its minimization succeeded: no row, and
+            # the grid goes on. The point's failed fits are marked and it is listed in the report.
+            for failed in driver.records[first:]:
+                failed['grid_point_skipped'] = True
+            driver.skipped_points.append(dict(point))
+            print('grid point', point, 'did not converge: no row, as in Combine', flush=True)
+            continue
         delta = record['value']-baseline
         if delta < -below_global_allowance(driver, record):
             below_global(driver, record, values)

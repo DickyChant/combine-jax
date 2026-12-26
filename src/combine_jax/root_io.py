@@ -54,6 +54,22 @@ def combine_version():
         return cmssw_combine_version(os.environ["CMSSW_BASE"])
 
 
+def require_simultaneous(workspace, path):
+    """Stop, with the remedy, on a model that is not a RooSimultaneous.
+
+    text2workspace writes one for every card except a counting card with one bin and no shapes
+    line, whose model is the bin's RooProdPdf.
+    """
+    config = workspace.obj("ModelConfig")
+    pdf = config.GetPdf() if config else None
+    if pdf and not pdf.InheritsFrom("RooSimultaneous"):
+        from .graph import UnsupportedModelError
+        raise UnsupportedModelError(
+            f"{path}: the model {pdf.GetName()} is a {pdf.ClassName()}, not a RooSimultaneous over channels "
+            "(a counting card with one bin). Add the line 'shapes * * FAKE' to the card and run "
+            "text2workspace again: the model is then the same likelihood as a RooSimultaneous")
+
+
 @contextmanager
 def open_workspace(path, name="w"):
     root = load_root()
@@ -64,6 +80,7 @@ def open_workspace(path, name="w"):
         workspace = handle.Get(name)
         if not workspace or not workspace.InheritsFrom("RooWorkspace"):
             raise ValueError(f"{path}: no RooWorkspace named {name!r}")
+        require_simultaneous(workspace, path)
         yield workspace
     finally:
         handle.Close()

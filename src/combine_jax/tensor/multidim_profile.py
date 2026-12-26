@@ -8,6 +8,14 @@ from .profile_compiler import ProfileCompiler, fallback_plan, fallback_program, 
 HESSIAN_EDM_VALIDATIONS = ('minuit', 'exact_hessian')
 
 
+class NonconvergedFit(RuntimeError):
+    """A fit that ended with a nonzero status, after its fallbacks. ``record`` is its last record."""
+
+    def __init__(self, record):
+        super().__init__('Nonconverged MultiDimFit profile: '+repr(record))
+        self.record = record
+
+
 def _executable_kind(edm_validation):
     """What a fit executable differentiates, for the memory guard's fallback."""
     return 'hessian' if edm_validation in HESSIAN_EDM_VALIDATIONS else 'gradient'
@@ -194,7 +202,7 @@ class MultiDimProfiler(ProfileCompiler):
                  edm_validation='estimated', global_edm_validation=None, progress_every=0,
                  progress_path=False, hessian_batch_size=1, minimizer_tolerance=.1, discrete_tolerance=.001,
                  seed_batch_size=1, minimizer='bfgs', seed_method='direct', fallback_algorithms=(),
-                 all_discrete_combinations=False):
+                 all_discrete_combinations=False, fit_seconds=None):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -295,6 +303,13 @@ class MultiDimProfiler(ProfileCompiler):
                                  column_batch_size=1, curvature_linearization='reuse',
                                  migrad=minimizer == 'migrad' and not self.discrete,
                                  progress_every=progress_every, progress_path=progress_path)
+        # --jax-max-fit-seconds: a global or conditional fit (its RooMultiPdf search included) past it
+        # ends not converged, and no fallback continues it. Not the batched impact lanes.
+        self._fit_seconds = fit_seconds
+        if fit_seconds is not None:
+            if not (math.isfinite(fit_seconds) and fit_seconds > 0):
+                raise ValueError('The time limit of a fit must be positive and finite')
+            self._fit_options['time_limit'] = True
         self._curvature = self.curvature_record = self._curvature_failure = self._saddle_free = None
         self.global_hessian = None
         self.failed_lanes, self.impact_seed_covariance = [], None
@@ -494,7 +509,7 @@ class MultiDimProfiler(ProfileCompiler):
         result, record = self._attempt(key, coordinates, fixed, arrays)
         failed = []
         plans = fallback_plan(self._fallbacks, self._minimizer_tolerance, self._validations[key]) \
-            if self._fallbacks and record['status'] != 0 else []
+            if self._fallbacks and record['status'] != 0 and not record.get('time_limit') else []
         for plan in plans:
             if record['status'] == 0:
                 break
@@ -523,20 +538,20 @@ class MultiDimProfiler(ProfileCompiler):
             restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up, plan['edm_validation'])))
             result, record = self._attempt(name, restart, fixed, arrays, fallback=plan)
         if record['status'] != 0:
-            raise RuntimeError('Nonconverged MultiDimFit profile: '+repr(record))
+            raise NonconvergedFit(record)
         for earlier in failed:
             earlier['rescued_by_fallback'] = record['fallback']
         return result, record
 
     def _attempt(self, key, coordinates, fixed, arrays, fallback=None):
         import jax
-        from .progress import fit_finished, task
+        from .progress import deadline, fit_finished, task
         executable = self._fit_executable(key)  # with --jax-low-memory it may compile here
-        start = time.perf_counter()
         name = ','.join(f'{n}={v:g}' for n, v in fixed.items()) or 'global fit'
         if fallback is not None:
             name += ' (fallback '+fallback['option']+')'
-        with task(name):
+        start = time.perf_counter()
+        with task(name), deadline(self._fit_seconds):
             result = jax.block_until_ready(executable(coordinates, arrays))
         elapsed = time.perf_counter()-start
         self.timings['execution_seconds'] += elapsed
@@ -550,6 +565,8 @@ class MultiDimProfiler(ProfileCompiler):
             record.update(fallback=fallback['option'], fallback_tolerance=fallback['tolerance'],
                           fallback_edm_validation=fallback['edm_validation'],
                           fallback_substituted=fallback['substituted'])
+        if self._fit_seconds is not None and record['status'] != 0 and elapsed >= self._fit_seconds:
+            record['time_limit'] = self._fit_seconds
         if 'edm_close_to_limit' in result:
             record['edm_close_to_limit'] = bool(jax.device_get(result['edm_close_to_limit'][0]))
         if self.discrete and 'discrete_indices' in result:

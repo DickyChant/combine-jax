@@ -301,3 +301,68 @@ def test_a_rerun_replaces_the_multidim_tree(tmp_path):
     with uproot.open(path) as handle:
         tree = handle['limit'].arrays(library='np')
     assert list(tree['r']) == [2.] and list(tree['iSeed']) == [2]
+
+
+def test_a_grid_point_that_does_not_converge_has_no_row():
+    """MultiDimFit::doGrid commits a point only when its fit succeeded, and goes on."""
+    from combine_jax.tensor.multidim_profile import NonconvergedFit
+
+    class Stalling(QuadraticProfiler):
+        global_indices = None
+
+        def __init__(self):
+            self.records = []
+
+        def profile(self, fixed, *, search=True):
+            if fixed['r'] == 2.:
+                self.records.append(dict(value=9., status=4, fixed=dict(fixed)))
+                raise NonconvergedFit(self.records[-1])
+            return super().profile(fixed)
+    driver = Stalling()
+    rows = scan(driver, ['r'], [{'r': 1.5}, {'r': 2.}, {'r': 2.5}], nll0=7.)
+    assert [r['parameters']['r'] for r in rows] == [1., 1.5, 2.5]
+    assert driver.skipped_points == [{'r': 2.}]
+    assert [bool(r.get('grid_point_skipped')) for r in driver.records] == [False, True, False]
+    # Another scan starts its own list.
+    scan(driver, ['r'], [{'r': 1.5}], nll0=7.)
+    assert driver.skipped_points == []
+
+
+def test_a_fit_past_its_time_limit_ends_not_converged(counting_path):
+    """--jax-max-fit-seconds: the fit reads the host clock; past the limit it stops, and a grid goes on."""
+    from combine_jax.tensor import progress
+    from combine_jax.tensor.multidim_profile import NonconvergedFit
+    with open_workspace(counting_path) as workspace:
+        model = from_workspace(workspace, fit_policy='combine_v11_default')
+    driver = MultiDimProfiler(model, conditional_parameters=[('r',)], fit_seconds=3600.)
+    driver.global_minimum()
+    reference, record = driver.profile({'r': .4})
+    assert record['status'] == 0 and 'time_limit' not in record
+    plain = MultiDimProfiler(model, conditional_parameters=[('r',)])
+    plain.global_minimum()
+    # The limit changes nothing in a fit that ends before it.
+    assert plain.profile({'r': .4})[1]['value'] == pytest.approx(record['value'], abs=1e-9)
+    # A deadline already passed: the same executable stops at its start.
+    driver._fit_seconds = 1e-9
+    with pytest.raises(NonconvergedFit) as failure:
+        driver.profile({'r': .4})
+    assert failure.value.record['status'] == 1 and failure.value.record['iteration'] == 0
+    assert failure.value.record['time_limit'] == 1e-9
+    rows = scan(driver, ['r'], [{'r': .4}, {'r': .8}], nll0=0.)
+    assert len(rows) == 1 and driver.skipped_points == [{'r': .4}, {'r': .8}]
+    assert progress._deadline is None
+    with pytest.raises(ValueError, match='positive'):
+        MultiDimProfiler(model, conditional_parameters=[('r',)], fit_seconds=0.)
+
+
+def test_a_model_that_is_not_simultaneous_is_refused_with_the_remedy(tmp_path):
+    """A counting card with one bin and no shapes line: text2workspace writes the bin's RooProdPdf."""
+    import subprocess
+    from combine_jax.graph import UnsupportedModelError
+    card = tmp_path/'one.txt'
+    card.write_text('imax 1\njmax 1\nkmax *\n---\nbin sr\nobservation 17\n---\nbin sr sr\n'
+                    'process signal background\nprocess 0 1\nrate 5 10\n---\nlumi lnN 1.05 -\n')
+    subprocess.run(['text2workspace.py', str(card), '-o', str(tmp_path/'one.root')], check=True, capture_output=True)
+    with pytest.raises(UnsupportedModelError, match='shapes \\* \\* FAKE'):
+        with open_workspace(tmp_path/'one.root'):
+            pass

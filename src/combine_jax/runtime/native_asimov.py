@@ -484,6 +484,12 @@ def generate(request_path, directory):
             raise ValueError('Snapshot not found: '+config['snapshot'])
         ws.loadSnapshot(config['snapshot'])
     mc = ws.obj('ModelConfig')
+    if mc and mc.GetPdf() and not mc.GetPdf().InheritsFrom('RooSimultaneous'):
+        # As root_io.require_simultaneous, which this stage (native Python) does not import.
+        raise ValueError(f"{config['workspace']}: the model {mc.GetPdf().GetName()} is a {mc.GetPdf().ClassName()}, "
+                         "not a RooSimultaneous over channels (a counting card with one bin). Add the line "
+                         "'shapes * * FAKE' to the card and run text2workspace again: the model is then the "
+                         'same likelihood as a RooSimultaneous')
     requested_pois = config.get('pois', [config['poi']])
     poi = ws.var(requested_pois[0])
     if not poi:
