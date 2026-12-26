@@ -23,10 +23,17 @@ def impact_file_name(parameter, *, poi, name='Test', mass=125., seed=123456):
     return f'higgsCombine{stem}.MultiDimFit.mH{mass:g}.{seed_name}root'
 
 
+# --jax-save-fit-records: the branch of each field of a row's ``fit`` (``multidim.fit_summary``).
+FIT_BRANCHES = dict(jaxFitStatus=('status', 'int32'), jaxFitIterations=('iterations', 'int32'),
+                    jaxFitEDM=('edm', 'float64'), jaxFitSeconds=('seconds', 'float32'),
+                    jaxFitAttempts=('attempts', 'int32'))
+
+
 def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0):
     """``toy`` is the iToy branch: -1 for -t -1, as Combine, else 0. A row's
     ``indices`` (--saveSpecifiedIndex) are int branches after the parameters, its ``tracked``
-    values (--trackParameters) branches trackedParam_<name>; its own ``toy`` (-t N) replaces ``toy``."""
+    values (--trackParameters) branches trackedParam_<name>; its own ``toy`` (-t N) replaces ``toy``.
+    Rows with a ``fit`` (--jax-save-fit-records) add the branches of FIT_BRANCHES."""
     import numpy as np
     import uproot
     if not rows or rows[0]['quantile'] != -1 or rows[0]['deltaNLL'] != 0:
@@ -43,6 +50,11 @@ def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0
     fields.update({name: 'float32' for name in names})
     fields.update({name: 'int32' for name in categories})
     fields.update({'trackedParam_'+name: 'float64' for name in tracked})
+    fitted = all('fit' in row for row in rows)
+    if fitted:
+        if set(FIT_BRANCHES) & set(fields):
+            raise ValueError('Parameter name collides with a fit record branch')
+        fields.update({branch: kind for branch, (_, kind) in FIT_BRANCHES.items()})
     count = len(rows)
     arrays = {n: np.zeros(count, dtype=d) for n, d in fields.items()}
     for i, row in enumerate(rows):
@@ -56,7 +68,10 @@ def write_multidim_tree(path, rows, *, mass=125., seed=0, wall_seconds=0., toy=0
         for name in tracked:
             arrays['trackedParam_'+name][i] = row['tracked'][name]
         arrays['iToy'][i] = row.get('toy', toy)
-    if any(not np.isfinite(a).all() for a in arrays.values()):
+        if fitted:
+            for branch, (key, _) in FIT_BRANCHES.items():
+                arrays[branch][i] = row['fit'][key]
+    if any(not np.isfinite(a).all() for n, a in arrays.items() if n != 'jaxFitEDM'):
         raise ValueError('Nonfinite MultiDimFit output')
     arrays['mh'][:] = mass
     arrays['iSeed'][:] = seed

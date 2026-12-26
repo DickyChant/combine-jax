@@ -366,3 +366,36 @@ def test_a_model_that_is_not_simultaneous_is_refused_with_the_remedy(tmp_path):
     with pytest.raises(UnsupportedModelError, match='shapes \\* \\* FAKE'):
         with open_workspace(tmp_path/'one.root'):
             pass
+
+
+def test_fit_records_are_branches_on_request(tmp_path):
+    import uproot
+    from combine_jax.methods.multidim_output import write_multidim_tree
+
+    class Recording(QuadraticProfiler):
+        global_indices = None
+
+        def __init__(self):
+            self.records = [dict(kind='global', status=0, iteration=7, corrected_estimated_edm=1e-5,
+                                 execution_seconds=2.)]
+
+        def profile(self, fixed, *, search=True):
+            # A failed attempt, then the fallback that the fit kept.
+            self.records.append(dict(status=2, iteration=3, execution_seconds=1., corrected_estimated_edm=.1))
+            point, record = super().profile(fixed)
+            record.update(iteration=4, execution_seconds=.5, corrected_estimated_edm=2e-5)
+            return point, record
+    plain = scan(Recording(), ['r'], [{'r': 1.5}], nll0=7.)
+    assert all('fit' not in row for row in plain)
+    rows = scan(Recording(), ['r'], [{'r': 1.5}], nll0=7., fit_records=True)
+    assert rows[0]['fit'] == dict(status=0, iterations=7, edm=1e-5, seconds=2., attempts=1)
+    assert rows[1]['fit'] == dict(status=0, iterations=7, edm=2e-5, seconds=1.5, attempts=2)
+    write_multidim_tree(tmp_path/'records.root', rows)
+    write_multidim_tree(tmp_path/'plain.root', plain)
+    with uproot.open(tmp_path/'records.root') as handle, uproot.open(tmp_path/'plain.root') as reference:
+        values = handle['limit'].arrays(library='np')
+        assert set(values)-set(reference['limit'].keys()) == {
+            'jaxFitStatus', 'jaxFitIterations', 'jaxFitEDM', 'jaxFitSeconds', 'jaxFitAttempts'}
+        np.testing.assert_array_equal(values['jaxFitIterations'], [7, 7])
+        np.testing.assert_array_equal(values['jaxFitAttempts'], [1, 2])
+        np.testing.assert_allclose(values['jaxFitEDM'], [1e-5, 2e-5])

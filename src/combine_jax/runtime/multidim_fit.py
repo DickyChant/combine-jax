@@ -275,7 +275,8 @@ def main(request_path, preparation_path, output):
                 report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved,
                                       categories=list(generation.get('saved_indices') or ()),
                                       other_floating=len(config['pois'])-len(scanned)
-                                      if config.get('float_other_pois') else 0, tracked=tracked)
+                                      if config.get('float_other_pois') else 0, tracked=tracked,
+                                      fit_records=config.get('fit_records', False))
                 if minos_pois:
                     report['poi_intervals'] = {p: impacts(driver, p, [p], nll0=nll0, delta_nll=interval_delta(),
                                                           search=config['robust_fit'])[p]['interval']

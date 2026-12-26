@@ -152,6 +152,10 @@ def add_fit_command(commands, goodness=False):
                        help='Seconds after which one global or conditional fit, its RooMultiPdf search included, '
                             'stops as not converged; no fallback continues it. A grid point then has no row, '
                             'as any that does not converge. Default: no limit')
+    extra.add_argument('--jax-save-fit-records', dest='fit_records', action='store_true',
+                       help='--algo none and grid: add to each row of the tree its fit, as the branches '
+                            'jaxFitStatus, jaxFitIterations, jaxFitEDM, jaxFitSeconds and jaxFitAttempts '
+                            '(fallbacks included). The JSON report has them in any case')
     extra.add_argument('--jax-global-restarts', dest='global_restarts', type=int, default=MAX_GLOBAL_RESTARTS,
                        help='Global refits allowed when a grid point, impact lane or interval fit ends more than '
                             '0.01 below the global fit (default %(default)s); each restarts the method from the '
@@ -399,7 +403,7 @@ def request(args):
         host_memory_limit_gib=host_memory_limit_gib(args.host_memory_limit_gib),
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
-        global_restarts=args.global_restarts, fit_seconds=args.fit_seconds,
+        global_restarts=args.global_restarts, fit_seconds=args.fit_seconds, fit_records=args.fit_records,
         save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult and args.algo in FIT_RESULT_ALGOS,
         impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,

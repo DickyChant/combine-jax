@@ -90,14 +90,25 @@ def tracked_values(driver, point, tracked):
     return dict(tracked=dict(tracked, **parameter_values(driver, point, moved)))
 
 
-def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0, tracked=None):
+def fit_summary(records):
+    """A row's fit, for --jax-save-fit-records: the records of its attempts, the last one the fit kept."""
+    last = records[-1]
+    return dict(fit=dict(status=int(last['status']), iterations=int(sum(r.get('iteration', 0) for r in records)),
+                         edm=float(last.get('corrected_estimated_edm', float('nan'))),
+                         seconds=float(sum(r.get('execution_seconds', 0.) for r in records)),
+                         attempts=len(records)))
+
+
+def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0, tracked=None,
+         fit_records=False):
     """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
 
     ``pois`` are the scanned POIs. Every row also writes the parameters
     ``saved`` (--saveSpecifiedNuis, the POIs not scanned with --saveInactivePOI)
     at its own fit, and the RooCategory indices ``categories``
     (--saveSpecifiedIndex) as ``indices``. A point whose fit does not converge has no row, as in
-    Combine, and is listed in ``driver.skipped_points``. quantileExpected counts the scanned POIs and the
+    Combine, and is listed in ``driver.skipped_points``. ``fit_records`` adds each row's ``fit``
+    (``fit_summary``; the best-fit row's is the last global fit). quantileExpected counts the scanned POIs and the
     ``other_floating`` POIs that float in every fit (MultiDimFit's n + nOtherFloatingPoi_).
     """
     from ..tensor.multidim_profile import NonconvergedFit
@@ -111,6 +122,9 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     rows = [dict(parameters=parameter_values(driver, driver.global_point, [*pois, *saved]),
                  deltaNLL=0., quantile=-1., **common, **indices(driver.global_indices),
                  **tracked_values(driver, driver.global_point, tracked))]
+    if fit_records:
+        rows[0].update(fit_summary([r for r in driver.records if r.get('kind') == 'global'][-1:]
+                                   or [dict(status=0)]))
     driver.skipped_points = []
     for point in points:
         if set(point) != set(pois):
@@ -131,7 +145,8 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
             below_global(driver, record, values)
         rows.append(dict(parameters={**point, **parameter_values(driver, values, saved)}, deltaNLL=delta,
                          quantile=float(chdtrc(len(pois)+other_floating, max(0., 2*delta))), **common,
-                         **indices(record.get('discrete_indices')), **tracked_values(driver, values, tracked)))
+                         **indices(record.get('discrete_indices')), **tracked_values(driver, values, tracked),
+                         **(fit_summary(driver.records[first:]) if fit_records else {})))
     return rows
 
 

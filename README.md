@@ -397,6 +397,11 @@ conditional fit, its RooMultiPdf search included, that has run for S seconds: it
 a Hessian in progress is not interrupted, and the batched impact lanes have no limit. Such fits are not kept in
 `--jax-cache-dir`.
 
+The status, iterations, EDM, time and fallbacks of every fit are in the JSON report next to the ROOT file.
+`--jax-save-fit-records` (`--algo none` and `grid`) also writes them per row of the tree, as the branches
+`jaxFitStatus`, `jaxFitIterations`, `jaxFitEDM`, `jaxFitSeconds` and `jaxFitAttempts` (the fit and its
+fallbacks); the best-fit row has the global fit's.
+
 The model must be a RooSimultaneous over channels, which text2workspace writes for every card except a
 counting card with one bin and no `shapes` line (its model is the bin's RooProdPdf). Such a workspace is
 refused with that reason; with the line `shapes * * FAKE` in the card the same likelihood is a
