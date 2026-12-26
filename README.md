@@ -394,7 +394,8 @@ once in this mode (`low_memory_retry` in the JSON report). `--jax-max-iterations
 converge; `--cminFallbackAlgo` then continues it. `--jax-max-fit-seconds S` (MultiDimFit) ends a global or
 conditional fit, its RooMultiPdf search included, that has run for S seconds: it counts as not converged
 (`time_limit` in its record) and no fallback continues it. The fit reads the host clock every few iterations;
-a Hessian in progress is not interrupted, and the batched impact lanes have no limit. Such fits are not kept in
+a Hessian in progress is not interrupted, a RooMultiPdf search ends its pass with one evaluation per remaining
+candidate, and the batched impact lanes have no limit. Such fits are not kept in
 `--jax-cache-dir`.
 
 The status, iterations, EDM, time and fallbacks of every fit are in the JSON report next to the ROOT file.
