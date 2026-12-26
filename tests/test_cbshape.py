@@ -105,10 +105,12 @@ def test_cbshape_root636_integral_is_root_6_36(alpha,power,expected):
     for (low,high),value in zip(((-9.,1.),(-9.,-4.)),expected):
         result=cbshape_math.integral(np.float64(low),np.float64(high),.3,1.2,alpha,power,np,erf,
                                      legacy=False,second_order=False)
-        assert float(result)==float.fromhex(value)
+        # To two units in the last place: the platform's exp and log round the tail differently.
+        reference=float.fromhex(value)
+        assert abs(float(result)-reference)<=2*np.spacing(reference)
         # The tensor kernel of the same convention.
         nodes={'x':('RooRealVar',(),dict(minimum=low,maximum=high))}
         op,fields,_=pack_analytic_query('cb',node,'integral',('x',),{'x':np.zeros(1)},nodes,
             {'m0':0,'sigma':1,'alpha':2,'n':3},lambda name,axis:False,1)
         batch={k:np.asarray(v)[None] for k,v in fields.items()}
-        assert analytic_operation(op,np.array([.3,1.2,alpha,power]),batch)[0,0]==float.fromhex(value)
+        assert abs(analytic_operation(op,np.array([.3,1.2,alpha,power]),batch)[0,0]-reference)<=2*np.spacing(reference)

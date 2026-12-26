@@ -59,16 +59,33 @@ def test_fast_cb_log_branch_and_far_tail_threshold(root,power):
             ref([power,power])
 
 
-def test_fast_cb_native_nonfinite_intermediate_is_not_repaired(root):
+def test_fast_cb_tail_integral_follows_the_loaded_combine(root):
+    from combine_jax.resonance import doublecb_fast_tail
     f=make_fast_cb(root);pdf,variables=f['pdf'],f['variables']
     variables[3].setRange(.1,5.);variables[3].setVal(1.00002)
     variables[2].setVal(.8)
     registry=default_registry();nodes=registry.export([pdf]);ctx=Evaluation(nodes,registry,(),())
+    assert nodes['fastcb'].attrs['tail']==doublecb_fast_tail()
     integral=pdf.createIntegral(root.RooArgSet(f['x']))
-    # n just outside the logarithmic branch can underflow the source's
-    # intermediate fast_pow. Retain a nonfinite result instead of smoothing it.
-    assert not np.isfinite(integral.getVal())
-    assert not np.isfinite(ctx.integral('fastcb',('fcx',)))
+    native,ours=integral.getVal(),float(ctx.integral('fastcb',('fcx',)))
+    if doublecb_fast_tail()=='product':
+        # Combine from v11.1.0: r^n b^(1-n), finite for n just above the logarithmic branch.
+        np.testing.assert_allclose(ours,native,rtol=3e-12)
+        # (Not within 1e-7 of 1.00001: the logarithmic branch joins with a step of order n-1.)
+        for power in (1.00002,1.0003,1.0006,1.002):
+            variables[3].setVal(power)
+            function=jax.jit(lambda t:Evaluation(nodes,registry,('fcn1',),t).integral('fastcb',('fcx',)))
+            np.testing.assert_allclose(function(np.array([power])),integral.getVal(),rtol=3e-12)
+            def ref(t):
+                variables[3].setVal(float(t[0]));return integral.getVal()
+            fd=finite_difference(ref,np.array([power]),np.full(1,1e-7))
+            # The native difference of two tail terms over n-1 limits the finite difference.
+            np.testing.assert_allclose(jax.grad(function)(np.array([power])),fd,rtol=1e-3,atol=1e-7)
+    else:
+        # Earlier Combine: the inner fast_pow underflows. Retain a nonfinite result instead of
+        # smoothing it.
+        assert not np.isfinite(native)
+        assert not np.isfinite(ours)
 
 
 @pytest.mark.parametrize('conditional',[False,True])
