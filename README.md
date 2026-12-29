@@ -236,7 +236,7 @@ The data are either the Asimov dataset generated with `-t -1`, or an existing da
 the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
-takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
+takes the dataset it is given: `-t -1` (with `--toysFrequentist` the [post-fit Asimov](#post-fit-asimov)), `-D`, or `data_obs` when neither is given. Blinding
 is the user's choice of dataset; the report records whether observed data were read (a
 selected dataset counts as observed unless its name contains `asimov`). As in Combine.cc, `-t -1` with
 `--setParameters` or `--expectSignal` generates from the full model: a POI `r` without a literal `r=` or
@@ -530,8 +530,8 @@ need one secant update: the AsymptoticLimits fits and all fits of models with Ro
 indices. `batched` impact lanes start from the conditional covariance.
 
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
-with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
-Asimov dataset. Native Combine can then start from that fit:
+with a `MultiDimFit` snapshot of the combine-jax global fit, and the dataset
+fitted: the generated Asimov or the data. Native Combine can then start from that fit:
 
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --setParameters r=1 \
@@ -541,13 +541,36 @@ combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH120.root -w w \
 ```
 
 The snapshot holds every workspace variable and category, as Combine's own does:
-fitted values for the floating parameters, unchanged nominal values for global
-observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather than
+fitted values for the floating parameters, the solved autoMCStats parameters and
+the chosen RooMultiPdf indices, unchanged values for global observables and frozen
+parameters. For the pre-fit Asimov, use `-D combine_jax_asimov_nominal` rather than
 `-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
 Asimov the global fit is the nominal point, so the snapshot gains little there;
 it pays off for fits whose minimum is far from the starting values.
-`--saveWorkspace` is not yet available with profiled RooMultiPdf indices or
-`--algo batch-impacts`.
+`--saveWorkspace` is not available with `--algo batch-impacts` or toys.
+
+### Post-fit Asimov
+
+`-t -1 --toysFrequentist` fits the Asimov dataset of a fit to data, as Combine: native Combine fixes every POI at
+its value, fits the rest to the data (`-D`, default `data_obs`), generates the Asimov there and moves the global
+observables to the fitted nuisance parameters; the fits of combine-jax start from that point with the POIs
+floating. All algorithms take it, and `--toysFile` reads one that `combine --saveToys` wrote. With
+`--bypassFrequentistFit` there is no fit to data: the current values are taken, for instance from the
+snapshot of a combine-jax fit. The two steps below give the same dataset as the single command, with the fit
+to data in combine-jax:
+
+```bash
+# The fit to data with the POI fixed at 1, saved as a snapshot
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r --setParameters r=1 --freezeParameters r \
+  --algo none --saveWorkspace -n Postfit
+# The post-fit Asimov at r = 1 and its scan
+combine-jax -M MultiDimFit higgsCombinePostfit.MultiDimFit.mH120.root --snapshotName MultiDimFit \
+  --redefineSignalPOIs r -t -1 --toysFrequentist --bypassFrequentistFit --setParameters r=1 \
+  --setParameterRanges r=0,3 --algo grid --points 20
+```
+
+A snapshot of a fit with floating POIs holds their values fitted to the data: without `--setParameters` or
+`--expectSignal` the Asimov is then generated at those, as in Combine.
 
 The inference branch also supplies `--scan-backend jax` and
 `--impacts-backend jax`, with separate targets and unchanged merge/plot loaders:

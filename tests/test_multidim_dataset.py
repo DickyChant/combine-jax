@@ -38,8 +38,7 @@ def test_selected_dataset_and_snapshot(parse):
     assert generated['run'] == 'expected' and generated['dataset'] is None and generated['snapshot'] is None
     observed = parse(['--algo', 'singles', '-D', 'data_obs'])
     assert observed['dataset']['kind'] == 'observed' and observed['dataset']['observed_data_accessed']
-    with pytest.raises(ValueError, match='not yet supported on a workspace dataset'):
-        parse(['--algo', 'singles', '-D', 'toys/toy_asimov', '--saveWorkspace'])
+    assert parse(['--algo', 'singles', '-D', 'toys/toy_asimov', '--saveWorkspace'])['save_workspace']
 
 
 def test_native_runtime_definitions(parse):

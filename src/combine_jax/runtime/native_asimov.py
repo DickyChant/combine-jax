@@ -401,8 +401,9 @@ def minos_error_level(R, pdf):
     return .5*R.Math.chisquared_quantile_c(1-.68, 1)
 
 
-def toy_state(R, ws, mc, handle, frequentist, generated):
-    """Combine's state at the start of toy 1's fit: the 'clean' snapshot, with the toy's global observables.
+def toy_state(R, ws, mc, handle, frequentist, generated, name='toys/toy_1'):
+    """Combine's state at the start of the fit of toy 1, or of the Asimov (``name``): the 'clean' snapshot,
+    with its global observables.
 
     With --toysFrequentist the toys come from a fit to data (or, with --bypassFrequentistFit, from the values
     at hand), and every toy fit starts from its nuisance parameters. ``generated`` files (written by the
@@ -411,9 +412,9 @@ def toy_state(R, ws, mc, handle, frequentist, generated):
     """
     if not frequentist:
         return
-    snapshot = handle.Get('toys/toy_1_snapshot')
+    snapshot = handle.Get(name+'_snapshot')
     if not snapshot:
-        raise ValueError('Snapshot of global observables toy_1_snapshot not found in '+handle.GetName())
+        raise ValueError(f"Snapshot of global observables {name.split('/')[-1]}_snapshot not found in "+handle.GetName())
     observed = {v.GetName(): float(v.getVal()) for v in snapshot}
     if generated:
         source = handle.Get('w')
@@ -548,8 +549,8 @@ def generate(request_path, directory):
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    # GoodnessOfFit has no scan: a frozen POI is just a constant there, as in Combine.
-    frozen = freeze_parameters(ws, config, nuisances, [] if goodness else requested_pois)
+    # GoodnessOfFit and --algo none have no scan: a frozen POI is just a constant there, as in Combine.
+    frozen = freeze_parameters(ws, config, nuisances, [] if goodness or config.get('freeze_pois') else requested_pois)
     if multidim and config.get('expect_signal') is not None:
         apply_expect_signal(ws, config['expect_signal'])
     toys = config.get('toys_file')
@@ -557,7 +558,8 @@ def generate(request_path, directory):
         toys_handle = R.TFile.Open(toys, 'READ')
         if not toys_handle or toys_handle.IsZombie():
             raise OSError(toys)
-        toy_state(R, ws, mc, toys_handle, config.get('toys_frequentist'), config.get('toys_generated'))
+        toy_state(R, ws, mc, toys_handle, config.get('toys_frequentist'), config.get('toys_generated'),
+                  config['dataset']['name'])
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
@@ -608,9 +610,13 @@ def generate(request_path, directory):
             data = (toys_handle if toys else handle).Get(name)
             if not data or not data.InheritsFrom('RooAbsData'):
                 raise ValueError('Dataset not found in the workspace or the input file: '+name)
-            name = 'combine_jax_selected_data'
-            if ws.data(name):
-                raise ValueError('Reserved dataset name already exists')
+            if (config.get('toys') == -1 and config.get('toys_generated') and deviation
+                    and deviation['variable_width_channels']):
+                # The state is the one the post-fit Asimov was generated at (toy_state).
+                data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
+            # A workspace that an earlier run saved (--saveWorkspace) may hold its own selected dataset.
+            name = next(n for n in itertools.chain(['combine_jax_selected_data'], (
+                f'combine_jax_selected_data_{i}' for i in itertools.count(2))) if not ws.data(n))
             if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
                 raise RuntimeError('Selected dataset import failed')
             data = ws.data(name)
@@ -640,7 +646,8 @@ def generate(request_path, directory):
     if config.get('gof_fixed_poi') is not None:
         poi.setVal(config['gof_fixed_poi'])  # after the generation, which has its own signal strength
     fixed_pois = fix_pois(ws, [poi.GetName()] if config.get('gof_fixed_poi') is not None
-                          else config.get('fixed_pois', []))
+                          else [*config.get('fixed_pois', []), *(p for p in requested_pois if p in frozen
+                                                                and config.get('freeze_pois'))])
     saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
                                                    requested_pois)
     nll0 = toy_nll0 = None
@@ -675,7 +682,7 @@ def generate(request_path, directory):
             if not math.isfinite(toy_nll0[-1]):
                 raise RuntimeError(f'Nonfinite native initial NLL of toy {i}')
         if toys and config.get('toys_frequentist'):
-            for v in toys_handle.Get('toys/toy_1_snapshot'):
+            for v in toys_handle.Get(config['dataset']['name']+'_snapshot'):
                 ws.var(v.GetName()).setVal(v.getVal())
         for variable_name, bounds in removed_bounds.items():
             variable = ws.var(variable_name)

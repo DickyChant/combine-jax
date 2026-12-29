@@ -45,13 +45,6 @@ def import_stage(tmp_path, workspace, config=None, generation=None, **change):
             json.loads(preparation.read_text()) if preparation.exists() else None)
 
 
-def test_save_workspace_stops_on_profiled_indices_at_import(multipdf_path, tmp_path):  # noqa: F811
-    # --discrete-policy profile is the default, so the request cannot know whether a RooMultiPdf is
-    # profiled; the importer does, and stops before any fit.
-    code, output, _ = import_stage(tmp_path, multipdf_path, save_workspace=True)
-    assert code and '--saveWorkspace does not yet record profiled RooMultiPdf choices' in output
-
-
 @pytest.mark.parametrize('pattern', ['pdf_index', 'var{pdf_.*}'])
 def test_a_frozen_index_keeps_its_value_and_is_not_profiled(multipdf_path, tmp_path, pattern):  # noqa: F811
     from combine_jax.root_io import load_root

@@ -1,5 +1,6 @@
 """Toys (-t N) and GoodnessOfFit: Combine's own toys, one import and one compiled fit, Combine's results."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ import pytest
 
 from combine_jax.runtime import multidim_options
 from combine_jax.runtime.multidim_options import request
+from test_discrete_masks import multipdf_path  # noqa: F401  (fixture)
 
 CARD = '''imax * number of bins
 jmax * number of processes minus 1
@@ -94,12 +96,19 @@ def test_toy_options():
     # Combine.cc: r not given is generated at --expectSignal's default, 0, for toys too.
     assert parse('--redefineSignalPOIs', 'r', '-t', '2')['expect_signal'] == 0.
     assert not parse('--redefineSignalPOIs', 'r', '-t', '2', '--toysFile', 'toys.root')['toys_generated']
-    for words, message in ((['-t', '-1', '--toysFrequentist'], 'post-fit Asimov'), (['--saveToys'], 'needs -t N'),
+    for words, message in ((['-t', '-1', '--saveToys'], 'need --toysFrequentist'), (['--saveToys'], 'needs -t N'),
+                           (['-t', '-1', '--toysNoSystematics'], 'needs -t N'),
+                           (['-t', '-1', '-D', 'data_obs'], 'at most one'),
                            (['-t', '2', '--toysFrequentist', '--toysNoSystematics'], 'same time'),
                            (['-t', '2', '--algo', 'impact', '-P', 'lumi'], 'none, grid and singles'),
                            (['-t', '2', '--saveFitResult'], 'one fit'), (['-t', '-3'], 'number of toys')):
         with pytest.raises(ValueError, match=message):
             parse(*base, *words)
+    postfit = parse(*base, '-t', '-1', '--toysFrequentist', '--algo', 'batch-impacts')
+    assert (postfit['toys'], postfit['toys_generated'], postfit['background_only']) == (-1, True, False)
+    assert postfit['dataset'] == dict(name='toys/toy_asimov', kind='asimov', observed_data_accessed=True)
+    bypass = parse('--redefineSignalPOIs', 'r', '-t', '-1', '--toysFrequentist', '--bypassFrequentistFit')
+    assert bypass['expect_signal'] == 0. and not bypass['dataset']['observed_data_accessed']
     fit = parse('--algo', 'saturated', '--fixedSignalStrength', '0.5', goodness=True)
     assert fit['goodness_of_fit'] == 'saturated' and fit['pois'] == ['r']
     assert fit['workspace_pois'] and fit['gof_fixed_poi'] == .5 and not fit['optimize_bounds']
@@ -196,3 +205,93 @@ def test_saturated_goodness_of_fit_matches_combine(mixed, mode):
     native, jax = tree(mixed, 'Native'+name), tree(mixed, 'Jax'+name)
     assert jax['iToy'].tolist() == native['iToy'].tolist()
     np.testing.assert_allclose(jax['limit'], native['limit'], rtol=0, atol=5e-4)
+
+
+GRID = ['--redefineSignalPOIs', 'r', '--setParameterRanges', 'r=0,3', '-m', '125', '--algo', 'grid', '--points', '3',
+        '--alignEdges', '1', '--saveNLL', '--trackParameters', 'rgx{.*}']
+
+
+def assert_same_fits(jax, native, tolerance=2e-4):
+    assert jax['iToy'].tolist() == native['iToy'].tolist() and len(jax['r']) == len(native['r'])
+    for n in ('deltaNLL', 'nll'):
+        np.testing.assert_allclose(jax[n], native[n], rtol=0, atol=tolerance, err_msg=n)
+    np.testing.assert_allclose(jax['r'], native['r'], rtol=0, atol=.01)
+    for n in (n for n in native if n.startswith('trackedParam_')):
+        scale = 10. if n.endswith('_norm') or n == 'trackedParam_ctl' else 1.
+        np.testing.assert_allclose(jax[n], native[n], rtol=0, atol=.03*scale, err_msg=n)
+
+
+@pytest.mark.parametrize('mode', [['--setParameters', 'r=1'], ['--expectSignal', '0.5'], [],
+                                  ['--setParameters', 'r=1,tilt=0.7,scale=-0.5', '--bypassFrequentistFit']])
+def test_postfit_asimov_matches_combine(root, mixed, mode):
+    """-t -1 --toysFrequentist: Combine's Asimov at its fit to data, its global observables, its fits."""
+    name = 'P'+str(len(''.join(mode)))
+    words = ['-M', 'MultiDimFit', 'ws.root', '-t', '-1', '--toysFrequentist', *mode, *GRID]
+    combine(mixed, *words, '-n', 'Native'+name, '--saveToys')
+    combine_jax(mixed, *words, '-n', 'Jax'+name)
+    native, jax = tree(mixed, 'Native'+name), tree(mixed, 'Jax'+name)
+    assert native['iToy'].tolist() == [-1]*4
+    (path,), (report,) = mixed.glob(f'higgsCombineNative{name}.*.root'), mixed.glob(f'higgsCombineJax{name}.*.json')
+    generation = json.loads(report.read_text())['fit']['preparation']['generation']
+    handle = root.TFile.Open(str(path))
+    moved = {v.GetName(): v.getVal() for v in handle.Get('toys/toy_asimov_snapshot')}
+    assert any(abs(moved[n]) > .01 for n in ('tilt_In', 'scale_In'))
+    assert generation['globals'].keys() == moved.keys()
+    for n, value in moved.items():
+        np.testing.assert_allclose(generation['globals'][n], value, rtol=0, atol=1e-6, err_msg=n)
+    np.testing.assert_allclose(generation['dataset']['sum_weights'], handle.Get('toys/toy_asimov').sumEntries(), rtol=1e-9)
+    handle.Close()
+    assert_same_fits(jax, native)
+
+
+def snapshot(root, path, name='MultiDimFit'):
+    handle = root.TFile.Open(str(path))
+    ws = handle.Get('w')
+    assert ws.loadSnapshot(name)
+    values = {v.GetName(): v.getVal() for v in ws.allVars()}
+    values.update({c.GetName(): c.getIndex() for c in ws.allCats()})
+    handle.Close()
+    return values
+
+
+def test_postfit_asimov_from_a_saved_fit_to_data(root, mixed):
+    """The fit to data in combine-jax with r fixed, its snapshot, then the Asimov at it: Combine's in one command."""
+    fit = ['-M', 'MultiDimFit', 'ws.root', '--redefineSignalPOIs', 'r', '--setParameters', 'r=1', '--freezeParameters',
+           'r', '-m', '125', '--algo', 'none', '--saveWorkspace']
+    combine(mixed, *fit, '-n', 'NativeData')
+    combine_jax(mixed, *fit, '-n', 'JaxData')
+    native, jax = (snapshot(root, mixed/f'higgsCombine{n}Data.MultiDimFit.mH125.root') for n in ('Native', 'Jax'))
+    assert jax['r'] == native['r'] == 1. and set(native) <= set(jax)
+    assert any(n.startswith('prop_bin') and abs(v) > .05 for n, v in native.items())
+    for n, value in native.items():
+        scale = 10. if n.endswith('_norm') or n == 'ctl' else 1.
+        if n not in ('m', 'CMS_channel', 'CMS_th1x'):
+            np.testing.assert_allclose(jax[n], value, rtol=0, atol=.03*scale, err_msg=n)
+    generation = ['-t', '-1', '--toysFrequentist', '--setParameters', 'r=1', *GRID]
+    combine_jax(mixed, '-M', 'MultiDimFit', 'higgsCombineJaxData.MultiDimFit.mH125.root', '--snapshotName', 'MultiDimFit',
+                '--bypassFrequentistFit', *generation, '--saveWorkspace', '-n', 'JaxTwo')
+    combine(mixed, '-M', 'MultiDimFit', 'ws.root', *generation, '-n', 'NativeOne')
+    assert_same_fits(tree(mixed, 'JaxTwo'), tree(mixed, 'NativeOne'), 1e-3)
+    # An earlier snapshot and dataset in the file are no obstacle, and Combine reads the saved file.
+    combine_jax(mixed, '-M', 'MultiDimFit', 'higgsCombineJaxTwo.MultiDimFit.mH125.root', '--snapshotName', 'MultiDimFit',
+                '--bypassFrequentistFit', *generation, '--saveWorkspace', '-n', 'JaxThree')
+    combine(mixed, '-M', 'MultiDimFit', 'higgsCombineJaxData.MultiDimFit.mH125.root', '-w', 'w', '--snapshotName',
+            'MultiDimFit', '--bypassFrequentistFit', *generation, '-n', 'NativeTwo')
+    assert_same_fits(tree(mixed, 'JaxTwo'), tree(mixed, 'NativeTwo'))
+
+
+def test_saved_snapshot_holds_the_profiled_indices(root, multipdf_path, tmp_path):  # noqa: F811
+    words = ['-M', 'MultiDimFit', str(multipdf_path), '--redefineSignalPOIs', 'r', '-m', '125', '--algo', 'none',
+             '--saveWorkspace', '--saveNLL', '--cminDefaultMinimizerStrategy', '0', '--setParameters']
+    combine(tmp_path, *words, 'pdf_index=0', '-n', 'NativeZero')
+    combine(tmp_path, *words, 'pdf_index=1', '-n', 'NativeOne')
+    combine_jax(tmp_path, *words, 'pdf_index=1', '-n', 'Jax')
+    zero, one, jax = (snapshot(root, tmp_path/f'higgsCombine{n}.MultiDimFit.mH125.root')
+                      for n in ('NativeZero', 'NativeOne', 'Jax'))
+    # The fit moves the index from its start, 1.
+    assert jax['pdf_index'] == one['pdf_index'] == zero['pdf_index'] == 0
+    # From index 1 Combine stops .18 above the minimum, with the slope of the exponential it chose at its start
+    # value; combine-jax's snapshot is the minimum Combine finds from index 0.
+    assert tree(tmp_path, 'Jax')['nll'][0] < tree(tmp_path, 'NativeOne')['nll'][0]+1e-4
+    for n in ('r', 'multi_slope', 'lumi', 'background_norm'):
+        np.testing.assert_allclose(jax[n], zero[n], rtol=0, atol=.01, err_msg=n)

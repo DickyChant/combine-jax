@@ -397,6 +397,12 @@ def main(request_path, preparation_path, output):
         report['global_restarts'] = restarted
         if not rows and numbered:
             raise RuntimeError('No toy fit converged')
+        if config.get('save_workspace'):
+            # What the snapshot holds beside the fitted parameters: the solved autoMCStats parameters and
+            # the chosen RooMultiPdf indices.
+            report['global_profiles'] = driver.profile_values(driver.global_point) if driver.profile_names else {}
+            report['global_indices'] = (dict(zip(driver.categories, np.asarray(
+                jax.device_get(driver.global_indices)).astype(int).tolist(), strict=True)) if driver.categories else {})
         if config.get('save_fit_result'):
             # The POIs' intervals, as Combine's Minos or --robustFit search sets them in fit_mdf.
             intervals = ({n: r['interval'] for n, r in report['impact_results'].items()}

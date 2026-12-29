@@ -58,12 +58,14 @@ class import_toys:
     its global observables and, for GoodnessOfFit, the saturated NLL."""
 
     def __new__(cls, root, workspace, config, name, data, directory):
-        return super().__new__(cls) if config.get('toys_file') or config.get('goodness_of_fit') else None
+        return super().__new__(cls) if (config.get('toys') or 0) > 0 or config.get('goodness_of_fit') else None
 
     def __init__(self, root, workspace, config, name, data, directory):
         from ..toys import ToyData, binning_edges, channel_axes, read_toys
         axes, category = channel_axes(workspace)
-        if config.get('toys_file'):
+        # An Asimov (-t -1) of a toy file is the workspace's selected dataset, not a numbered toy.
+        self.numbered = (config.get('toys') or 0) > 0
+        if self.numbered:
             handle = root.TFile.Open(config['toys_file'], 'READ')
             self.toys = read_toys(handle, workspace, config['toys'], frequentist=config['toys_frequentist'])
             handle.Close()
@@ -71,7 +73,6 @@ class import_toys:
             from ..data import bind_channels
             self.toys = [ToyData(name, bind_channels(data, category, axes))]
         self.edges = binning_edges(workspace, axes) if config.get('goodness_of_fit') else None
-        self.numbered = bool(config.get('toys_file'))
         self.directory, self.records = directory, []
 
     def import_options(self):
@@ -155,9 +156,6 @@ def main(request_path, generation_path, directory):
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':
         raise NotImplementedError('RooMultiPdf requires explicit --discrete-policy profile or fixed')
-    if config.get('save_workspace') and any(c.get('profiled') for c in choices.values()):
-        raise NotImplementedError('--saveWorkspace does not yet record profiled RooMultiPdf choices: freeze the '
-                                  'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_asimov'] = dict(

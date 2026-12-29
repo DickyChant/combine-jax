@@ -1,9 +1,10 @@
-"""Native --saveWorkspace: the generated Asimov workspace plus a MultiDimFit snapshot.
+"""Native --saveWorkspace: the fitted workspace, with its dataset, plus a MultiDimFit snapshot.
 
 Runs in the native stack (CMSSW Python 3.9 compatible), after the fit. Like
 Combine's MultiDimFit --saveWorkspace, the snapshot holds every workspace
-variable and category: fitted values for the floating parameters, unchanged
-values (nominal global observables, frozen parameters) for the rest. Combine
+variable and category: fitted values for the floating parameters, the solved
+autoMCStats parameters and the chosen RooMultiPdf indices, unchanged values
+(global observables, frozen parameters) for the rest. Combine
 can then start from the combine-jax best fit:
 
     combine -M MultiDimFit -d <output> -w w --snapshotName MultiDimFit -D <dataset> ...
@@ -35,25 +36,35 @@ def save_workspace(R, generation, fit, output):
     """Add workspace `w` with the fitted snapshot to an existing output ROOT file."""
     if digest(generation['workspace']) != generation['workspace_sha256']:
         raise ValueError('Generated Asimov workspace changed after generation')
-    values = fit['global_values']
+    values = {**fit['global_values'], **fit.get('global_profiles', {})}
+    indices = fit.get('global_indices', {})
+    # Combine fits the optimizeBounds nuisances without their ranges (FitterAlgoBase.cc:700-711): their
+    # values may lie outside, in its snapshot too.
+    unbounded = set(generation.get('optimized_nuisance_bounds', ()))-set(generation.get('frozen_parameters', ()))
     source = R.TFile.Open(generation['workspace'], 'READ')
     if not source or source.IsZombie():
         raise OSError(generation['workspace'])
     try:
         ws = source.Get('w')
         if not ws or not ws.data(generation['dataset']['name']):
-            raise ValueError('Generated workspace lacks its Asimov dataset')
-        if ws.getSnapshot(SNAPSHOT):
-            raise ValueError('Generated workspace already has a '+SNAPSHOT+' snapshot')
+            raise ValueError('Generated workspace lacks its dataset')
         unchanged = {v.GetName(): float(v.getVal()) for v in ws.allVars() if v.GetName() not in values}
         for name, value in values.items():
             variable = ws.var(name)
             if not variable:
                 raise ValueError('Fitted parameter is not a workspace variable: '+name)
+            if name in unbounded:
+                variable.removeMin()
+                variable.removeMax()
             assign(variable, value, name)
+        for name, index in indices.items():
+            category = ws.cat(name)
+            if not category or not category.hasIndex(index):
+                raise ValueError('Invalid chosen index for '+name)
+            category.setIndex(index)
         state = R.RooArgSet(ws.allVars())
         state.add(ws.allCats())
-        ws.saveSnapshot(SNAPSHOT, state)
+        ws.saveSnapshot(SNAPSHOT, state)  # replaces the one of an earlier fit, as Combine
         target = R.TFile.Open(str(output), 'UPDATE')
         if not target or target.IsZombie():
             raise OSError(output)
@@ -77,6 +88,9 @@ def save_workspace(R, generation, fit, output):
         for name, value in unchanged.items():
             if saved.var(name).getVal() != value:
                 raise RuntimeError('Unfitted value differs on reopen: '+name)
+        for name, index in indices.items():
+            if saved.cat(name).getIndex() != index:
+                raise RuntimeError('Chosen index differs on reopen: '+name)
         categories = {c.GetName(): int(c.getIndex()) for c in saved.allCats()}
     finally:
         check.Close()
