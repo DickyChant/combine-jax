@@ -507,6 +507,7 @@ class MultiDimProfiler(ProfileCompiler):
         fit's own executable unless its strategy needs another (``fallback_program``)."""
         import jax
         result, record = self._attempt(key, coordinates, fixed, arrays)
+        used = key, coordinates, None
         failed = []
         plans = fallback_plan(self._fallbacks, self._minimizer_tolerance, self._validations[key]) \
             if self._fallbacks and record['status'] != 0 and not record.get('time_limit') else []
@@ -537,13 +538,73 @@ class MultiDimProfiler(ProfileCompiler):
                 restart = seeded(c, reference, self._seed(reference[0], arrays))
             restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up, plan['edm_validation'])))
             result, record = self._attempt(name, restart, fixed, arrays, fallback=plan)
+            used = name, restart, plan
         if record['status'] != 0:
             raise NonconvergedFit(record)
+        result, record = self._continue_stalled(result, record, used, fixed, arrays)
         for earlier in failed:
             earlier['rescued_by_fallback'] = record['fallback']
         return result, record
 
-    def _attempt(self, key, coordinates, fixed, arrays, fallback=None):
+    def _continue_stalled(self, result, record, used, fixed, arrays):
+        """Continue a converged fit whose exact curvature along single parameters shows that its estimated EDM
+        was false (``stalled.py``), from its end point, those parameters rescaled by that curvature. The
+        record of the fit left behind lists them as ``stalled``, its continuation's as ``continues_stalled``. A continuation that fails keeps the lowest
+        fit found. Not for fits that search RooMultiPdf indices, nor with an exact-Hessian EDM."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from .stalled import (CANDIDATES, MAX_CONTINUATIONS, STALLED_DROP, make_second_derivatives,
+                              single_parameter_drop, steep_parameters)
+        name, coordinates, plan = used
+        if 'projected_gradient' not in result or self._validations[name] == 'exact_hessian':
+            return result, record
+        free = np.asarray(jax.device_get(coordinates['free_indices'][0]))
+        for _ in range(MAX_CONTINUATIONS):
+            steep = steep_parameters(jax.device_get(result['projected_gradient'][0]))
+            if not steep or record.get('time_limit'):
+                break
+            point = result['values'][0]
+            indices = np.full(CANDIDATES, free[steep[0]], dtype=np.int32)
+            indices[:len(steep)] = free[steep]
+            arguments = (point, jnp.asarray(indices), arrays)
+            while 'second_derivatives' not in self.executables:
+                try:
+                    self.executables['second_derivatives'] = self._compile(
+                        jax.jit(make_second_derivatives(self._function)), arguments, 'second_derivatives',
+                        self._compiler_memory_limit_gib)
+                except MemoryError:
+                    if not self._economize('gradient'):
+                        record['stalled_check'] = 'skipped: static memory guard'
+                        return result, record
+            second = np.asarray(jax.device_get(self.executables['second_derivatives'](*arguments)))
+            slope, values = (np.asarray(jax.device_get(v)) for v in (result['free_gradient'][0], point))
+            low, high = (np.asarray(jax.device_get(coordinates[n][0])) for n in ('physical_lower', 'physical_upper'))
+            found = []
+            scale = np.ones(len(self.names))
+            scale[free] = np.asarray(jax.device_get(coordinates['scale'][0]))
+            for position, h in zip(steep, second):
+                i = int(free[position])
+                drop = single_parameter_drop(values[i], slope[position], h, low[position], high[position])
+                if h > 0:
+                    scale[i] = 1/np.sqrt(h)
+                if drop > STALLED_DROP:
+                    found.append(dict(parameter=self.names[i], value=float(values[i]), gradient=float(slope[position]),
+                                      second_derivative=float(h), expected_drop=drop))
+            if not found:
+                break
+            record['stalled'] = found
+            coordinates = seeded(coordinates, result['values'], jnp.asarray(scale))
+            continued, new = self._attempt(name, coordinates, fixed, arrays, fallback=plan,
+                                           note=dict(continues_stalled=found))
+            if new['status'] != 0 or new['value'] > record['value']:
+                new['rescued_by_fallback'] = 'the fit it continued'  # which is kept
+                self.records.append(self.records.pop(self.records.index(record)))
+                break
+            result, record = continued, new
+        return result, record
+
+    def _attempt(self, key, coordinates, fixed, arrays, fallback=None, note=None):
         import jax
         from .progress import deadline, fit_finished, task
         executable = self._fit_executable(key)  # with --jax-low-memory it may compile here
@@ -560,7 +621,7 @@ class MultiDimProfiler(ProfileCompiler):
                   'hessian_edm', 'edm_curvature_validated', 'hessian_evaluations')
         fields += tuple(n for n in ('inverse_uncertainty', 'hessian_made_posdef') if n in result)
         record = {n: v.item() for n, v in jax.device_get({n: result[n][0] for n in fields}).items()}
-        record.update(kind=key.split('_fallback')[0], fixed=dict(fixed), execution_seconds=elapsed)
+        record.update(kind=key.split('_fallback')[0], fixed=dict(fixed), execution_seconds=elapsed, **(note or {}))
         if fallback is not None:
             record.update(fallback=fallback['option'], fallback_tolerance=fallback['tolerance'],
                           fallback_edm_validation=fallback['edm_validation'],

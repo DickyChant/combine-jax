@@ -529,6 +529,12 @@ seed's EDM hid impacts of 0.1-0.2 sigma_r. Fits that start from the identity met
 need one secant update: the AsymptoticLimits fits and all fits of models with RooMultiPdf
 indices. `batched` impact lanes start from the conditional covariance.
 
+A fit whose estimated EDM passes with a steep gradient left (strategy 0 or 1, no search over RooMultiPdf indices)
+is checked with the exact second derivatives of its steepest parameters. If one parameter alone would lower the
+NLL by more than 0.01, the fit continues from there with those parameters rescaled (`continues_stalled` in the
+JSON report). This happens next to a singular bound, such as an autoMCStats yield multiplier stepping to
+near 0. Other fits are unchanged.
+
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the dataset
 fitted: the generated Asimov or the data. Native Combine can then start from that fit:
