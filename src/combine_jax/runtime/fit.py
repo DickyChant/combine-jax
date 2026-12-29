@@ -54,7 +54,8 @@ def main(request_path, preparation_path, output):
     resource.setrlimit(resource.RLIMIT_STACK,(stack[1],stack[1]))
     config = json.loads(Path(request_path).read_text())
     if config['backend'] == 'gpu':
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+        from .cpu_threads import idle_cpus
+        os.sched_setaffinity(0, idle_cpus(8))
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
     from ..tensor.bundle import TensorBundle

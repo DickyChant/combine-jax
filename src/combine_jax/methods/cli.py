@@ -54,7 +54,8 @@ def run_limit(args):
     if args.backend == 'gpu':
         for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS'):
             os.environ[name] = '1'
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+        from ..runtime.cpu_threads import idle_cpus
+        os.sched_setaffinity(0, idle_cpus(8))
     import jax
     import jaxlib
     assert jax.config.x64_enabled

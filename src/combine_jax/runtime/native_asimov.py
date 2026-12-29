@@ -20,8 +20,10 @@ import sys
 import time
 
 if __package__:
+    from .cpu_threads import idle_cpus
     from .native_library import CMSSW_NATIVE, digest, load_library
 else:  # Run by the native stack's Python, beside native_library.py.
+    from cpu_threads import idle_cpus
     from native_library import CMSSW_NATIVE, digest, load_library
 
 
@@ -465,7 +467,7 @@ def generate(request_path, directory):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
-    os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
+    os.sched_setaffinity(0, idle_cpus(1))
     import ROOT as R
     version = config['native_version']
     library, include = load_library(R, version, config.get('native_mode'), config['native_library_sha256'])

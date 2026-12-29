@@ -686,8 +686,9 @@ combine-jax scan model --device cpu --threads 2 --poi kl --points -15 1 10 26 -o
 ```
 
 For CPU fits, reserve the worker CPUs and RAM before starting. `--threads N`
-selects the first N **logical CPUs in the existing affinity**, without widening
-a scheduler or `taskset` allocation. It sets OMP/OpenBLAS/MKL and XLA CPU pool
+selects the N least busy **logical CPUs in the existing affinity**, without widening
+a scheduler or `taskset` allocation, so jobs that share a worker without a CPU mask of
+their own do not all take its first CPUs. It sets OMP/OpenBLAS/MKL and XLA CPU pool
 configuration before NumPy/JAX starts. It overrides `COMBINE_JAX_CPU_THREADS=N`;
 without either setting, the caller's affinity and environment are preserved.
 The runtime launcher preserves caller `XLA_FLAGS` and thread variables across

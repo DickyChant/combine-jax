@@ -107,7 +107,8 @@ def main(request_path, generation_path, directory):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
-    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+    from .cpu_threads import idle_cpus
+    os.sched_setaffinity(0, idle_cpus(8))
     import jax
     if not jax.config.x64_enabled or any(d.platform != 'cpu' for d in jax.devices()):
         raise RuntimeError('Importer requires float64 CPU JAX')
