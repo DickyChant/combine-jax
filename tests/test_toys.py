@@ -211,10 +211,10 @@ GRID = ['--redefineSignalPOIs', 'r', '--setParameterRanges', 'r=0,3', '-m', '125
         '--alignEdges', '1', '--saveNLL', '--trackParameters', 'rgx{.*}']
 
 
-def assert_same_fits(jax, native, tolerance=2e-4):
+def assert_same_fits(jax, native, tolerance=2e-4, relative=0.):
     assert jax['iToy'].tolist() == native['iToy'].tolist() and len(jax['r']) == len(native['r'])
     for n in ('deltaNLL', 'nll'):
-        np.testing.assert_allclose(jax[n], native[n], rtol=0, atol=tolerance, err_msg=n)
+        np.testing.assert_allclose(jax[n], native[n], rtol=relative, atol=tolerance, err_msg=n)
     np.testing.assert_allclose(jax['r'], native['r'], rtol=0, atol=.01)
     for n in (n for n in native if n.startswith('trackedParam_')):
         scale = 10. if n.endswith('_norm') or n == 'trackedParam_ctl' else 1.
@@ -237,11 +237,37 @@ def test_postfit_asimov_matches_combine(root, mixed, mode):
     moved = {v.GetName(): v.getVal() for v in handle.Get('toys/toy_asimov_snapshot')}
     assert any(abs(moved[n]) > .01 for n in ('tilt_In', 'scale_In'))
     assert generation['globals'].keys() == moved.keys()
+    # The fit to data is combine-jax's own, unless bypassed: native Combine then only generates.
+    bypass = '--bypassFrequentistFit' in mode
+    written = json.loads(report.read_text())
+    assert ('fit_to_data' in written) != bypass
     for n, value in moved.items():
-        np.testing.assert_allclose(generation['globals'][n], value, rtol=0, atol=1e-6, err_msg=n)
-    np.testing.assert_allclose(generation['dataset']['sum_weights'], handle.Get('toys/toy_asimov').sumEntries(), rtol=1e-9)
+        np.testing.assert_allclose(generation['globals'][n], value, rtol=0, atol=1e-6 if bypass else .03, err_msg=n)
+    np.testing.assert_allclose(generation['dataset']['sum_weights'], handle.Get('toys/toy_asimov').sumEntries(),
+                               rtol=1e-9 if bypass else 1e-3)
     handle.Close()
-    assert_same_fits(jax, native)
+    # nll0 is the Asimov's own offset; the two fits to data agree within their EDM.
+    assert_same_fits(jax, native, *((2e-4,) if bypass else (1e-3, 1e-4)))
+
+
+def test_postfit_fit_arguments():
+    """The fit to data: POIs frozen at the generation's values, strategy 1, nothing of the method kept."""
+    from combine_jax.runtime.controller import postfit_arguments, toy_command
+    parser = argparse.ArgumentParser()
+    multidim_options.add_multidim_command(parser.add_subparsers())
+    args = parser.parse_args(['multidim', 'ws.root', '--redefineSignalPOIs', 'r,kl', '-t', '-1', '--toysFrequentist',
+                              '--setParameters', 'kl=2', '--freezeParameters', 'kt', '--algo', 'grid', '-P', 'kl', '--points', '4',
+                              '--setParameterRanges', 'kl=0,3', '--cminDefaultMinimizerStrategy', '0', '--saveToys'])
+    config = request(argparse.Namespace(**vars(args)))
+    fit = request(postfit_arguments(args, config, 'ws.root', Path('work')))
+    assert fit['parameters'] == {'kl': 2., 'r': 0.} and fit['freeze'] == ['kt', 'r', 'kl'] and fit['freeze_pois']
+    assert fit['algo'] == 'none' and fit['save_workspace'] and fit['edm_validation'] == 'minuit' and not fit['toys']
+    assert fit['dataset']['name'] == 'data_obs'
+    args.poi_given = True
+    args.cminDefaultMinimizerTolerance = .1
+    command = toy_command(args, config, 'postfit.root', postfit=True)
+    assert command[command.index('--snapshotName')+1] == 'MultiDimFit' and '--bypassFrequentistFit' in command
+    assert '--setParameters' not in command and '--expectSignal' not in command
 
 
 def snapshot(root, path, name='MultiDimFit'):

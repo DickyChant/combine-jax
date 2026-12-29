@@ -557,19 +557,25 @@ it pays off for fits whose minimum is far from the starting values.
 
 ### Post-fit Asimov
 
-`-t -1 --toysFrequentist` fits the Asimov dataset of a fit to data, as Combine: native Combine fixes every POI at
-its value, fits the rest to the data (`-D`, default `data_obs`), generates the Asimov there and moves the global
-observables to the fitted nuisance parameters; the fits of combine-jax start from that point with the POIs
-floating. All algorithms take it, and `--toysFile` reads one that `combine --saveToys` wrote. With
-`--bypassFrequentistFit` there is no fit to data: the current values are taken, for instance from the
-snapshot of a combine-jax fit. The two steps below give the same dataset as the single command, with the fit
-to data in combine-jax:
+`-t -1 --toysFrequentist` is Combine's command: every POI is fixed at its value, the rest is fitted to the data
+(`-D`, default `data_obs`) at strategy 1, the Asimov is generated there with the global observables moved to the
+fitted nuisance parameters, and the fits start from that point with the POIs floating. All algorithms take it.
 
 ```bash
-# The fit to data with the POI fixed at 1, saved as a snapshot
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --toysFrequentist --setParameters r=1 \
+  --setParameterRanges r=0,3 --algo grid --points 20
+```
+
+The fit to data is combine-jax's (`postfit.root` in the work directory, `fit_to_data` in the JSON report); native
+Combine only generates the Asimov at it. For `-M GoodnessOfFit` and for toys (`-t N`) native Combine does the fit
+too. `--toysFile` reads an Asimov that `combine --saveToys` wrote.
+
+With `--bypassFrequentistFit` there is no fit to data: the current values are taken, for instance those of a saved
+fit, so that several scans share one. Freeze in both commands what the single command would freeze:
+
+```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r --setParameters r=1 --freezeParameters r \
-  --algo none --saveWorkspace -n Postfit
-# The post-fit Asimov at r = 1 and its scan
+  --cminDefaultMinimizerStrategy 1 --algo none --saveWorkspace -n Postfit
 combine-jax -M MultiDimFit higgsCombinePostfit.MultiDimFit.mH120.root --snapshotName MultiDimFit \
   --redefineSignalPOIs r -t -1 --toysFrequentist --bypassFrequentistFit --setParameters r=1 \
   --setParameterRanges r=0,3 --algo grid --points 20

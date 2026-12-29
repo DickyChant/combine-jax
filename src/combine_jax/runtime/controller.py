@@ -1,4 +1,5 @@
 """Sequence independent native ROOT, importer ROOT and CUDA processes."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -239,8 +240,39 @@ def run_generate_only(argv):
         raise SystemExit(code)
 
 
-def toy_command(args, config, workspace):
-    """The native Combine call that generates -t N's toys: the generation options of this command line."""
+def postfit_arguments(args, config, workspace, workdir):
+    """The fit to data of -t -1 --toysFrequentist as a MultiDimFit command of its own, from this command's ``args``.
+
+    Combine.cc:943-958 and asimovutils::asimovDatasetWithFit: every POI constant at its value, the rest
+    fitted at strategy 1, whatever --cminDefaultMinimizerStrategy says. The snapshot MultiDimFit of its
+    --saveWorkspace holds every value the Asimov is generated from.
+    """
+    values = [args.setParameters] if args.setParameters else []
+    if config['expect_signal'] is not None:
+        # Without -t the fit ignores --expectSignal, which sets r here (default 0).
+        values.append(f'r={config["expect_signal"]!r}')
+    fit = copy.copy(args)
+    for name, value in dict(
+            workspace=Path(workspace), input=None, backend=config['backend'], setParameters=','.join(values),
+            freezeParameters=','.join(filter(None, (args.freezeParameters, args.poi))), cminDefaultMinimizerStrategy=1,
+            toys=None, toysFrequentist=False, bypassFrequentistFit=False, toysFile=None, saveToys=False, expectSignal=None,
+            algo='none', parameters=[], floatOtherPOIs=None, saveInactivePOI=None, gridPoints='', trackParameters='',
+            saveSpecifiedNuis='', saveSpecifiedIndex='', saveNLL=True, saveWorkspace=True, saveFitResult=False, robustFit=0,
+            fit_records=False, save_fit_path=None, impact_method='auto', impact_top=None, impact_top_max=None,
+            impact_top_chunk=None, impact_top_ratio=3.5, name='PostFit', output=workdir/'postfit.root',
+            workdir=workdir/'postfit').items():
+        setattr(fit, name, value)
+    return fit
+
+
+def toy_command(args, config, workspace, postfit=False):
+    """The native Combine call that generates -t N's toys: the generation options of this command line.
+
+    ``postfit``: ``workspace`` is that of ``postfit_arguments``' fit, whose snapshot has every value, r included."""
+    if postfit:
+        args = copy.copy(args)
+        args.snapshotName, args.bypassFrequentistFit = 'MultiDimFit', True
+        args.setParameters, args.expectSignal = '', None
     command = ['-M', 'GenerateOnly', str(workspace), '-t', str(config['toys']), '-s', str(args.seed), '-n', args.name,
                '-m', repr(float(args.mass)), '--saveToys']
     for option, value in (('--redefineSignalPOIs', args.poi if args.poi_given else ''), ('--setParameters', args.setParameters),
@@ -272,6 +304,7 @@ def run_limits(args, *, method='AsymptoticLimits'):
     # GoodnessOfFit runs MultiDimFit's stages: a global fit per dataset, against the saturated likelihood.
     multidim = goodness or method == 'MultiDimFit'
     args.poi_given = bool(getattr(args, 'poi', None))
+    given = copy.copy(args)  # as given: request() fills in defaults
     if multidim:
         from .multidim_options import request as multidim_request
         config = multidim_request(args)
@@ -359,8 +392,22 @@ def run_limits(args, *, method='AsymptoticLimits'):
             config['workspace'] = str(converted)
             save_json(config_path,config)
         if config.get('toys_generated'):
+            # GoodnessOfFit takes the workspace's own POIs, not known here: native Combine fits the data.
+            postfit = method == 'MultiDimFit' and config['toys'] == -1 and not args.bypassFrequentistFit
+            start = config['workspace']
+            if postfit:
+                print('Fit to data for the post-fit Asimov, with',args.poi,'fixed',flush=True)
+                fit_args = postfit_arguments(given,config,start,workdir)
+                run_limits(fit_args,method='MultiDimFit')
+                start = str(fit_args.output)
+                data = json.loads(fit_args.output.with_suffix('.json').read_text())
+                report['fit_to_data'] = dict(output=start,output_sha256=data['output_sha256'],
+                    nll=data['fit']['rows'][0]['nll0']+data['fit']['rows'][0]['nll'],wall_seconds=data['total_wall_seconds'])
+                save_json(sidecar,report)
+                print('Fit to data complete; scanning its Asimov' if config['algo'] == 'grid' else
+                      'Fit to data complete; fitting its Asimov',flush=True)
             run('native_toys',*launcher.native(launcher.native_script('native_combine.py',str(workdir),
-                *toy_command(args,config,config['workspace'])),environment))
+                *toy_command(args,config,start,postfit)),environment))
             generated = sorted(workdir.glob(f'higgsCombine{args.name}.GenerateOnly.*.root'))
             if len(generated) != 1:
                 raise RuntimeError('Native Combine wrote no toy file; see '+str(workdir/'native_toys.log'))
