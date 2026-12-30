@@ -174,3 +174,115 @@ def run_cxx(mf, family, clad=None):
                 found["values"].append([function(*arguments)])
         result.append({n: np.array(v) for n, v in found.items()})
     return result
+
+
+# ---- inputs: configurations of points, keys named as the C++ parameters; region None: drawn in [0.2, 2] ----
+
+def coefficients(rng, shape, region):
+    """Normal (sigma 1.5 * min(region or 1, 1)), 5% at +-region; the first at +-region, next to it towards 0, and 0."""
+    values = rng.normal(0., 1.5*min(region or 1., 1.), shape)
+    flat = values.reshape(-1)
+    hit = rng.uniform(size=flat.size) < .05
+    flat[hit] = region * rng.choice([-1., 1.], hit.sum())
+    flat[:5] = [region, -region, np.nextafter(region, 0.), np.nextafter(-region, 0.), 0.][:flat.size]
+    return values
+
+
+def kappa_cases(rng, names, edges, low, high):
+    """10 (low, high) pairs, each constant over 1000 thetas."""
+    pairs = [*edges, *rng.uniform(low, high, (10-len(edges), 2))]
+    return [{"theta": coefficients(rng, 1000, .5), names[0]: np.full(1000, a), names[1]: np.full(1000, b)} for a, b in pairs]
+
+
+def normalization_cases(rng):
+    return [dict(thetas=rng.normal(0., 1.5, (n, nt)), asymmThetas=coefficients(rng, (n, na), .5),
+                 otherFactors=rng.uniform(.5, 1.5, (n, no)), nominalValue=float(rng.uniform(0., 10.)), nThetas=nt,
+                 nAsymmThetas=na, nOtherFactors=no, logKappas=rng.uniform(-.3, .3, nt),
+                 asymmLogKappasLow=rng.uniform(-.3, .3, na), asymmLogKappasHigh=rng.uniform(-.3, .3, na))
+            for n, nt, na, no in ((1, 0, 0, 0), (5000, 1, 1, 1), (5000, 5, 3, 4))]
+
+
+def interpolation_cases(rng, functions="funcList"):
+    """Algorithms 0, 1, 2, regions 0 and drawn, 3 coefficients; functions [central, up_0, down_0, ...], 2% of the
+    centrals 0."""
+    result = []
+    for algo, region in itertools.product((0, 1, 2), (0., None)):
+        n, count, region = 1665, 3, rng.uniform(.2, 2.) if region is None else region
+        central = rng.uniform(-.3, 2., (n, 1)) * (rng.uniform(size=(n, 1)) > .02)
+        result.append({"coefList": coefficients(rng, (n, count), region), "nCoeffs": count, "nFuncs": 2*count+1,
+                       functions: np.concatenate([central, central*rng.uniform(.5, 1.5, (n, 2*count))], axis=1),
+                       "pdfFloorVal": rng.choice([0., 1e-9, 1e-3]), "integralFloorVal": rng.choice([0., 1e-9, 1e-2]),
+                       "quadraticRegion": region, "quadraticAlgo": algo})
+    return result
+
+
+def template_cases(rng, shapes):
+    """fastVertical* configurations: bins (nBinsX, nBinsY in 2D), coefficients, region; nominal in [-0.1, 1), 5% negated."""
+    result = []
+    for *bins, count, region in shapes:
+        size, region = int(np.prod(bins)), rng.uniform(.2, 2.) if region is None else region
+        assert size <= 64  # the output buffer of the Clad wrappers
+        result.append({"coefs": coefficients(rng, (2000 if count else 1, count), region),
+                       **dict(zip(("nBinsX", "nBinsY") if len(bins) == 2 else ("nBins",), bins)), "nCoefs": count,
+                       "nominal": rng.uniform(-.1, 1., size) * rng.choice([1., -1.], size, p=[.95, .05]),
+                       "binWidth": rng.uniform(.5, 2., size), "morphsSum": rng.normal(0., .3, (count, size)),
+                       "morphsDiff": rng.normal(0., .3, (count, size)), "smoothRegion": region, "nOut": size,
+                       "weights": rng.uniform(.5, 1.5, size)})
+    return result
+
+
+def parametric_cases(rng):
+    """Bin parameters (2% at 0 in two configurations), morph tables, x in, around, on and one ulp below bin edges."""
+    result = []
+    for bins, morphs, region, zeros in ((1, 0, None, 0.), (6, 1, None, .02), (15, 2, 1., 0.), (4, 4, 0., .02)):
+        n, region = 2500, rng.uniform(.2, 2.) if region is None else region
+        edges = rng.uniform(-1., 1.) + np.concatenate([[0.], np.cumsum(rng.uniform(.1, 1., bins))])
+        k = rng.integers(0, bins+1, n)
+        x = np.select([rng.uniform(size=n) < .6, rng.uniform(size=n) < .5],
+                      [rng.uniform(edges[0]-.5, edges[-1]+.5, n), edges[k]], np.nextafter(edges[k], -np.inf))
+        result.append(dict(parVals=rng.uniform(0., 10., (n, bins)) * (rng.uniform(size=(n, bins)) >= zeros), bins=edges,
+                           N_bins=bins, morphCoeffs=coefficients(rng, (n, morphs), region), nMorphs=morphs,
+                           morphDiffs=rng.normal(0., .3, (bins, morphs)), morphSums=rng.normal(0., .3, (bins, morphs)),
+                           widths=np.diff(edges), smoothRegion=region, rangeName=ctypes.c_char_p(None), xmin=-1.,
+                           xmax=-1., x=x))
+    return result
+
+
+CASES = {
+    "smoothStepFunc": lambda rng: [{"x": coefficients(rng, 832, r), "smoothRegion": r}
+                                   for r in (0., 1., *rng.uniform(.05, 2., 10))],
+    "logKappaForX": lambda rng: kappa_cases(rng, ("logKappaLow", "logKappaHigh"),
+                                            ((.1, .2), (-.3, .05), (0., 0.), (.2, -.2)), -1., 1.),
+    "asymPow": lambda rng: kappa_cases(rng, ("kappaLow", "kappaHigh"), ((.9, 1.1), (1., 1.), (1e-3, 1e3), (2., .5)), .5, 2.),
+    "processNormalization": normalization_cases, "verticalInterpolate": interpolation_cases,
+    "verticalInterpPdfIntegral": functools.partial(interpolation_cases, functions="funcIntList"),
+    "fastVerticalInterpHistPdf2": lambda rng: template_cases(rng, ((2, 3, 1.), (7, 0, 1.), (12, 5, 0.), (9, 1, None))),
+    # The last: nCoefs >= 2 and nBinsX > 1 (2D2-offset).
+    "fastVerticalInterpHistPdf2D2": lambda rng: template_cases(rng, (
+        (1, 4, 3, None), (3, 3, 1, None), (4, 2, 0, 1.), (5, 3, 1, 0.), (3, 2, 2, None))),
+    "parametricHistEvaluate": parametric_cases, "parametricHistIntegral": parametric_cases,
+}
+
+
+@functools.lru_cache(maxsize=None)
+def configurations(family):
+    return CASES[family](np.random.default_rng([2026, zlib.crc32(family.encode())]))
+
+
+def x_bin(b):
+    """x's bin, clipped to the bins, and whether x is inside them, as the importer finds them."""
+    index = np.clip(np.searchsorted(b["bins"], b["x"], side="right") - 1, 0, b["N_bins"] - 1)
+    return index, (b["x"] >= b["bins"][0]) & (b["x"] < b["bins"][-1])
+
+
+def finding(family, b, gradient=False):
+    """Per point, the key of REASONS it falls under, or '' (gradient: in the gradient check)."""
+    if family == "fastVerticalInterpHistPdf2D2" and b["nCoefs"] >= 2 and b["nBinsX"] > 1:
+        return np.full(points(b), "2D2-offset")
+    if gradient and family == "parametricHistIntegral" and b["nMorphs"] >= 2:
+        return np.full(points(b), "two-declarators")
+    if gradient and family == "parametricHistEvaluate" and b["nMorphs"]:  # a bin other than x's at parameter 0
+        index, inside = x_bin(b)
+        other = np.arange(b["N_bins"]) != np.where(inside, index, -1)[:, None]
+        return np.where(((b["parVals"] == 0) & other).any(1), "zero-bin", "")
+    return np.full(points(b), "")
