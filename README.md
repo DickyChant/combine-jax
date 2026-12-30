@@ -559,11 +559,11 @@ seed's EDM hid impacts of 0.1-0.2 sigma_r. Fits that start from the identity met
 need one secant update: the AsymptoticLimits fits and all fits of models with RooMultiPdf
 indices. `batched` impact lanes start from the conditional covariance.
 
-A fit whose estimated EDM passes with a steep gradient left (strategy 0 or 1, no search over RooMultiPdf indices)
+A fit whose estimated EDM passes with a steep gradient left (strategy 0 or 1)
 is checked with the exact second derivatives of its steepest parameters. If one parameter alone would lower the
 NLL by more than 0.01, the fit continues from there with those parameters rescaled (`continues_stalled` in the
 JSON report). This happens next to a singular bound, such as an autoMCStats yield multiplier stepping to
-near 0. Other fits are unchanged.
+near 0. After a search over RooMultiPdf indices the check is at the chosen ones. Other fits are unchanged.
 
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
 with a `MultiDimFit` snapshot of the combine-jax global fit, and the dataset
@@ -588,7 +588,7 @@ it pays off for fits whose minimum is far from the starting values.
 ### Post-fit Asimov
 
 `-t -1 --toysFrequentist` is Combine's command: every POI is fixed at its value, the rest is fitted to the data
-(`-D`, default `data_obs`) at strategy 1, the Asimov is generated there with the global observables moved to the
+(`-D`, default `data_obs`) in the workspace's ranges, the Asimov is generated there with the global observables moved to the
 fitted nuisance parameters, and the fits start from that point with the POIs floating. All algorithms take it.
 
 ```bash
@@ -605,7 +605,7 @@ fit, so that several scans share one. Freeze in both commands what the single co
 
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r --setParameters r=1 --freezeParameters r \
-  --cminDefaultMinimizerStrategy 1 --algo none --saveWorkspace -n Postfit
+  --algo none --saveWorkspace -n Postfit
 combine-jax -M MultiDimFit higgsCombinePostfit.MultiDimFit.mH120.root --snapshotName MultiDimFit \
   --redefineSignalPOIs r -t -1 --toysFrequentist --bypassFrequentistFit --setParameters r=1 \
   --setParameterRanges r=0,3 --algo grid --points 20

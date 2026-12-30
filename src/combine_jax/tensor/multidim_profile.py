@@ -550,7 +550,8 @@ class MultiDimProfiler(ProfileCompiler):
         """Continue a converged fit whose exact curvature along single parameters shows that its estimated EDM
         was false (``stalled.py``), from its end point, those parameters rescaled by that curvature. The
         record of the fit left behind lists them as ``stalled``, its continuation's as ``continues_stalled``. A continuation that fails keeps the lowest
-        fit found. Not for fits that search RooMultiPdf indices, nor with an exact-Hessian EDM."""
+        fit found. After a RooMultiPdf search the check is at the chosen indices, and the continuation
+        searches again from them. Not with an exact-Hessian EDM."""
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -565,6 +566,8 @@ class MultiDimProfiler(ProfileCompiler):
             if not steep or record.get('time_limit'):
                 break
             point = result['values'][0]
+            if self.discrete and 'discrete_indices' in result:
+                arrays = {**arrays, 'binned__discrete_indices': result['discrete_indices'][0]}
             indices = np.full(CANDIDATES, free[steep[0]], dtype=np.int32)
             indices[:len(steep)] = free[steep]
             arguments = (point, jnp.asarray(indices), arrays)

@@ -222,6 +222,8 @@ def assert_same_fits(jax, native, tolerance=2e-4, relative=0.):
 
 
 @pytest.mark.parametrize('mode', [['--setParameters', 'r=1'], ['--expectSignal', '0.5'], [],
+                                  ['--setParameters', 'r=1', '--cminDefaultMinimizerStrategy', '0'],
+                                  ['--setParameters', 'r=1.0', '--cminDefaultMinimizerStrategy', '2'],
                                   ['--setParameters', 'r=1,tilt=0.7,scale=-0.5', '--bypassFrequentistFit']])
 def test_postfit_asimov_matches_combine(root, mixed, mode):
     """-t -1 --toysFrequentist: Combine's Asimov at its fit to data, its global observables, its fits."""
@@ -251,7 +253,8 @@ def test_postfit_asimov_matches_combine(root, mixed, mode):
 
 
 def test_postfit_fit_arguments():
-    """The fit to data: POIs frozen at the generation's values, strategy 1, nothing of the method kept."""
+    """The fit to data: POIs frozen at the generation's values, the command's strategy, the workspace's ranges,
+    nothing of the method kept."""
     from combine_jax.runtime.controller import postfit_arguments, toy_command
     parser = argparse.ArgumentParser()
     multidim_options.add_multidim_command(parser.add_subparsers())
@@ -261,7 +264,8 @@ def test_postfit_fit_arguments():
     config = request(argparse.Namespace(**vars(args)))
     fit = request(postfit_arguments(args, config, 'ws.root', Path('work')))
     assert fit['parameters'] == {'kl': 2., 'r': 0.} and fit['freeze'] == ['kt', 'r', 'kl'] and fit['freeze_pois']
-    assert fit['algo'] == 'none' and fit['save_workspace'] and fit['edm_validation'] == 'minuit' and not fit['toys']
+    assert fit['algo'] == 'none' and fit['save_workspace'] and fit['edm_validation'] == config['edm_validation'] and not fit['toys']
+    assert config['optimize_bounds'] and not fit['optimize_bounds']
     assert fit['dataset']['name'] == 'data_obs'
     args.poi_given = True
     args.cminDefaultMinimizerTolerance = .1
@@ -304,6 +308,34 @@ def test_postfit_asimov_from_a_saved_fit_to_data(root, mixed):
     combine(mixed, '-M', 'MultiDimFit', 'higgsCombineJaxData.MultiDimFit.mH125.root', '-w', 'w', '--snapshotName',
             'MultiDimFit', '--bypassFrequentistFit', *generation, '-n', 'NativeTwo')
     assert_same_fits(tree(mixed, 'JaxTwo'), tree(mixed, 'NativeTwo'))
+
+
+@pytest.fixture(scope='module')
+def two_pois(mixed):
+    """The mixed card with the background of every channel scaled by a second POI, ``kb``."""
+    (mixed/'two.txt').write_text(CARD+'kb rateParam * bkg* 1 [0.2,3]\n')
+    subprocess.run(['text2workspace.py', 'two.txt', '-o', 'two.root', '-m', '125'], cwd=mixed, check=True,
+                   capture_output=True)
+    return mixed
+
+
+def test_postfit_asimov_with_an_unscanned_poi_fixed(two_pois):
+    """--floatOtherPOIs 0 without --freezeParameters: every POI is fixed in the fit to data, as in Combine.cc."""
+    scan = ['-t', '-1', '--toysFrequentist', '--setParameters', 'r=1,kb=1.1', '--redefineSignalPOIs', 'r,kb', '-P', 'r',
+            '--floatOtherPOIs', '0', *GRID[2:]]
+    for engine, name in ((combine, 'NativeCws'), (combine_jax, 'JaxCws')):
+        engine(two_pois, '-M', 'MultiDimFit', 'two.root', *scan, '-n', name+'One')
+        # A first fit with floating POIs, and the scan from its snapshot, with and without its own fit to data.
+        engine(two_pois, '-M', 'MultiDimFit', 'two.root', '--redefineSignalPOIs', 'r,kb', '-m', '125', '--algo', 'none',
+               '--setParameterRanges', 'r=0,3', '--saveWorkspace', '-n', name+'Fit')
+        for suffix, option in (('Two', []), ('Bypass', ['--bypassFrequentistFit'])):
+            engine(two_pois, '-M', 'MultiDimFit', f'higgsCombine{name}Fit.MultiDimFit.mH125.root', '--snapshotName',
+                   'MultiDimFit', *option, *scan, '-n', name+suffix)
+    for suffix in ('One', 'Two', 'Bypass'):
+        jax, native = tree(two_pois, 'JaxCws'+suffix), tree(two_pois, 'NativeCws'+suffix)
+        for rows in (native, jax):
+            np.testing.assert_allclose(rows['trackedParam_kb'], 1.1, rtol=1e-6)  # single precision in Combine's tree
+        assert_same_fits(jax, native, 1e-3, 1e-4)
 
 
 def test_saved_snapshot_holds_the_profiled_indices(root, multipdf_path, tmp_path):  # noqa: F811

@@ -244,8 +244,9 @@ def postfit_arguments(args, config, workspace, workdir):
     """The fit to data of -t -1 --toysFrequentist as a MultiDimFit command of its own, from this command's ``args``.
 
     Combine.cc:943-958 and asimovutils::asimovDatasetWithFit: every POI constant at its value, the rest
-    fitted at strategy 1, whatever --cminDefaultMinimizerStrategy says. The snapshot MultiDimFit of its
-    --saveWorkspace holds every value the Asimov is generated from.
+    fitted at --cminDefaultMinimizerStrategy (CascadeMinimizer::improve resets the strategy 1 that
+    asimovDatasetWithFit sets) in the workspace's ranges, before FitterAlgoBase::optimizeBounds removes any. The
+    snapshot MultiDimFit of its --saveWorkspace holds every value the Asimov is generated from.
     """
     values = [args.setParameters] if args.setParameters else []
     if config['expect_signal'] is not None:
@@ -254,7 +255,8 @@ def postfit_arguments(args, config, workspace, workdir):
     fit = copy.copy(args)
     for name, value in dict(
             workspace=Path(workspace), input=None, backend=config['backend'], setParameters=','.join(values),
-            freezeParameters=','.join(filter(None, (args.freezeParameters, args.poi))), cminDefaultMinimizerStrategy=1,
+            freezeParameters=','.join(filter(None, (args.freezeParameters, args.poi))),
+            runtime_definitions=[*args.runtime_definitions, 'OPTIMIZE_BOUNDS=0'],
             toys=None, toysFrequentist=False, bypassFrequentistFit=False, toysFile=None, saveToys=False, expectSignal=None,
             algo='none', parameters=[], floatOtherPOIs=None, saveInactivePOI=None, gridPoints='', trackParameters='',
             saveSpecifiedNuis='', saveSpecifiedIndex='', saveNLL=True, saveWorkspace=True, saveFitResult=False, robustFit=0,
