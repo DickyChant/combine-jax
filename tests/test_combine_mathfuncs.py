@@ -286,3 +286,177 @@ def finding(family, b, gradient=False):
         other = np.arange(b["N_bins"]) != np.where(inside, index, -1)[:, None]
         return np.where(((b["parVals"] == 0) & other).any(1), "zero-bin", "")
     return np.full(points(b), "")
+
+
+# ---- combine-jax entry points: configuration -> values, one row per point ----
+
+def leaves(names, observables=()):
+    return {n: Node(n, "RooRealVar", (), {"value": 0., "constant": False, "minimum": -4., "maximum": 5.,
+                                           **({"observable": True} if n in observables else {})}) for n in names}
+
+
+def named(prefix, count):
+    return tuple(f"{prefix}{i}" for i in range(count))
+
+
+def batch(a, n):
+    """a repeated for n points, (n, *shape)."""
+    return np.broadcast_to(a, (n, *np.shape(a)))
+
+
+def rows(b, keys):
+    """The per-point keys side by side, (points, columns)."""
+    return jnp.concatenate([jnp.reshape(jnp.asarray(b[k]), (len(b[k]), -1)) for k in keys], axis=1)
+
+
+def evaluate(nodes, names, columns, function, data=None):
+    """function(Evaluation) per point (vmap); data: per-point observable values."""
+    data = data or {}
+    def point(values, *coordinates):
+        return function(Evaluation(nodes, REGISTRY, names, values, data=dict(zip(data, coordinates, strict=True))))
+    return jax.vmap(point)(columns, *(jnp.asarray(v) for v in data.values()))
+
+
+def scalar_program(nodes, names, roots):
+    """(node records, import_scalars program of `roots`), the names as nuisance parameters."""
+    records = {n: (v.class_name, v.inputs, dict(v.attrs)) for n, v in nodes.items()}
+    params = [Parameter(n, 1., -1e3, 1e3, 1., "nuisance") for n in names]
+    return records, import_scalars(records, params, roots, fixed_value=lambda n: nodes[n].attrs["value"])
+
+
+def tensor_scalar(nodes, names, columns, root):
+    """`root` through the tensor scalar program (import_scalars, make_function)."""
+    program = scalar_program(nodes, names, [root])[1]
+    function, arrays = make_function(program), jax.device_put(dict(program.arrays))
+    return jax.vmap(lambda p: function(p, arrays)[0])(columns)
+
+
+KAPPAS, LOG_KAPPAS = ("kappaLow", "kappaHigh", "theta"), ("theta", "logKappaLow", "logKappaHigh")
+ASYMPOW = {**leaves(KAPPAS), "a": Node("a", "AsymPow", KAPPAS, {})}
+NORMALIZATION = ("thetas", "asymmThetas", "otherFactors")
+
+
+def normalization_nodes(b):
+    groups = named("t", b["nThetas"]), named("a", b["nAsymmThetas"]), named("o", b["nOtherFactors"])
+    attrs = dict(nominal=b["nominalValue"], symmetric=groups[0], asymmetric=groups[1], other=groups[2],
+                 log_kappa=tuple(b["logKappas"]),
+                 log_asymmetric=tuple(zip(b["asymmLogKappasLow"], b["asymmLogKappasHigh"], strict=True)))
+    return {**leaves(sum(groups, ())), "n": Node("n", "ProcessNormalization", sum(groups, ()), attrs)}, sum(groups, ())
+
+
+def vertical_attrs(b, functions=(), coefs=()):
+    return dict(functions=functions, coefs=coefs, region=b["quadraticRegion"], algorithm=b["quadraticAlgo"],
+                pdf_floor=b["pdfFloorVal"], integral_floor=b["integralFloorVal"])
+
+
+def vertical_integral_graph(b):
+    """VerticalInterpPdf of functions f<i> of x whose integrals are the parameters p<i>."""
+    functions, integrals, coefs = named("f", b["nFuncs"]), named("p", b["nFuncs"]), named("c", b["nCoeffs"])
+    nodes = {**leaves(("x",) + integrals + coefs, ("x",)),
+             "v": Node("v", "VerticalInterpPdf", functions + coefs, vertical_attrs(b, functions, coefs))}
+    nodes.update({f: Node(f, "Integrated", (p,), {}) for f, p in zip(functions, integrals, strict=True)})
+    return evaluate(nodes, integrals + coefs, rows(b, ("funcIntList", "coefList")), lambda c: c.integral("v", ("x",)))
+
+
+def tensor_vertical(b, functions, floor):
+    """binned_channels.operation('vertical_*'), one batch row per point."""
+    coefs, funcs = jnp.asarray(b["coefList"]), jnp.asarray(b[functions])
+    n, count = coefs.shape
+    fields = dict(children=np.arange(funcs.size, dtype=np.int32).reshape(n, -1, 1), coef_mask=np.ones((n, count), bool),
+                  coefs=np.arange(coefs.size, dtype=np.int32).reshape(n, count), region=np.full(n, b["quadraticRegion"]),
+                  pdf_floor=np.full(n, b["pdfFloorVal"]), second_floor=np.full(n, b[floor]))
+    operation = ("vertical_0", "vertical_1", "vertical_polynomial")[b["quadraticAlgo"]]
+    return binned_channels.operation(operation, funcs.reshape(-1), coefs.reshape(-1), fields, jnp)[:, 0]
+
+
+def fast_nodes(b):
+    """FastVerticalInterpHistPdf2 or conditional 2D2 'h' with its leaves; (nodes, coefficient names)."""
+    coefs, two = named("c", b["nCoefs"]), "nBinsX" in b
+    shape, axes = ((b["nBinsX"], b["nBinsY"]), ("x", "y")) if two else ((b["nBins"],), ("x",))
+    attrs = dict(coefs=coefs, region=b["smoothRegion"], logarithmic=False, template_convention="native",
+                 nominal=b["nominal"].reshape(shape), widths=b["binWidth"].reshape(shape),
+                 sums=b["morphsSum"].reshape(-1, *shape), diffs=b["morphsDiff"].reshape(-1, *shape))
+    if two:
+        attrs.update(axes=axes, edges=tuple(np.arange(n+1.) for n in shape), shape=shape, conditional=True)
+    else:
+        attrs.update(observable_name="x", active=b["nBins"], tail=np.zeros(0), edges=np.arange(b["nBins"]+1.))
+    node = Node("h", "FastVerticalInterpHistPdf2D2" if two else "FastVerticalInterpHistPdf2", axes + coefs, attrs)
+    return {**leaves(axes + coefs, axes), "h": node}, coefs
+
+
+def fast_graph(b):
+    nodes, coefs = fast_nodes(b)
+    kernel = vertical_nd.multidimensional_bins if "nBinsX" in b else vertical.fast_vertical_bins
+    return evaluate(nodes, coefs, rows(b, ("coefs",)), lambda c: jnp.reshape(kernel(nodes["h"], c), -1))
+
+
+def fast_tensor(b):
+    """The tensor path as the importer packs it (pack_fast_histograms, make_fast_function), one call per point."""
+    nodes, coefs = fast_nodes(b)
+    records, scalars = scalar_program(nodes, coefs, coefs)
+    bundle = fast_histograms.pack_fast_histograms(records, ["h"], scalars)
+    function, arrays = fast_histograms.make_fast_function(bundle), jax.device_put(dict(bundle.arrays))
+    return jax.vmap(lambda c: function(c, arrays))(jnp.asarray(b["coefs"]))
+
+
+def parametric_graph(b, integral):
+    bins, morphs = named("p", b["N_bins"]), named("k", b["nMorphs"])
+    attrs = dict(axes=("x",), coefs=bins, morphs=morphs, edges=(b["bins"],), widths=(b["widths"],), shape=(b["N_bins"],),
+                 diffs=b["morphDiffs"], sums=b["morphSums"], region=b["smoothRegion"] if morphs else 0.)
+    nodes = {**leaves(("x",) + bins + morphs, ("x",)), "p": Node("p", "RooParametricHist", ("x",) + bins + morphs, attrs)}
+    columns = rows(b, ("parVals", "morphCoeffs"))
+    if integral:
+        return evaluate(nodes, bins + morphs, columns, lambda c: c.integral("p", ("x",)))
+    return evaluate(nodes, bins + morphs, columns, lambda c: c.value("p"), {"x": b["x"]})
+
+
+def parametric_tensor(b, integral):
+    """binned_channels.operation('parametric1d_*'), fields as the importer builds them; one row per point."""
+    values = rows(b, ("parVals", "morphCoeffs"))
+    n, bins, morphs = len(values), b["N_bins"], b["nMorphs"]
+    fields = dict(coefs=np.arange(n*(bins+morphs), dtype=np.int32).reshape(n, -1), coef_mask=np.ones(values.shape, bool),
+                  bin_indices=batch(np.arange(bins, dtype=np.int32), n), bin_mask=np.ones((n, bins), bool),
+                  morph_indices=batch(np.arange(bins, bins+morphs, dtype=np.int32), n),
+                  morph_mask=np.ones((n, morphs), bool), diffs=batch(b["morphDiffs"], n), sums=batch(b["morphSums"], n),
+                  region=np.full(n, b["smoothRegion"]), broadcast=np.zeros(1))
+    if not integral:
+        index, inside = x_bin(b)
+        fields.update(data_bins=index[:, None].astype(np.int32), volume=b["widths"][index][:, None],
+                      data_valid=inside[:, None])
+    operation = "parametric1d_sum" if integral else "parametric1d_bins"
+    return binned_channels.operation(operation, None, values.reshape(-1), fields, jnp)[:, 0]
+
+
+# A combine-jax entry point for a CombineMathFuncs function: value(configuration) -> values per point; inputs: the
+# per-point keys differentiated; applies(configuration).
+Check = collections.namedtuple("Check", "family entry value inputs applies", defaults=(lambda b: True,))
+CHECKS = [
+    Check("smoothStepFunc", "histograms.smooth_step", lambda b: histograms.smooth_step(b["x"], b["smoothRegion"]), ("x",),
+          lambda b: b["smoothRegion"] > 0),  # its callers branch on region 0
+    Check("smoothStepFunc", "tensor.templates.smooth_step",
+          lambda b: templates.smooth_step(b["x"][:, None], np.full((len(b["x"]), 1), b["smoothRegion"]), jnp), ("x",)),
+    Check("smoothStepFunc", "tensor.fast_histograms.morph_weights",
+          lambda b: fast_histograms.morph_weights(b["x"][:, None], np.full(len(b["x"]), b["smoothRegion"]), jnp), ("x",)),
+    Check("logKappaForX", "translators.log_kappa", lambda b: translators.log_kappa(*(b[k] for k in LOG_KAPPAS)), LOG_KAPPAS),
+    Check("asymPow", "AsymPow node", lambda b: evaluate(ASYMPOW, KAPPAS, rows(b, KAPPAS), lambda c: c.value("a")), KAPPAS),
+    Check("asymPow", "tensor scalar program", lambda b: tensor_scalar(ASYMPOW, KAPPAS, rows(b, KAPPAS), "a"), KAPPAS),
+    Check("processNormalization", "ProcessNormalization node",
+          lambda b: evaluate(*normalization_nodes(b), rows(b, NORMALIZATION), lambda c: c.value("n")), NORMALIZATION),
+    Check("processNormalization", "tensor scalar program",
+          lambda b: tensor_scalar(*normalization_nodes(b), rows(b, NORMALIZATION), "n"), NORMALIZATION,
+          lambda b: b["nThetas"] + b["nAsymmThetas"] + b["nOtherFactors"] > 0),
+    Check("verticalInterpolate", "vertical.vertical_interpolate",
+          lambda b: vertical.vertical_interpolate(list(jnp.asarray(b["funcList"]).T), list(jnp.asarray(b["coefList"]).T),
+                                                  vertical_attrs(b)), ("coefList", "funcList")),
+    Check("verticalInterpolate", "tensor binned_channels vertical_*", lambda b: tensor_vertical(b, "funcList", "pdfFloorVal"),
+          ("coefList", "funcList")),
+    Check("verticalInterpPdfIntegral", "vertical.vertical_integral", vertical_integral_graph, ("coefList", "funcIntList")),
+    Check("verticalInterpPdfIntegral", "tensor binned_channels vertical_*",
+          lambda b: tensor_vertical(b, "funcIntList", "integralFloorVal"), ("coefList", "funcIntList")),
+    *(Check(f"fastVerticalInterpHistPdf2{d}", entry, kernel, ("coefs",)) for d in ("", "D2") for entry, kernel in (
+        ("vertical_nd.multidimensional_bins" if d else "vertical.fast_vertical_bins", fast_graph),
+        ("tensor pack_fast_histograms", fast_tensor))),
+    *(Check(f"parametricHist{f}", entry, functools.partial(kernel, integral=f == "Integral"), ("parVals", "morphCoeffs"))
+      for f in ("Evaluate", "Integral") for entry, kernel in (
+          ("RooParametricHist node", parametric_graph), ("tensor binned_channels parametric1d_*", parametric_tensor))),
+]
