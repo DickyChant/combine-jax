@@ -460,3 +460,82 @@ CHECKS = [
       for f in ("Evaluate", "Integral") for entry, kernel in (
           ("RooParametricHist node", parametric_graph), ("tensor binned_channels parametric1d_*", parametric_tensor))),
 ]
+
+
+# ---- comparisons ----
+
+# Scalar functions without cancellation in their output; the other scalar functions: scale over the configuration.
+PER_POINT = {"asymPow", "parametricHistEvaluate", "parametricHistIntegral"}
+
+
+def compare(actual, expected, axis=None):
+    """Largest |actual - expected| / (eps * max |expected| along axis); NaN against NaN counts 0, NaN propagates."""
+    actual, expected = np.broadcast_arrays(np.asarray(actual, dtype=np.float64), expected)
+    difference = np.where((actual == expected) | (np.isnan(actual) & np.isnan(expected)), 0., np.abs(actual - expected))
+    scale = np.max(np.abs(np.where(np.isfinite(expected), expected, 0.)), axis=axis, keepdims=True, initial=0.)
+    with np.errstate(over="ignore"):
+        return np.max(difference / (np.finfo(np.float64).eps * np.maximum(scale, np.finfo(np.float64).tiny)), initial=0.)
+
+
+@pytest.mark.parametrize("check,subset", [pytest.param(c, "", id=f"{c.family}-{c.entry}") for c in CHECKS] + [
+    pytest.param(c, "2D2-offset", id=f"{c.family}-{c.entry}-2D2-offset",
+                 marks=pytest.mark.xfail(strict=True, reason=REASONS["2D2-offset"]))
+    for c in CHECKS if c.family == "fastVerticalInterpHistPdf2D2"])
+def test_values(cxx, request, check, subset):
+    found, count = [], 0
+    for b, expected in zip(configurations(check.family), run_cxx(cxx, check.family), strict=True):
+        selected = finding(check.family, b) == subset
+        if check.applies(b) and selected.any():
+            actual = np.reshape(check.value(b), expected["values"].shape)[selected]
+            per_point = "nOut" in b or check.family in PER_POINT
+            found.append(compare(actual, expected["values"][selected], 1 if per_point else None))
+            count += len(actual)
+    ratio = np.max(found, initial=0.)
+    REPORT[request.node.name] = f"points {count}, max ratio {ratio:.3g}"
+    assert count and ratio <= K_VALUES
+
+
+def jax_gradients(check, b):
+    """jax.grad of sum(weights * values) over the points: {input: (points, size)}."""
+    def total(*values):
+        found = check.value({**b, **dict(zip(check.inputs, values, strict=True))})
+        return jnp.sum(jnp.reshape(found, (points(b), -1)) * b.get("weights", 1.))
+    gradients = jax.grad(total, range(len(check.inputs)))(*(jnp.asarray(b[k]) for k in check.inputs))
+    return {k: np.reshape(g, (points(b), -1)) for k, g in zip(check.inputs, gradients, strict=True)}
+
+
+def smooth(b, values):
+    """Points compared for gradients: finite values, except two cancellations beyond K_GRADIENTS:
+    - the asymPow configuration (kappaLow, kappaHigh) = (1e-3, 1e3): 1/kappaLow amplifies a cancellation in the
+      kappaLow gradient; Clad and JAX agree to 1.5e-12 relative;
+    - fastVerticalInterpHistPdf2 points with a normalisation sum below 0.05: the difference grows as 1/sum."""
+    result = np.isfinite(values).all(1)
+    if "kappaLow" in b and (b["kappaLow"][0], b["kappaHigh"][0]) == (1e-3, 1e3):
+        return np.zeros_like(result)
+    if "nBins" in b:
+        x = b["coefs"]
+        alpha = templates.smooth_step(x, b["smoothRegion"], np)
+        shifted = b["nominal"] + .5 * (x @ b["morphsDiff"] + (x * alpha) @ b["morphsSum"])
+        return result & (np.maximum(shifted, 1e-9) @ b["binWidth"] >= .05)
+    return result
+
+
+@pytest.mark.parametrize("check,subset", [pytest.param(c, "", id=f"{c.family}-{c.entry}") for c in CHECKS] + [
+    pytest.param(c, key, id=f"{c.family}-{c.entry}-{key}", marks=marks) for c in CHECKS for key, family, marks in (
+        ("two-declarators", "parametricHistIntegral", ()),
+        ("zero-bin", "parametricHistEvaluate", pytest.mark.xfail(strict=True, reason=REASONS["zero-bin"])))
+    if c.family == family])
+def test_gradients(cxx, clad, request, check, subset):
+    if subset == "two-declarators" and str(clad.combine_jax_clad_version).startswith("2.3."):
+        request.applymarker(pytest.mark.xfail(strict=True, reason=REASONS["two-declarators"]))
+    found, count = [], 0
+    for b, values, expected in zip(configurations(check.family), run_cxx(cxx, check.family),
+                                   run_cxx(cxx, check.family, clad), strict=True):
+        mask = smooth(b, values["values"]) & (finding(check.family, b, True) == subset)
+        if check.applies(b) and mask.any() and any(b[k].size for k in check.inputs):
+            actual = jax_gradients(check, b)
+            found += [compare(actual[k][mask], expected[k][mask]) for k in check.inputs]
+            count += int(mask.sum())
+    ratio = np.max(found, initial=0.)
+    REPORT[request.node.name] = f"points {count}, max ratio {ratio:.3g}"
+    assert count and ratio <= K_GRADIENTS
