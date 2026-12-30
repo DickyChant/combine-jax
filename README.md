@@ -865,6 +865,39 @@ Legacy benchmark scripts are research utilities, not installation prerequisites.
 Agreement and performance are dataset/configuration dependent; validate each new
 model against its native reference before making a numerical or speed claim.
 
+### Combine's code-generation math functions
+
+`tests/test_combine_mathfuncs.py` runs the graph and tensor kernels that compute the
+`RooFit::Detail::MathFuncs` functions of Combine's `interface/CombineMathFuncs.h` at about
+1e4 seeded points per function, edges included. A check passes when
+`|JAX - reference| <= K * eps * scale`:
+
+| Check | Reference | K | scale |
+|---|---|---|---|
+| values | the C++ function | 4 | max abs reference over the outputs of one call (FastVerticalInterpHistPdf2, 2D2); abs reference per point (asymPow, parametricHistEvaluate, parametricHistIntegral); max abs reference over the points of one configuration (the other functions) |
+| `jax.grad` | Clad's gradient of the C++ function; for FastVerticalInterpHistPdf2 and 2D2, of a weighted sum of its outputs | 16 | max abs Clad gradient of the argument over the configuration |
+| FastVerticalInterpHistPdf2 and 2D2 built in RooFit and imported | the class's `getVal` and the C++ function on the inputs Combine's code generation builds; the three compared two by two | 4 | max abs reference over the bins of one parameter point |
+
+The gradient check leaves out the asymPow configuration with kappas (1e-3, 1e3) and the FastVerticalInterpHistPdf2
+points with a normalisation sum below 0.05, where cancellations exceed K.
+
+Strict xfails state the differences found: Combine's `fastVerticalInterpHistPdf2D2` offsets the
+morphs of each coefficient by nBinsY, and its code generation sizes the 2D2 tables
+nBinsY * nBinsY; Clad 2.3 does not keep the per-iteration values of a two-declarator
+declaration in `parametricMorphFunction` (gradient of `parametricHistIntegral` with two or more
+morphs); combine-jax's `jax.grad` of `parametricHistEvaluate` is NaN where a bin other than
+x's has parameter 0.
+
+```bash
+COMBINE_MATHFUNCS_H=/path/to/interface/CombineMathFuncs.h COMBINE_MATHFUNCS_REPORT=mathfuncs.txt \
+  pytest -q -rxX tests/test_combine_mathfuncs.py
+```
+
+Without `COMBINE_MATHFUNCS_H` the header is taken from ROOT's include path, which has
+`ROOT_INCLUDE_PATH` and Combine's include directories. Tests skip without the header, without Clad (gradients) or without Combine's
+library (imported objects). `COMBINE_MATHFUNCS_REPORT` writes the largest
+`|JAX - reference| / (eps * scale)` per test.
+
 ## License
 
 Apache License 2.0, the same as CMS Combine. See [LICENSE](LICENSE).
