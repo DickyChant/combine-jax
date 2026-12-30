@@ -100,11 +100,11 @@ def bind_data(dataset, observables):
     return binding_from_columns(list(columns[0]),observables,str(dataset.ClassName()))
 
 
-def bind_channels(dataset, category, channels, real_sum=()):
+def bind_channels(dataset, category, channels, real_sum=None):
     """Export requested channel columns and weights in one dataset traversal.
 
     As CachingSimNLL::splitWithWeights with Combine's default flags: rows with weight > 0,
-    and every row in the RooRealSumPdf channels named in ``real_sum``.
+    and every row in the RooRealSumPdf channels named in ``real_sum``. ``real_sum`` None: every row.
     """
     checked_storage(dataset)
     labels=list(channels)
@@ -113,7 +113,7 @@ def bind_channels(dataset, category, channels, real_sum=()):
     result={}
     for label,column,names in zip(labels,columns,observables,strict=True):
         column=list(column)
-        if label not in real_sum:
+        if real_sum is not None and label not in real_sum:
             weights=np.asarray(column[-1],dtype=np.float64)
             keep=weights > 0
             if not keep.all():
