@@ -539,3 +539,92 @@ def test_gradients(cxx, clad, request, check, subset):
     ratio = np.max(found, initial=0.)
     REPORT[request.node.name] = f"points {count}, max ratio {ratio:.3g}"
     assert count and ratio <= K_GRADIENTS
+
+
+# ---- imported RooFit objects ----
+
+@pytest.fixture(scope="module")
+def combine(cxx):
+    return combine_root() or pytest.skip("Combine's library (libHiggsAnalysisCombinedLimit) not available")
+
+
+def scan(variables, coordinates, function):
+    """function() with the variables at each row of coordinates."""
+    result = []
+    for row in coordinates:
+        for v, value in zip(variables, row, strict=True):
+            v.setVal(float(value))
+        result.append(function())
+    return result
+
+
+def caller_layout(values, blocks, nx, ny):
+    """The 2D2 tables as Combine's code generation sizes them (2D2-size); entries past the cache or the vector are NaN."""
+    table = np.full((blocks, ny*ny), np.nan)
+    table[:, :min(nx, ny)*ny] = np.reshape(values, (blocks, nx*ny))[:, :min(nx, ny)*ny]
+    return np.concatenate([table.reshape(-1), np.full(nx*ny + blocks*ny, np.nan)])
+
+
+def imported(root, mf, rng, nx, ny, coefs, count=25):
+    """FastVerticalInterpHistPdf2 (ny 0) or conditional 2D2 at `count` parameter points uniform in range: (count, bins)
+    of 'jax' (the imported object), 'class' (getVal at the bin centres), 'cxx' (the C++ function on the code-generation
+    inputs)."""
+    axes, edges = [], []
+    for name, n, start in (("ix", nx, 0.), ("iy", ny, -1.))[:1 + bool(ny)]:
+        edges.append(start + np.concatenate([[0.], np.cumsum(rng.uniform(.5, 2., n))]))
+        axes.append(root.RooRealVar(name, "", edges[-1][0], edges[-1][0], edges[-1][-1]))
+        axes[-1].setBinning(root.RooBinning(n, array("d", edges[-1])))
+    variables, hists, template_list = [root.RooRealVar(f"ic{i}", "", 0., -3., 3.) for i in range(coefs)], [], root.TList()
+    for k in range(1 + 2*coefs):
+        h = (root.TH2D if ny else root.TH1D)(f"ih{k}", "", *[a for e in edges for a in (len(e)-1, array("d", e))])
+        h.SetDirectory(0)
+        hists.append(h)
+        content = rng.uniform(.5, 5., [len(e)-1 for e in edges]) * (1. if k == 0 else rng.uniform(.7, 1.3))
+        for index in np.ndindex(content.shape):
+            h.SetBinContent(*(j+1 for j in index), float(content[index]))
+        template_list.Add(h)
+    thetas, region = root.RooArgList(*variables), float(rng.uniform(.2, 2.))
+    if ny:
+        pdf = root.FastVerticalInterpHistPdf2D2("io", "", *axes, True, template_list, thetas, region, 1)
+    else:
+        pdf = root.FastVerticalInterpHistPdf2("io", "", *axes, template_list, thetas, region, 1)
+    del template_list  # before the histograms it lists, which Python owns
+    nominal, size = pdf.cacheNominal(), nx * max(ny, 1)
+    layout = functools.partial(caller_layout, nx=nx, ny=ny) if ny else lambda values, blocks: pointer(values or [0.])
+    inputs = [layout([nominal.GetBinContent(i) for i in range(size)], 1), layout([nominal.GetWidth(i) for i in range(size)], 1),
+              *(layout([getattr(m, part)[i] for m in pdf.morphs() for i in range(size)], coefs) for part in ("sum", "diff"))]
+    nodes, names = REGISTRY.export([pdf], [str(a.GetName()) for a in axes]), [str(v.GetName()) for v in variables]
+    kernel = vertical_nd.multidimensional_bins if ny else vertical.fast_vertical_bins
+    function = mf.fastVerticalInterpHistPdf2D2 if ny else mf.fastVerticalInterpHistPdf2
+    centres = list(itertools.product(*((e[1:] + e[:-1])/2 for e in edges)))
+    found = {"jax": [], "class": [], "cxx": []}
+    for _ in range(count):
+        values = [rng.uniform(v.getMin(), v.getMax()) for v in variables]
+        found["jax"].append(np.reshape(kernel(nodes["io"], Evaluation(nodes, REGISTRY, names, values)), -1))
+        found["class"].append(scan(variables + axes, [(*values, *c) for c in centres], pdf.getVal))
+        found["cxx"].append(np.zeros(size))
+        function(*([nx, ny] if ny else [nx]), coefs, pointer(values or [0.]), *inputs, region, found["cxx"][-1])
+    return {k: np.array(v, dtype=np.float64) for k, v in found.items()}
+
+
+@pytest.mark.parametrize("kind,reason", [pytest.param(k, r, id="Fast-{}x{}-{}".format(*k)) for k, r in (
+    ((5, 0, 2), None), ((1, 0, 3), None), ((7, 0, 0), None), ((3, 3, 1), None), ((4, 4, 0), None), ((2, 4, 1), None),
+    ((3, 3, 2), "2D2-offset"), ((4, 2, 1), "2D2-size"), ((1, 4, 3), "2D2-size"))])
+def test_imported(combine, cxx, request, kind, reason):
+    """Fast templates (nBinsX, nBinsY, nCoefs): JAX on the imported object against the class's getVal; the C++
+    function on the code-generation inputs against both."""
+    rng = np.random.default_rng([2026, zlib.crc32(str(kind).encode())])
+    found = imported(combine, cxx, rng, *kind)
+    results = {f"{a} vs {b}": compare(found[a], found[b], 1) for a, b in itertools.combinations(found, 2)}
+    REPORT[request.node.name] = "points 25, " + ", ".join(f"{k} max ratio {r:.3g}" for k, r in results.items())
+    assert results["jax vs class"] <= K_VALUES
+    if reason:
+        request.applymarker(pytest.mark.xfail(strict=True, reason=REASONS[reason]))
+    assert np.max([*results.values()]) <= K_VALUES
+
+
+@pytest.fixture(scope="module", autouse=True)
+def report():
+    yield
+    if os.environ.get("COMBINE_MATHFUNCS_REPORT"):
+        Path(os.environ["COMBINE_MATHFUNCS_REPORT"]).write_text("".join(f"{k}: {v}\n" for k, v in REPORT.items()))
