@@ -81,6 +81,7 @@ def test_channel_rows_as_combine_split_with_weights(root):
     np.testing.assert_array_equal(result["add"].weights,[1.5,2.])
     np.testing.assert_array_equal(result["real_sum"].coordinates["rows_x"],[.5,1.5])
     np.testing.assert_array_equal(result["real_sum"].weights,[1.5,0.])
+    np.testing.assert_array_equal(bind_channels(data,"rows_category",{"real_sum":("rows_x",)})["real_sum"].weights,[1.5,0.])
     category.setLabel("real_sum");x.setVal(2.5);data.add(collection,np.nan)
     with pytest.raises(UnsupportedModelError,match="Negative or nonfinite"):
         bind_channels(data,"rows_category",{"real_sum":("rows_x",)},{"real_sum"})
