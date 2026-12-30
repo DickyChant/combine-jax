@@ -1,5 +1,6 @@
 """Grid scans and profile-error impacts over a converged profile-fit driver."""
 import math
+import time
 
 import numpy as np
 from scipy.optimize import brentq
@@ -100,7 +101,7 @@ def fit_summary(records):
 
 
 def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=0, tracked=None,
-         fit_records=False):
+         fit_records=False, deadline=None):
     """Standard best-fit and grid rows; never silently clip a negative deltaNLL.
 
     ``pois`` are the scanned POIs. Every row also writes the parameters
@@ -110,6 +111,8 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     Combine, and is listed in ``driver.skipped_points``. ``fit_records`` adds each row's ``fit``
     (``fit_summary``; the best-fit row's is the last global fit). quantileExpected counts the scanned POIs and the
     ``other_floating`` POIs that float in every fit (MultiDimFit's n + nOtherFloatingPoi_).
+    With a ``deadline`` (time.time(), --jax-max-scan-seconds) no point starts that would end after it, judged by
+    the longest point so far; the points left are in ``driver.points_not_started``.
     """
     from ..tensor.multidim_profile import NonconvergedFit
     if driver.global_point is None:
@@ -125,10 +128,16 @@ def scan(driver, pois, points, *, nll0, saved=(), categories=(), other_floating=
     if fit_records:
         rows[0].update(fit_summary([r for r in driver.records if r.get('kind') == 'global'][-1:]
                                    or [dict(status=0)]))
-    driver.skipped_points = []
-    for point in points:
+    driver.skipped_points, driver.points_not_started = [], []
+    longest, begun = 0., time.time()
+    for i, point in enumerate(points):
         if set(point) != set(pois):
             raise ValueError('Every scan point must fix exactly the requested POIs')
+        now = time.time()
+        longest, begun = max(longest, now-begun), now
+        if deadline is not None and now+longest > deadline:
+            driver.points_not_started = list(points[i:])
+            break
         first = len(driver.records)
         try:
             values, record = driver.profile(point)
