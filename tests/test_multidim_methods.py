@@ -399,3 +399,28 @@ def test_fit_records_are_branches_on_request(tmp_path):
         np.testing.assert_array_equal(values['jaxFitIterations'], [7, 7])
         np.testing.assert_array_equal(values['jaxFitAttempts'], [1, 2])
         np.testing.assert_allclose(values['jaxFitEDM'], [1e-5, 2e-5])
+
+
+def test_a_scan_past_its_time_limit_keeps_the_points_finished(monkeypatch):
+    """--jax-max-scan-seconds: no point starts that would end past the deadline, as judged by the longest
+    point so far; the rows finished are those of the scan without the limit."""
+    import itertools
+    from types import SimpleNamespace
+    from combine_jax.methods import multidim
+
+    class Driver(QuadraticProfiler):
+        global_indices = None
+
+        def __init__(self):
+            self.records = []
+    points = [{'r': r} for r in (.5, 1., 1.5, 2.)]
+    full = scan(Driver(), ['r'], points, nll0=7.)
+    # Each point takes 10 s: the third would end at 40 s.
+    monkeypatch.setattr(multidim, 'time', SimpleNamespace(time=itertools.count(0., 10.).__next__))
+    driver = Driver()
+    assert scan(driver, ['r'], points, nll0=7., deadline=35.) == full[:3]
+    assert driver.points_not_started == points[2:]
+    # The clock is now past the deadline: the best-fit row only, every point not started.
+    driver = Driver()
+    assert scan(driver, ['r'], points, nll0=7., deadline=35.) == full[:1]
+    assert driver.points_not_started == points

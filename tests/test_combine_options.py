@@ -123,12 +123,26 @@ def test_minimizer_tolerance_reaches_the_request(name):
     ('limits', '--freezeParameters rgx{prop(}', '--freezeParameters'),
     ('grid', '--freezeParameters kl,rgx{prop_bin', '--freezeParameters'),
     ('impact', '--setParameters r=1,rgx{[}=1', '--setParameters'),
-    ('limits', '--setParameterRanges rgx{r.*}=0,1', '--setParameterRanges')])
+    ('limits', '--setParameterRanges rgx{r.*}=0,1', '--setParameterRanges'),
+    ('grid', '--jax-max-scan-seconds 0', '--jax-max-scan-seconds'),
+    ('singles', '--jax-max-scan-seconds 60', '--jax-max-scan-seconds'),
+    ('grid', '--jax-grid-indices 2,2', '--jax-grid-indices'), ('grid', '--jax-grid-indices 50', '--jax-grid-indices'),
+    ('grid', '--jax-grid-indices 1 --firstPoint 1', '--jax-grid-indices'),
+    ('singles', '--jax-grid-indices 1', '--jax-grid-indices')])
 def test_unimplemented_values_stop_with_the_option_name(name, change, message, capsys):
     with pytest.raises((SystemExit, ValueError)) as error:
         request(name, change)
     # argparse prints its message before SystemExit; request() raises ValueError.
     assert message in str(error.value)+capsys.readouterr().err
+
+
+def test_grid_indices_and_scan_seconds_reach_the_request():
+    """--jax-grid-indices picks grid points in the given order; --jax-max-scan-seconds counts from the request."""
+    import time
+    ranged = request('grid', '--firstPoint 2 --lastPoint 7')['points']
+    assert request('grid', '--jax-grid-indices 6,2,7')['points'] == [ranged[4], ranged[0], ranged[5]]
+    before = time.time()
+    assert before+60 <= request('grid', '--jax-max-scan-seconds 60')['scan_deadline'] <= time.time()+60
 
 
 def test_runtime_definitions_are_shared_and_record_tmcso():

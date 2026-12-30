@@ -257,7 +257,8 @@ def test_postfit_fit_arguments():
     multidim_options.add_multidim_command(parser.add_subparsers())
     args = parser.parse_args(['multidim', 'ws.root', '--redefineSignalPOIs', 'r,kl', '-t', '-1', '--toysFrequentist',
                               '--setParameters', 'kl=2', '--freezeParameters', 'kt', '--algo', 'grid', '-P', 'kl', '--points', '4',
-                              '--setParameterRanges', 'kl=0,3', '--cminDefaultMinimizerStrategy', '0', '--saveToys'])
+                              '--setParameterRanges', 'kl=0,3', '--cminDefaultMinimizerStrategy', '0', '--saveToys',
+                              '--jax-max-scan-seconds', '60', '--jax-grid-indices', '0,2'])
     config = request(argparse.Namespace(**vars(args)))
     fit = request(postfit_arguments(args, config, 'ws.root', Path('work')))
     assert fit['parameters'] == {'kl': 2., 'r': 0.} and fit['freeze'] == ['kt', 'r', 'kl'] and fit['freeze_pois']
