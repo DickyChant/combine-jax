@@ -259,8 +259,8 @@ def postfit_arguments(args, config, workspace, workdir):
             algo='none', parameters=[], floatOtherPOIs=None, saveInactivePOI=None, gridPoints='', trackParameters='',
             saveSpecifiedNuis='', saveSpecifiedIndex='', saveNLL=True, saveWorkspace=True, saveFitResult=False, robustFit=0,
             fit_records=False, save_fit_path=None, impact_method='auto', impact_top=None, impact_top_max=None,
-            impact_top_chunk=None, impact_top_ratio=3.5, name='PostFit', output=workdir/'postfit.root',
-            workdir=workdir/'postfit').items():
+            impact_top_chunk=None, impact_top_ratio=3.5, scan_seconds=None, grid_indices=None, name='PostFit',
+            output=workdir/'postfit.root', workdir=workdir/'postfit').items():
         setattr(fit, name, value)
     return fit
 
@@ -550,6 +550,9 @@ def run_limits(args, *, method='AsymptoticLimits'):
             if skipped:
                 print(f'{len(skipped)} grid points did not converge and have no row, as in Combine '
                       '(nonconverged_points in the JSON report):',[p['parameters'] for p in skipped][:20],flush=True)
+            if fit.get('points_not_started'):
+                print(f'--jax-max-scan-seconds: {len(fit["points_not_started"])} of {len(config["points"])} grid '
+                      'points not started (points_not_started in the JSON report)', flush=True)
             failed = [t['toy'] for t in fit.get('toys') or () if t['status'] != 'complete']
             if failed:
                 print(f'{len(failed)} of {config["toys"]} toy fits failed and have no entry:',failed,flush=True)

@@ -277,7 +277,8 @@ def main(request_path, preparation_path, output):
                                       categories=list(generation.get('saved_indices') or ()),
                                       other_floating=len(config['pois'])-len(scanned)
                                       if config.get('float_other_pois') else 0, tracked=tracked,
-                                      fit_records=config.get('fit_records', False))
+                                      fit_records=config.get('fit_records', False),
+                                      deadline=config.get('scan_deadline'))
                 if minos_pois:
                     report['poi_intervals'] = {p: impacts(driver, p, [p], nll0=nll0, delta_nll=interval_delta(),
                                                           search=config['robust_fit'])[p]['interval']
@@ -418,6 +419,7 @@ def main(request_path, preparation_path, output):
                                    or r.get('toy_skipped') or r.get('grid_point_skipped')
                                    for r in driver.records),
             nonconverged_points=skipped_points,
+            points_not_started=[dict(parameters=p) for p in getattr(driver, 'points_not_started', ())],
             unresolved_searches=[dict(parameter=p, kind=k) for p, k in unresolved],
             unresolved_intervals=[dict(parameter=n, side=side, reason=res['interval'][side].get('reason'))
                                   for n, res in (report.get('impact_results') or {}).items()

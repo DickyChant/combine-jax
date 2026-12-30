@@ -1,5 +1,6 @@
 """Strict, explicit MultiDimFit command configuration: generated Asimov or a selected dataset."""
 import math
+import time
 from pathlib import Path
 
 # static_memory_limit_gib and add_static_memory_option are shared with AsymptoticLimits; kept importable from here.
@@ -155,6 +156,14 @@ def add_fit_command(commands, goodness=False):
                        help='Seconds after which one global or conditional fit, its RooMultiPdf search included, '
                             'stops as not converged; no fallback continues it. A grid point then has no row, '
                             'as any that does not converge. Default: no limit')
+    extra.add_argument('--jax-max-scan-seconds', dest='scan_seconds', type=float, default=None, metavar='S',
+                       help='--algo grid: start no point that would end more than S seconds after the command '
+                            'started, as judged by the longest point so far; the output then has the points '
+                            'finished. Default: no limit')
+    extra.add_argument('--jax-grid-indices', dest='grid_indices', metavar='I,J,...',
+                       type=lambda text: [int(i) for i in text.split(',')],
+                       help='--algo grid: fit these points of the grid, in this order, instead of '
+                            '--firstPoint/--lastPoint')
     extra.add_argument('--jax-save-fit-records', dest='fit_records', action='store_true',
                        help='--algo none and grid: add to each row of the tree its fit, as the branches '
                             'jaxFitStatus, jaxFitIterations, jaxFitEDM, jaxFitSeconds and jaxFitAttempts '
@@ -347,6 +356,13 @@ def request(args):
         if args.algo == 'impact' and (len(parameters) != 1 or parameters == pois):
             raise ValueError('Impact requires one nuisance parameter')
         points = []
+    if args.grid_indices is not None:
+        if args.algo != 'grid' or args.firstPoint or args.lastPoint is not None:
+            raise ValueError('--jax-grid-indices is for --algo grid, without --firstPoint/--lastPoint')
+        if len(set(args.grid_indices)) != len(args.grid_indices) or not all(
+                0 <= i < len(points) for i in args.grid_indices):
+            raise ValueError(f'--jax-grid-indices must be distinct indices of the {len(points)} grid points')
+        points = [points[i] for i in args.grid_indices]
     impact = args.algo in IMPACT_ALGOS
     float_other_pois = bool(impact if args.floatOtherPOIs is None else args.floatOtherPOIs)
     save_inactive_poi = bool(impact if args.saveInactivePOI is None else args.saveInactivePOI)
@@ -389,6 +405,9 @@ def request(args):
         raise ValueError('--jax-impact-top-max, --jax-impact-ratio and --jax-impact-chunk need --jax-impact-top')
     if args.fit_seconds is not None and not (math.isfinite(args.fit_seconds) and args.fit_seconds > 0):
         raise ValueError('--jax-max-fit-seconds must be positive')
+    if args.scan_seconds is not None and not (math.isfinite(args.scan_seconds) and args.scan_seconds > 0
+                                              and args.algo == 'grid' and not toy_run):
+        raise ValueError('--jax-max-scan-seconds must be positive, for --algo grid without -t N')
     if args.global_restarts < 0:
         raise ValueError('--jax-global-restarts must not be negative')
     if args.hessian_batch is not None and args.hessian_batch < 1:
@@ -421,6 +440,7 @@ def request(args):
         edm_validation=edm_validation(args), global_edm_validation=args.global_edm_validation,
         robust_fit=bool(args.robustFit), runtime_definitions=runtime_definitions,
         global_restarts=args.global_restarts, fit_seconds=args.fit_seconds, fit_records=args.fit_records,
+        scan_deadline=None if args.scan_seconds is None else time.time()+args.scan_seconds,
         save_workspace=args.saveWorkspace, save_fit_result=args.saveFitResult and args.algo in FIT_RESULT_ALGOS,
         impact_method=args.impact_method, impact_method_default=impact_method_default,
         impact_batch=args.impact_batch, hessian_batch=args.hessian_batch, minimizer=args.minimizer,
