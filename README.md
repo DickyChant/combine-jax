@@ -413,6 +413,12 @@ only when its minimization succeeded), and the grid goes on. The command names s
 report lists them (`nonconverged_points`; `grid_point_skipped` in their fit records). A global fit that does
 not converge still stops the command.
 
+`--jax-grid-indices I,J,...` (`--algo grid`) fits these points of the grid, in this order, instead of
+`--firstPoint`..`--lastPoint`. `--jax-max-scan-seconds S` (`--algo grid`, not with `-t N`) starts no grid point
+that would end more than S seconds after the command started, judged by the longest point so far, and writes
+the points finished; the JSON report lists the others (`points_not_started`). The limit is checked between
+points; if it has passed before the first one, the output has the best-fit row only.
+
 `--jax-cache-dir DIR` keeps the compiled fits in `DIR`. Compiling can take most of a short job: a
 limit with 620 RooMultiPdf candidate fits spent 98 s compiling and 6 s fitting. With the
 directory filled, the same workspace compiles in 9 s, also at another kappa_lambda, grid point or
