@@ -1,6 +1,7 @@
 """Likelihood assembly, with constraints factored once from all channels."""
 
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 import jax
 import jax.numpy as jnp
@@ -185,9 +186,9 @@ def from_workspace(workspace, *, model="ModelConfig", data="data_obs", registry=
         obs = tuple(sorted(names(shape.getObservables(observables))))
         channels.append(Channel(label, str(shape.GetName()), obs, None, masked))
         graph_roots.append(shape)
-    bindings=bind_channels(dataset,str(pdf.indexCat().GetName()),{c.name:c.observables for c in channels},
+    channel_axes = {c.name:c.observables for c in channels}
+    bindings=bind_channels(dataset,str(pdf.indexCat().GetName()),channel_axes,
                            {c.name for c,s in zip(channels,graph_roots,strict=True) if s.ClassName()=="RooRealSumPdf"})
-    channels=[replace(c,data=bindings[c.name]) for c in channels]
     if pdf.ClassName() == "RooSimultaneousOpt":
         for constraint in pdf.extraConstraints():
             extra_shapes = []
@@ -197,25 +198,43 @@ def from_workspace(workspace, *, model="ModelConfig", data="data_obs", registry=
     graph_roots.extend(constraints.values())
     nodes = registry.export(graph_roots, continuous_obs)
     from .cached_exponential import lower_cached_exponentials
-    nodes, channels, cache_routes = lower_cached_exponentials(nodes, channels)
-    all_dependencies = active_dependencies(nodes, [c.pdf for c in channels]+list(constraints))
-    overlap = mask_controls & all_dependencies
-    if overlap:
-        raise UnsupportedModelError(f"Mask controls also affect likelihood terms: {sorted(overlap)}")
-    active = active_dependencies(nodes, [c.pdf for c in channels if not c.masked]+list(constraints))
-    parameter_info = tuple(p for p in parameter_info if p.name in active)
     constraint_axes = {
         name: tuple(sorted(names(c.getObservables(config.GetNuisanceParameters()))))
         if c.ClassName() in ("RooGaussian", "RooPoisson", "RooUniform") and config.GetNuisanceParameters() else ()
         for name, c in constraints.items()
     }
-    profiles = build_profiles(nodes, registry, [c for c in channels if not c.masked], parameter_info, constraints,
-                              bounds_policy=profile_bounds_policy) if analytic_barlow_beeston else ()
-    profiled = {n for p in profiles for n in p.parameters}
-    parameter_info = tuple(p for p in parameter_info if p.name not in profiled)
-    result = Likelihood(nodes, registry, parameter_info, channels, sorted(constraints),
-                        profiles=profiles, constraint_axes=constraint_axes,mask_configuration=mask_configuration)
-    result.cache_routes = cache_routes
+    exported_nodes, unbound = nodes, tuple(channels)
+
+    def bind(bindings, constants=None):
+        """The likelihood of the data ``bindings``, with the constants (global observables) ``constants``
+        instead of the exported values: a toy's, without another export of the model graph."""
+        nodes = exported_nodes
+        if constants:
+            nodes = dict(nodes)
+            for name in constants.keys() & nodes.keys():
+                node = nodes[name]
+                if node.class_name != 'RooRealVar' or not node.attrs.get('constant'):
+                    raise UnsupportedModelError(f"{name}: a toy's global observable must be a constant RooRealVar")
+                nodes[name] = replace(node, attrs=MappingProxyType({**node.attrs, 'value': float(constants[name])}))
+            nodes = MappingProxyType(nodes)
+        channels = [replace(c, data=bindings[c.name]) for c in unbound]
+        nodes, channels, cache_routes = lower_cached_exponentials(nodes, channels)
+        all_dependencies = active_dependencies(nodes, [c.pdf for c in channels]+list(constraints))
+        overlap = mask_controls & all_dependencies
+        if overlap:
+            raise UnsupportedModelError(f"Mask controls also affect likelihood terms: {sorted(overlap)}")
+        active = active_dependencies(nodes, [c.pdf for c in channels if not c.masked]+list(constraints))
+        floating = tuple(p for p in parameter_info if p.name in active)
+        profiles = build_profiles(nodes, registry, [c for c in channels if not c.masked], floating, constraints,
+                                  bounds_policy=profile_bounds_policy) if analytic_barlow_beeston else ()
+        profiled = {n for p in profiles for n in p.parameters}
+        result = Likelihood(nodes, registry, tuple(p for p in floating if p.name not in profiled), channels,
+                            sorted(constraints), profiles=profiles, constraint_axes=constraint_axes,
+                            mask_configuration=mask_configuration)
+        result.cache_routes = cache_routes
+        return result
+    result = bind(bindings)
+    result.bind, result.channel_axes, result.category = bind, channel_axes, str(pdf.indexCat().GetName())
     # The oracle retains its eager check. Tensor import validates the lowered
     # program instead, avoiding a full node-by-node eager evaluation first.
     if validate_initial:result._value(jnp.asarray(result.initial))

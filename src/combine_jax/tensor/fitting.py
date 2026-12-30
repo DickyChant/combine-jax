@@ -78,6 +78,42 @@ def physical_parameters(z, coordinates):
     return c['reference'].at[c['free_indices']].set(corrected, unique_indices=True)
 
 
+def lane_objectives(objective, lanes):
+    """The value and the value-and-gradient of ``objective(z, data)``, whose vmap goes
+    through ``lanes`` (``make_fit_function``): one call for all lanes, gradients pulled
+    back to each lane's coordinates through ``physical_parameters``."""
+    import jax
+    import jax.numpy as jnp
+
+    def coordinates(size, in_batched, z, data):
+        z_batched, data_batched = in_batched
+        z = z if z_batched else jnp.broadcast_to(z, (size,)+z.shape)
+        c = jax.tree_util.tree_map(lambda x, b: x if b else jnp.broadcast_to(x, (size,)+jnp.shape(x)),
+                                   data['coordinates'], data_batched['coordinates'])
+        return z, c, data_batched['model']
+
+    @jax.custom_batching.custom_vmap
+    def value(z, data):
+        return objective(z, data)
+
+    @value.def_vmap
+    def value_lanes(size, in_batched, z, data):
+        z, c, batched = coordinates(size, in_batched, z, data)
+        return lanes(jax.vmap(physical_parameters)(z, c), data['model'], batched, False), True
+
+    @jax.custom_batching.custom_vmap
+    def value_and_gradient(z, data):
+        return jax.value_and_grad(objective)(z, data)
+
+    @value_and_gradient.def_vmap
+    def gradient_lanes(size, in_batched, z, data):
+        z, c, batched = coordinates(size, in_batched, z, data)
+        thetas, pullback = jax.vjp(lambda z: jax.vmap(physical_parameters)(z, c), z)
+        values, gradients = lanes(thetas, data['model'], batched, True)
+        return (values, pullback(gradients)[0]), (True, True)
+    return value, value_and_gradient
+
+
 def make_fit_function(function, *, covariance=True, return_matrices=True, column_batch_size=4,
                       curvature_linearization='reuse',
                       max_iterations=1000, max_linesearch=40, gradient_tolerance=1e-6,armijo_roundoff_multiplier=8.,
@@ -85,7 +121,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                       edm_validation='exact_hessian', inverse_update_block_size=0,inverse_transpose_gather=False,
                       rescale_small_secants=False, edm_curvature_function=None, edm_guard_patience=0,
                       progress_every=0, progress_path=False, seed_metric=False, migrad=False, free_mask=None,
-                      hessian_seed=False):
+                      hessian_seed=False, lanes=None, time_limit=False):
     """Return ``fit(coordinates, model_arrays)`` for one outer JIT compilation.
 
     Coordinates are numeric runtime fields produced by ``fit_coordinates``:
@@ -136,7 +172,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     ``edm_guard_patience`` (directional validation only) and ``progress_every``
     are passed to the optimizer; see ``make_bfgs``. ``progress_path=True``
     adds the physical values of all parameters to every progress record,
-    for ``combine_jax.fit_path``; it never changes the fit.
+    for ``combine_jax.fit_path``; it never changes the fit. ``time_limit`` is ``make_bfgs``'s.
     ``seed_metric=True`` declares the coordinate ``scale`` to be Migrad's seed
     1/sqrt(g2) (``multidim_profile.make_seed_scale``), so the initial identity
     metric is diag(1/g2): the estimated EDM may then stop the fit after its
@@ -169,6 +205,15 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     has not chosen, have zero gradient and zero Hessian rows; the exact-Hessian
     checks give them identity rows, as bound-blocked coordinates, so that
     MnPosDef and the inverse see only the coordinates that move the NLL.
+    ``lanes(thetas, model, batched, gradient)``, if given, evaluates the
+    objectives of several fits at once when ``fit`` is vmapped: it takes the
+    physical parameter vectors of the lanes (rows of ``thetas``), their
+    ``model`` data (``batched`` says which leaves have the lane axis) and
+    returns the lanes' values, with their gradients by ``thetas`` if
+    ``gradient``. The minimizer's evaluations then go through it (the exact
+    Hessians of the EDM checks do not); unbatched, the objective is evaluated
+    as usual. ``discrete_fit`` runs independent RooMultiPdf candidate fits
+    this way, one evaluation of the shared channels for all of them.
     """
     import jax
     import jax.numpy as jnp
@@ -190,9 +235,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     if type(progress_path) is not bool:raise ValueError('progress_path must be boolean')
 
     def objective(z, data):return function(physical_parameters(z,data['coordinates']),data['model'])
+    value_function,value_and_gradient=(objective,None) if lanes is None else lane_objectives(objective,lanes)
     def guard_objective(z, data):
         return edm_curvature_function(physical_parameters(z,data['coordinates']),data['model'])
-    optimize=make_bfgs(objective,max_iterations=max_iterations,max_linesearch=max_linesearch,
+    optimize=make_bfgs(value_function,value_and_gradient=value_and_gradient,
+        max_iterations=max_iterations,max_linesearch=max_linesearch,
         gradient_tolerance=gradient_tolerance,armijo_roundoff_multiplier=armijo_roundoff_multiplier,
         stopping_criterion=stopping_criterion,edm_tolerance=edm_tolerance,
         inverse_update_block_size=inverse_update_block_size,
@@ -201,6 +248,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
         edm_directional_check=edm_validation=='directional',
         edm_curvature_function=guard_objective if edm_curvature_function is not None else None,
         edm_guard_patience=edm_guard_patience,progress_every=progress_every,seed_metric=seed_metric,migrad=migrad,
+        time_limit=time_limit,
         migrad_internal_scale=(lambda z,data:minuit_internal_scale(z,data['coordinates'])) if migrad else None,
         progress_parameters=(lambda z,data:physical_parameters(z,data['coordinates'])) if progress_path else None)
     curvature=make_value_gradient_hessian(objective,column_batch_size=column_batch_size,
@@ -209,6 +257,11 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
     def fit(coordinates,arrays):
         c=coordinates;n=c['free_indices'].shape[0];total=c['reference'].shape[0]
         data=dict(coordinates=c,model=arrays)
+        # Optional run-time fields (--cminFallbackAlgo, ``profile_compiler``): ``edm_target`` replaces
+        # edm_tolerance, and ``dcovar_limit`` the Dcovar above which strategy 1 computes the
+        # Hessian (infinity: never, as strategy 0).
+        target=c.get('edm_target');edm_target=edm_tolerance if target is None else target
+        dcovar_limit=c.get('dcovar_limit',MINUIT_DCOVAR_LIMIT)
         # An optional initial_inverse field (free x free, scaled coordinates)
         # seeds the BFGS search metric, e.g. from a nearby exact covariance.
         # Estimated-EDM acceptance still needs one accepted secant update
@@ -229,9 +282,9 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             usable=jnp.all(jnp.isfinite(seed_inverse))
             result=optimize(start,data,c['lower'],c['upper'],
                             initial_inverse=jnp.where(usable,seed_inverse,jnp.eye(n,dtype=h0.dtype)),
-                            initial_inverse_uncertainty=jnp.where(usable&~seed_made,0.,1.),first_step=True)
+                            initial_inverse_uncertainty=jnp.where(usable&~seed_made,0.,1.),first_step=True,edm_target=target)
         else:
-            result=optimize(start,data,c['lower'],c['upper'],initial_inverse=c.get('initial_inverse'))
+            result=optimize(start,data,c['lower'],c['upper'],initial_inverse=c.get('initial_inverse'),edm_target=target)
         if n and (covariance or hessian_check):
             def evaluate(state):
                 _,_,h=curvature(state['x'],data)
@@ -262,7 +315,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             invalid=jnp.full((n,n),jnp.nan,dtype=jnp.float64)
             def uncertain(state):
                 # Minuit2 strategy 1: MnHesse only while Dcovar > 0.05.
-                return (state['status']==0)&(state['inverse_uncertainty']>MINUIT_DCOVAR_LIMIT)
+                return (state['status']==0)&(state['inverse_uncertainty']>dcovar_limit)
             def computes(state):
                 return uncertain(state) if minuit and not covariance else state['status']==0
             def check(state):
@@ -280,8 +333,8 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                     edm=exact_edm(state,curvature_result[5])
                     if minuit:
                         return uncertain(state)&jnp.all(jnp.isfinite(curvature_result[5]))&(
-                            (edm>=factor*edm_tolerance)|~jnp.isfinite(edm))
-                    return (state['status']==0)&(curvature_result[2]==0)&((edm>=edm_tolerance)|(edm<0)|~jnp.isfinite(edm))
+                            (edm>=factor*edm_target)|~jnp.isfinite(edm))
+                    return (state['status']==0)&(curvature_result[2]==0)&((edm>=edm_target)|(edm<0)|~jnp.isfinite(edm))
                 def condition(state):
                     current,matrices,count,calls=state
                     return (count<max_edm_refinements)&(current['iteration']<max_iterations)&needs_refinement(current,matrices)
@@ -290,7 +343,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
                     current=optimize(previous['x'],data,c['lower'],c['upper'],
                         initial_inverse=matrices[5],initial_inverse_uncertainty=0.,
                         iteration_budget=max_iterations-previous['iteration'],
-                        progress_offset=previous['iteration'])
+                        progress_offset=previous['iteration'],edm_target=target)
                     for key in ('iteration','function_evaluations','gradient_evaluations','line_search_evaluations',
                                 'resets','skipped_updates','accepted_steps','roundoff_accepts'):
                         current[key]=current[key]+previous[key]
@@ -304,7 +357,7 @@ def make_fit_function(function, *, covariance=True, return_matrices=True, column
             h,inv,code,asymmetry,residual,metric,made=checked
             result['hessian_made_posdef']=made
             result['hessian_edm']=.5*jnp.dot(result['projected_gradient'],metric@result['projected_gradient'])
-            result['edm_curvature_validated']=(code==0)&jnp.isfinite(result['hessian_edm'])&(result['hessian_edm']>=0)&(result['hessian_edm']<edm_tolerance)
+            result['edm_curvature_validated']=(code==0)&jnp.isfinite(result['hessian_edm'])&(result['hessian_edm']>=0)&(result['hessian_edm']<edm_target)
             result['edm_refinements']=refinements
             result['hessian_evaluations']=hessian_evaluations
             code=jnp.where(result['status']==0,code,1)

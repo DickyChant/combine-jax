@@ -259,6 +259,29 @@ def evaluate_constraints(bundle, scalar_values, profile_values=()):
     return output
 
 
+def constraint_minimum(bundle, scalar_values):
+    """The sum of the constraints when each is at its own optimum, as in a likelihood whose channels do
+    not depend on the nuisance parameters (GoodnessOfFit's saturated model): the parameter at the
+    observed global value, x = mean. Constraints of constants only keep their value."""
+    validate_constraints(bundle)
+    if bundle.metadata['profile_names']:
+        scalar_values = np.concatenate((scalar_values, np.zeros(len(bundle.metadata['profile_names']))))
+    total = []
+    for batch in bundle.metadata['schedule']:
+        if batch['observation_dynamic']:
+            raise UnsupportedModelError('Saturated likelihood: a constraint whose observed value floats')
+        buffers = {k:bundle.arrays[v] for k,v in batch['buffers'].items()}
+        values = None
+        if batch['inputs'] is not None:
+            values = np.array(scalar_values[bundle.arrays[batch['inputs']]])
+            if batch['operation'] == 'gaussian':
+                values[:,0] = values[:,1]
+            else:
+                values[:,0] = values[:,1] = buffers['observed']
+        total.append(constraint_batch(batch['operation'],batch['normalization'],False,values,buffers))
+    return float(math.fsum(np.concatenate(total))) if total else 0.
+
+
 def make_constraint_function(bundle):
     import jax.numpy as jnp
     import jax.scipy.special as special

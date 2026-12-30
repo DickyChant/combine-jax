@@ -109,8 +109,7 @@ def test_minimizer_tolerance_reaches_the_request(name):
     ('limits', '--cminDefaultMinimizerTolerance 0', '--cminDefaultMinimizerTolerance'),
     ('grid', '--cminDefaultMinimizerTolerance nan', '--cminDefaultMinimizerTolerance'),
     ('singles', '--cminDiscreteMinTol -1', '--cminDiscreteMinTol'),
-    ('limits', '--cminRunAllDiscreteCombinations', '--cminRunAllDiscreteCombinations'),
-    ('impact', '--cminRunAllDiscreteCombinations', '--cminRunAllDiscreteCombinations'),
+    ('limits', '--jax-max-iterations 0', '--jax-max-iterations'),
     ('impact', '--cminFallbackAlgo Minuit2', '--cminFallbackAlgo'),
     ('limits', '--cminFallbackAlgo Minuit2,Fumili,0', '--cminFallbackAlgo'),
     ('grid', '--cminFallbackAlgo Minuit2,0:x', '--cminFallbackAlgo'),
@@ -215,15 +214,17 @@ def test_set_parameters_rgx_as_combine():
     assert assigned_value(values, 'r_gghh') == 2. and assigned_value(values, 'kl') is None
     values = options.assignments('r=1,rgx{r.*}=2')
     assert assigned_value(values, 'r') == 2.
-    # Combine.cc: a rgx{} matching r is not a value of r for the Asimov; a literal r= is.
-    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{r}=1.5')
-    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
-    assert config['parameters'] == {'rgx{r}': 1.5}
-    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters r=1.5,rgx{k.*}=1')
-    assert config['expect_signal'] is None and config['signal_strength'] == 1.5
-    # r with no value: the --expectSignal default, 0, as Combine.cc.
+    # A POI other than r set only by a regex has its Asimov generation value.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs kl --setParameters rgx{k.}=1.5')
+    assert config['signal_strength'] == 1.5 and config['parameters'] == {'rgx{k.}': 1.5}
+    # Combine.cc counts only a literal r=: an unmatched regex leaves r at --expectSignal's default, 0.
     config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{rr}=1')
     assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters rgx{r}=1.5')
+    assert config['expect_signal'] == 0. and config['signal_strength'] == 0.
+    # A literal r= is a value of r, beside other regexes.
+    config = parse(COMMANDS['singles']+' -t -1 --redefineSignalPOIs r --setParameters r=1.5,rgx{k.*}=1')
+    assert config['expect_signal'] is None and config['signal_strength'] == 1.5
 
 
 @pytest.mark.parametrize('name, given, expected', [
@@ -444,13 +445,25 @@ def test_save_specified_and_expect_signal_options():
     config = parse(base+'--expectSignal 1.5')
     assert config['expect_signal'] == 1.5 and config['signal_strength'] == 1.5
     assert parse(base+'--expectSignal 1.5 --setParameters r=0.3')['signal_strength'] == 1.5
-    # Without -t, or without a POI named r, Combine ignores it; the other POIs keep their workspace values.
+    # Without -t, or without a POI named r, Combine ignores it. Given --setParameters or --expectSignal,
+    # Combine.cc generates from the full model, at the workspace values of the POIs left unset.
     selected = parse('-M MultiDimFit ws.root -D toys/toy_asimov --redefineSignalPOIs r --expectSignal 1')
     assert selected['expect_signal'] is None
-    config = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
-    assert config['expect_signal'] is None and config['signal_strength'] is None
-    config = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
-    assert config['expect_signal'] == 1. and config['signal_strength'] == 1.
+    other = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --setParameters r=1')
+    assert other['expect_signal'] is None and other['signal_strength'] is None
+    both = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs r,kl')+'--expectSignal 1')
+    assert both['expect_signal'] == 1. and both['signal_strength'] == 1.
+    unset_r = parse(base.replace('--redefineSignalPOIs r', '--redefineSignalPOIs kl,r')+'--setParameters kl=2')
+    assert unset_r['expect_signal'] == 0. and unset_r['signal_strength'] == 2.
+    # Neither: Combine generates from the background-only ModelConfig, with r at --expectSignal's default 0.
+    background = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl')
+    assert background['background_only'] and background['signal_strength'] is None
+    background = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs r')
+    assert background['background_only'] and background['expect_signal'] == 0.
+    assert not other['background_only'] and not both['background_only'] and not selected['background_only']
+    # --expectSignal alone also selects the full model, though without a POI r it sets nothing.
+    alone = parse('-M MultiDimFit ws.root -t -1 --redefineSignalPOIs kl --expectSignal 1')
+    assert alone['expect_signal'] is None and alone['signal_strength'] is None
     # With --snapshotName, r with no value keeps the snapshot's.
     assert parse(base+'--setParameters kl=1 --snapshotName s')['expect_signal'] is None
     # AsymptoticLimits: recorded; the pre-fit expected limits use the background-only Asimov regardless.
@@ -458,3 +471,15 @@ def test_save_specified_and_expect_signal_options():
     assert limits['expect_signal'] == 1. and limits['signal_strength'] == 0.
     limits = parse('-M AsymptoticLimits ws.root --redefineSignalPOIs r --run blind --expectSignal 1')
     assert limits['expect_signal'] is None
+
+
+@pytest.mark.parametrize('name', ['limits', 'singles'])
+def test_execution_options_reach_the_request(name, tmp_path):
+    base = COMMANDS[name]+' -t -1 --setParameters r=1 --redefineSignalPOIs r '
+    config = parse(base)
+    assert (config['cache_dir'], config['low_memory'], config['max_iterations'],
+            config['all_discrete_combinations']) == (None, False, 10000, False)
+    config = parse(base+f'--jax-cache-dir {tmp_path} --jax-low-memory --jax-max-iterations 500 '
+                   '--cminRunAllDiscreteCombinations')
+    assert (config['cache_dir'], config['low_memory'], config['max_iterations'],
+            config['all_discrete_combinations']) == (str(tmp_path), True, 500, True)

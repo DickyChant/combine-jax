@@ -45,6 +45,21 @@ print(json.dumps(dict(receipt=receipt, value=float(value), gradient=list(map(flo
     assert report['gradient'] == [float(2*i) for i in range(16)]
 
 
+def test_threads_take_idle_cpus(monkeypatch):
+    from combine_jax.runtime import cpu_threads
+    allowed = set(range(8))
+    monkeypatch.setattr(cpu_threads.os, 'sched_getaffinity', lambda pid: allowed)
+    samples = iter([{c: (0, 0) for c in allowed}, {c: (100 if c < 5 else 2, 100) for c in allowed}])
+    monkeypatch.setattr(cpu_threads, '_cpu_ticks', lambda cpus: next(samples))
+    assert cpu_threads.idle_cpus(3, interval=0) == [5, 6, 7]
+    # Equally idle CPUs are taken at random: jobs starting together do not all take the first.
+    monkeypatch.setattr(cpu_threads, '_cpu_ticks', lambda cpus: {})
+    chosen = {tuple(cpu_threads.idle_cpus(2, interval=0)) for _ in range(200)}
+    assert len(chosen) > 5 and all(len(set(c)) == 2 and set(c) <= allowed for c in chosen)
+    # An allocation of exactly N CPUs is kept.
+    assert cpu_threads.idle_cpus(8) == sorted(allowed) and cpu_threads.idle_cpus(9) == sorted(allowed)
+
+
 @pytest.mark.parametrize('statement,reason', [
     ("configure_cpu_threads('cpu', 0)", 'positive integer'),
     ("configure_cpu_threads('cpu', 1.5)", 'positive integer'),

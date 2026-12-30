@@ -164,7 +164,19 @@ def progress_every(args):
         return 0
     if args.progress_every < 1:
         raise ValueError('--progress-every must be positive')
+    if per_fit(args):
+        return 0
     return args.progress_every
+
+
+def per_fit(args):
+    """--show-progress with --jax-cache-dir: one update per finished fit, sent by the host.
+
+    JAX's persistent cache does not store fits that call back to the host (``tensor.progress.fit_finished``).
+    --save-fit-path needs their iterations, so with it they keep the callbacks and are compiled again.
+    """
+    return bool(getattr(args, 'show_progress', None) and getattr(args, 'cache_dir', None)
+                and not getattr(args, 'save_fit_path', None))
 
 
 class ProgressDisplay:

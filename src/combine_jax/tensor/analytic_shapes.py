@@ -12,7 +12,7 @@ from ..graph import UnsupportedModelError
 
 FAST_BERNSTEIN_CLASSES=frozenset(f'RooBernsteinFast<{degree}>' for degree in range(1,8))
 ANALYTIC_CLASSES=FAST_BERNSTEIN_CLASSES|frozenset(('RooGaussian','RooExponential','RooPower','RooDoubleCB','RooDoubleCBFast','RooErfExpPdf','RooBernstein','RooChebychev','RooPolynomial','RooSumTwoExpPdf','RooCBShape','RooLandau'))
-ARITIES={'gaussian':2,'exponential':1,'power':1,'doublecb':7,'doublecbfast':6,'erfexp':3,'sumtwoexp':4,'cbshape630':4,'cbshape636':4,'cbshape640':4,'landau':2}
+ARITIES={'gaussian':2,'exponential':1,'power':1,'doublecb':7,'doublecbfast':6,'doublecbfastproduct':6,'erfexp':3,'sumtwoexp':4,'cbshape630':4,'cbshape636':4,'cbshape640':4,'landau':2}
 ANALYTIC_OPERATIONS=frozenset(f'analytic_{kind}_{mode}' for kind in (*ARITIES,'bernstein','fastbernstein','chebychev','polynomial') for mode in ('value','integral'))
 GRID_ANALYTIC_OPERATIONS=frozenset(op.replace('analytic_','gridanalytic_',1) for op in ANALYTIC_OPERATIONS)
 
@@ -109,8 +109,11 @@ def pack_analytic_query(name,node,mode,axes,coordinates,nodes,lookup,depends,row
         other=inputs[1] if axis==inputs[0] else inputs[0]
         names=(other,*inputs[2:]);kind='gaussian' if cls=='RooGaussian' else 'exponential'
         if cls=='RooExponential':sign=float(a['sign'])
+    elif cls=='RooDoubleCBFast':
+        # The tail integral's form in the Combine library the model was read with (crystalball_fast_math).
+        names=inputs[1:];kind='doublecbfastproduct' if a.get('tail')=='product' else 'doublecbfast'
     else:
-        names=inputs[1:];kind={'RooPower':'power','RooDoubleCBFast':'doublecbfast','RooErfExpPdf':'erfexp','RooLandau':'landau'}[cls]
+        names=inputs[1:];kind={'RooPower':'power','RooErfExpPdf':'erfexp','RooLandau':'landau'}[cls]
     if candidates.count(axis)!=1 or any(n and depends(n,axis) for n in names):
         raise UnsupportedModelError(f'{name}: analytic shape parameters depend on integration/data variable {axis}')
     missing={n for n in names if n and n not in lookup}
@@ -180,10 +183,10 @@ def analytic_operation(op,scalars,b,xp=np,parameters=None):
         regular=xp.expm1(z)/xp.where(q!=0,q,1.)
         result=xp.exp(q*xp.log(safe_low))*xp.where(xp.abs(z)<1e-4,log_ratio*series,regular)
         result=xp.where(positive,result,xp.where(q>0,xp.exp(q*xp.log(high))/xp.where(q>0,q,1.),xp.inf))
-    elif kind=='doublecbfast':
+    elif kind in ('doublecbfast','doublecbfastproduct'):
         from ..crystalball_fast_math import value,integral
         if mode=='value':return value(x,*p,xp)
-        result=integral(low,high,*p,xp,erf)
+        result=integral(low,high,*p,xp,erf,product=kind=='doublecbfastproduct')
     elif kind=='sumtwoexp':
         from ..twoexp_math import value
         if mode=='value':return value(x,*p[:3],p[3]+b['default_mean'][:,None],low,high,xp)

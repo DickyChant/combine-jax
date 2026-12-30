@@ -1,4 +1,5 @@
 """Shared guarded compilation for statistical profile drivers."""
+import math
 import os
 import threading
 import time
@@ -7,8 +8,33 @@ import time
 _PROGRESS = threading.Lock()
 
 
+def _cgroup_room(root='/sys/fs/cgroup', membership='/proc/self/cgroup'):
+    """Bytes left below the tightest cgroup v2 memory limit of this process (batch jobs, containers,
+    systemd-run), or None without one. Reclaimable file cache does not count as used."""
+    try:
+        with open(membership) as f:
+            path = next(line.strip()[3:] for line in f if line.startswith('0::'))
+    except (OSError, StopIteration):
+        return None
+    room = None
+    parts = [p for p in path.split('/') if p]
+    for depth in range(len(parts), -1, -1):
+        directory = os.path.join(root, *parts[:depth])
+        try:
+            with open(os.path.join(directory, 'memory.max')) as f:
+                limit = int(f.read())  # 'max': no limit here
+            with open(os.path.join(directory, 'memory.current')) as f:
+                used = int(f.read())
+            with open(os.path.join(directory, 'memory.stat')) as f:
+                used -= next((int(line.split()[1]) for line in f if line.startswith('inactive_file ')), 0)
+        except (OSError, ValueError):
+            continue
+        room = limit-used if room is None else min(room, limit-used)
+    return room
+
+
 def _host_memory():
-    """(resident bytes of this process, bytes the host has available), or None where unknown."""
+    """(resident bytes of this process, bytes the host or its cgroup has available), or None where unknown."""
     try:
         with open('/proc/self/statm') as f:
             rss = int(f.read().split()[1])*os.sysconf('SC_PAGE_SIZE')
@@ -16,7 +42,64 @@ def _host_memory():
             available = next(int(line.split()[1])*1024 for line in f if line.startswith('MemAvailable:'))
     except (OSError, ValueError, StopIteration):
         return None
-    return rss, available
+    room = _cgroup_room()
+    return rss, available if room is None else min(available, max(room, 0))
+
+
+# --cminDefaultMinimizerStrategy -> the EDM check of a fit (``combine_args.edm_validation``).
+STRATEGY_EDM_VALIDATION = ('estimated', 'minuit', 'exact_hessian')
+
+
+def fallback_plan(fallbacks, minimizer_tolerance, edm_validation):
+    """The fits Combine's CascadeMinimizer::improve runs after a failed minimization.
+
+    ``fallbacks`` are the parsed --cminFallbackAlgo entries (``combine_args.fallback_algorithm``),
+    tried in order until one converges. As in Combine, a fallback tolerance equal to
+    ``Algo::default_tolerance()`` (0.1 as a float, also when none is given) means the nominal
+    tolerance, strategy -1 the nominal strategy, and a fallback whose type, algorithm, tolerance
+    and strategy all equal the nominal ones is skipped. Each fallback continues from the point
+    where the failed fit stopped. combine-jax has one minimizer, Migrad's rule on BFGS or Migrad
+    steps: a fallback naming another algorithm (Simplex, ...) runs it with its tolerance and
+    strategy, and its entry says ``substituted``.
+    """
+    import numpy as np
+    plan = []
+    for entry in fallbacks or ():
+        strategy, tolerance = entry['strategy'], entry['tolerance']
+        if strategy not in (-1, 0, 1, 2):
+            raise ValueError(f"--cminFallbackAlgo {entry['option']}: strategy {strategy} is not 0, 1 or 2")
+        if np.float32(tolerance) == np.float32(.1):
+            tolerance = minimizer_tolerance
+        if not (math.isfinite(tolerance) and tolerance > 0):
+            raise ValueError(f"--cminFallbackAlgo {entry['option']}: the tolerance must be positive and finite")
+        validation = edm_validation if strategy < 0 else STRATEGY_EDM_VALIDATION[strategy]
+        nominal = (entry['type'], entry['algo']) == ('Minuit2', 'Migrad')
+        if nominal and np.float32(tolerance) == np.float32(minimizer_tolerance) and validation == edm_validation:
+            continue
+        plan.append(dict(option=entry['option'], tolerance=float(tolerance), edm_validation=validation,
+                         substituted=entry['algo'] != 'Migrad'))
+    return plan
+
+
+def fit_controls(tolerance, up, edm_validation):
+    """A fit's run-time stopping rule, one row of its coordinates (``make_fit_function``): the EDM
+    threshold 0.002*T*Up, and the Dcovar above which strategy 1's program computes the Hessian."""
+    import numpy as np
+    from .fitting import MINUIT_DCOVAR_LIMIT
+    return dict(edm_target=np.array([.002*tolerance*up]),
+                dcovar_limit=np.array([math.inf if edm_validation == 'estimated' else MINUIT_DCOVAR_LIMIT]))
+
+
+def fallback_program(nominal, edm_validation):
+    """The EDM check whose compiled fit runs a fallback with ``edm_validation``. The tolerance is a
+    run-time value, and strategy 1's program with no Dcovar limit is strategy 0's, so those need no
+    executable of their own; strategy 2 (it also seeds from the Hessian) and a stricter check do."""
+    return nominal if edm_validation == nominal or (nominal, edm_validation) == ('minuit', 'estimated') \
+        else edm_validation
+
+
+# Host memory of one compilation over what the process holds (``ProfileCompiler._compile_workers``).
+COMPILE_MEMORY = 3.5
 
 
 class _Lowered:
@@ -32,6 +115,39 @@ class ProfileCompiler:
     compile_workers = None
     # The RSS limit the runtime enforces on this process, if any (GiB).
     host_memory_limit_gib = None
+    # --jax-low-memory: one compilation at a time, and one fit executable loaded at a time
+    # (``_fit_executable``). A stage's fit is compiled when it first runs, and again after
+    # another one took its place.
+    low_memory = False
+    # The fit executables this driver can (re)compile: name -> its ``_compile_all`` entry.
+    _fit_entries = None
+
+    def _evict_fits(self, keep=None):
+        """With --jax-low-memory, unload every fit executable but ``keep``."""
+        if not self.low_memory:
+            return
+        loaded = [n for n in (self._fit_entries or {}) if n in self.executables and n != keep]
+        for name in loaded:
+            del self.executables[name]
+        if loaded:
+            import gc
+            gc.collect()
+            self.evictions = getattr(self, 'evictions', 0)+len(loaded)
+
+    def _compile_fits(self, entries):
+        """Compile fit executables now, or with --jax-low-memory when they first run."""
+        if self._fit_entries is None:
+            self._fit_entries = {}
+        self._fit_entries.update(entries)
+        if not self.low_memory:
+            self.executables.update(self._compile_all(entries, self._compiler_memory_limit_gib))
+
+    def _fit_executable(self, name):
+        if name not in self.executables:
+            self._evict_fits()
+            self.executables.update(self._compile_all({name: self._fit_entries[name]},
+                                                      self._compiler_memory_limit_gib))
+        return self.executables[name]
 
     def _progress(self, name, stage):
         if self.compile_progress is not None:
@@ -100,11 +216,12 @@ class ProfileCompiler:
     def _compile_workers(self, count):
         """Concurrent compilations for ``count`` executables.
 
-        A compilation can take about as much host memory as the process holds,
-        so they stay within the RSS limit and what the host has free; at most
-        four, and half the CPUs this process may run on.
+        A compilation of a discrete fit takes up to COMPILE_MEMORY times the host memory
+        the process holds (3-5 GB each at 1.5 GB for 500-parameter discrete models on jax 0.10.1), so they stay
+        within the RSS limit and what the host has free; at most four, and half the CPUs
+        this process may run on.
         """
-        if count < 2:
+        if count < 2 or self.low_memory:
             return 1
         if self.compile_workers is not None:
             return max(1, min(count, int(self.compile_workers)))
@@ -115,7 +232,7 @@ class ProfileCompiler:
         if self.host_memory_limit_gib is not None:
             room = min(room, self.host_memory_limit_gib*2**30-rss)
         cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
-        return max(1, min(count, 4, cpus//2, int(room//max(rss, 2**30))))
+        return max(1, min(count, 4, cpus//2, int(room//max(COMPILE_MEMORY*rss, 2**30))))
 
     def _compile_all(self, entries, limit):
         """Compile ``entries``, name -> (build, argument, retry), under the static guard.

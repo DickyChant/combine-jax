@@ -17,9 +17,11 @@ for conventions and limitations.
 | Method | Supported | Not yet supported |
 |---|---|---|
 | `-M AsymptoticLimits` | `--run both` (the default, as Combine), `observed`, `expected` (post-fit Asimov, or pre-fit with `--noFitAsimov`), `blind`; one POI | `-t -1` with the limits that read the data |
-| `-M MultiDimFit` | Asimov data (`-t -1`), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, `--saveWorkspace` on a workspace dataset (`-D`, or `data_obs` without `-t -1`) |
+| `-M MultiDimFit` | Asimov data (`-t -1`), toys (`-t N`, see [below](#toys-and-goodness-of-fit)), a selected dataset (`-D`, with `--snapshotName`) or, as Combine without `-t` and `-D`, the observed `data_obs`; `--algo none` (the default: the global fit only), `grid`, `singles`, `impact` | contours, toys with impacts |
+| `-M GoodnessOfFit` | `--algo saturated`, on data, an Asimov or toys; `--fixedSignalStrength` | `KS`, `AD` |
+| `-M GenerateOnly` | runs native Combine with the same arguments | |
 
-Any other `-M` method (FitDiagnostics, Significance, GenerateOnly, ...) exits
+Any other `-M` method (FitDiagnostics, Significance, ...) exits
 with an error that lists the implemented ones.
 
 These Combine options keep their meaning: the workspace given positionally or
@@ -39,7 +41,7 @@ AsymptoticLimits the pre-fit expected limits do not depend on it, as in Combine)
 `-C/--cl`, `--rAbsAcc`, `--rRelAcc`, `-s/--seed` (default 123456), `-n/--name`,
 `--cminDefaultMinimizerType Minuit2`, `--cminDefaultMinimizerTolerance` and
 `--cminDiscreteMinTol`. `--cminDefaultMinimizerStrategy` keeps its meaning and
-Combine's default 1, and `--cminFallbackAlgo` is checked and recorded but never run (see
+Combine's default 1, and `--cminFallbackAlgo` continues a failed fit as Combine does (see
 [below](#combines-minimizer-options-and-patterns)). Output files are named
 as Combine names them, for example `higgsCombineTest.MultiDimFit.mH120.root` (`-m` defaults to 120, as in Combine).
 
@@ -207,6 +209,9 @@ rErr = max(sigma_r, 0.02 rMax), doubled up to five times, with log interpolation
 A search that never brackets the limit goes on as Combine's and returns its value, with the row status
 `unbracketed` and the sidecar status `observed_unbracketed`.
 
+Without `--run`, the command therefore reads the data and prints the observed limit, as Combine does; pass
+`--run blind` for expected limits that never read the data.
+
 `-t -1` is accepted with `--run blind` and `--run expected --noFitAsimov` and changes only the
 `iToy` branch (-1, as in Combine): these pre-fit expected limits never read the data; with the
 other runs, where Combine reads the generated Asimov in place of the data, it stops with a
@@ -237,6 +242,8 @@ a standard TTree named `limit` with the five expected quantiles, then the observ
 (`quantileExpected` -1, `limitErr` the search's last half-width), as Combine; the expected
 rows' `limitErr` is NaN (Combine writes 0).
 `--seed` and `--name` follow Combine's filename convention. A matching JSON sidecar
+(the output's name with `.json`, next to it, for both methods and also after a failure; under `fit` it has every
+fit's status, iterations, EDM, time and fallbacks)
 records input/source hashes, dataset identity, fit convergence, evaluation counts,
 setup/compile/execution timings, versions and sampled memory; with the data also the r = 0
 fit (`background_only_fit`: values, indices, Barlow-Beeston parameters), the post-fit Asimov's
@@ -254,19 +261,17 @@ impacts. Counting-card comparisons against native v10
 pass. A four-point 1D Asimov scan also passes through law against native v10;
 2D and nuisance-impact comparisons are ongoing.
 
-The data are either the Asimov dataset generated with `-t -1` or an existing
-dataset selected with `-D`, as in Combine: a workspace dataset, or an object in
-the input file such as the `toys/toy_asimov` that `combine -t -1 --saveToys`
-writes. `-t -1` generates at Combine's POI values: `r` from `--expectSignal`,
-else from a literal `r=` in `--setParameters` (a `rgx{}` matching `r` sets it in
-the workspace only), else 0 without `--snapshotName`; the other POIs keep their
-workspace values after `--snapshotName` and `--setParameters`. It needs
-`--setParameters` or `--expectSignal`. `--snapshotName`
+The data are either the Asimov dataset generated with `-t -1`, or an existing dataset selected with
+`-D`, as in Combine: a workspace dataset, or an object in the input file such as
+the `toys/toy_asimov` that `combine -t -1 --saveToys` writes. `--snapshotName`
 loads a workspace snapshot before `--setParameterRanges`, `--setParameters` and the
 freeze options apply, so a post-fit snapshot is the starting point. As in Combine, the fit
-takes the dataset it is given: `-t -1`, `-D`, or `data_obs` when neither is given. Blinding
+takes the dataset it is given: `-t -1` (with `--toysFrequentist` the [post-fit Asimov](#post-fit-asimov)), `-D`, or `data_obs` when neither is given. Blinding
 is the user's choice of dataset; the report records whether observed data were read (a
-selected dataset counts as observed unless its name contains `asimov`). `--setParameters` also sets RooCategory indices, such as the
+selected dataset counts as observed unless its name contains `asimov`). As in Combine.cc, `-t -1` with
+`--setParameters` or `--expectSignal` generates from the full model: a POI `r` without a literal `r=` or
+`--expectSignal` (and no snapshot) at 0, the other POIs left unset at their workspace values. With
+neither option the Asimov comes, as in Combine, from the background-only model (`ModelConfig_bonly`, or the signal model with its first POI at 0 when the workspace has none). `--setParameters` also sets RooCategory indices, such as the
 RooMultiPdf choices that `--discrete-policy fixed` keeps.
 
 ```bash
@@ -338,7 +343,9 @@ separately; `--firstPoint` / `--lastPoint` partition the grid. `-P` may name a s
 in Combine (`-P cH --redefineSignalPOIs cH,r_gghh --floatOtherPOIs 1`): the grid runs over it, and
 the other POIs are profiled at each point (`--floatOtherPOIs 1`) or fixed (0, the grid default);
 `--saveInactivePOI 1` writes them. Each conditional fit starts from the saved global
-minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit
+minimum. A grid point, impact lane or interval fit more than 0.01 below the global fit (more than
+`--cminDiscreteMinTol`, 0.001, when it chose other RooMultiPdf indices: the search moves one index at a
+time and can end in a local minimum)
 restarts the global fit from that point and reruns the method, up to `--jax-global-restarts`
 times (default 3). This departs from Combine, which writes such points with a negative deltaNLL
 (MultiDimFit.cc:907-919); with 0 combine-jax does the same and lists them in the JSON report
@@ -359,7 +366,8 @@ likelihood's constant parameters, frozen parameters and fixed POIs with their st
 and the RooMultiPdf indices at the chosen values; the nuisances fitted without their ranges
 (`optimizeBounds`) have none, as in Combine's. The initial values are the fitted ones and the
 minimum NLL is 0, as in Combine's, whose Hesse step reruns Migrad at the best fit and offsets
-the NLL there. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
+the NLL there. A parameter's error in a finite range is Minuit's, through its sine coordinate (0.9896 for a
+unit Gaussian constraint in [-4, 4]); the covariance matrix keeps the untransformed one. Each POI of the list (`-P`, or all) carries Minos's asymmetric errors and the
 `err68` range: with `--saveFitResult` Combine's initial fit runs Minos, or the `--robustFit`
 search, on them (MultiDimFit.cc:201-203), so `--algo none` computes the POIs' intervals as
 `singles` does and writes only the best-fit row. Departure: with profiled RooMultiPdf indices, the shape parameters of the alternatives
@@ -408,6 +416,46 @@ generation's own settings; other values stop.
 apply to the native stage only, and are recorded. Large models can raise the
 compiler memory guard with `--jax-static-memory-limit-gib` (at most 16, on CPU and GPU, in
 MultiDimFit and AsymptoticLimits; the host RSS guard `--host-memory-limit-gib` still applies).
+`--jax-low-memory` compiles one executable at a time and keeps one fit executable loaded: the global
+fit's is unloaded before the conditional fit's compiles (memory-limited batch jobs, and the limit
+on memory maps of older JAX). By default executables compile together where the host, or the job's
+cgroup limit, has room; a fit stage that runs out of memory or memory maps while compiling is run again
+once in this mode (`low_memory_retry` in the JSON report). `--jax-max-iterations N` (default 10000) stops a minimization that does not
+converge; `--cminFallbackAlgo` then continues it. `--jax-max-fit-seconds S` (MultiDimFit) ends a global or
+conditional fit, its RooMultiPdf search included, that has run for S seconds: it counts as not converged
+(`time_limit` in its record) and no fallback continues it. The fit reads the host clock every few iterations;
+a Hessian in progress is not interrupted, a RooMultiPdf search ends its pass with one evaluation per remaining
+candidate, and the batched impact lanes have no limit. Such fits are not kept in
+`--jax-cache-dir`.
+
+The status, iterations, EDM, time and fallbacks of every fit are in the JSON report next to the ROOT file.
+`--jax-save-fit-records` (`--algo none` and `grid`) also writes them per row of the tree, as the branches
+`jaxFitStatus`, `jaxFitIterations`, `jaxFitEDM`, `jaxFitSeconds` and `jaxFitAttempts` (the fit and its
+fallbacks); the best-fit row has the global fit's.
+
+The model must be a RooSimultaneous over channels, which text2workspace writes for every card except a
+counting card with one bin and no `shapes` line (its model is the bin's RooProdPdf). Such a workspace is
+refused with that reason; with the line `shapes * * FAKE` in the card the same likelihood is a
+RooSimultaneous.
+
+A grid point whose fit does not converge has no row, as in Combine (`MultiDimFit::doGrid` commits a point
+only when its minimization succeeded), and the grid goes on. The command names such points, and the JSON
+report lists them (`nonconverged_points`; `grid_point_skipped` in their fit records). A global fit that does
+not converge still stops the command.
+
+`--jax-cache-dir DIR` keeps the compiled fits in `DIR`. Compiling can take most of a short job: a
+limit with 620 RooMultiPdf candidate fits spent 98 s compiling and 6 s fitting. With the
+directory filled, the same workspace compiles in 9 s, also at another kappa_lambda, grid point or
+tolerance. JAX keys the entries by program, JAX version and processor type, so jobs on other nodes
+can share a directory or a copy of it; a processor type it has not seen compiles again. JAX does not
+keep programs that call back to the host, so with this option `--show-progress` reports each fit as it
+ends, not its iterations; with `--save-fit-path`, which needs them, the fits compile again in every run.
+With JAX before 0.12 add `--jax-low-memory`: storing a program loads it a second time, which fails on the memory-map
+limit while other large ones are loaded. On jax 0.10.1 a 500-parameter fit with 33 indices then compiled in 38 s
+instead of 287 s.
+
+A scan of a parameter the likelihood does not depend on stops before the import, with its name.
+
 Hesse and batched impacts both start from the global covariance, an exact AD Hessian
 built column by column; `--jax-hessian-batch` sets how many columns are computed
 together (default 1 on CPU, 16 on GPU, halved if the memory guard trips). It changes
@@ -462,6 +510,13 @@ iterations on that scan, and with strategy 1 its larger Dcovar checks every poin
 AsymptoticLimits takes BFGS steps by default; `--jax-minimizer migrad` gives its continuous fits
 Migrad's steps from Migrad's seed (at the start of the global fit, at the global minimum for the
 conditional fits). Discrete fits take BFGS steps.
+BFGS fits end as Migrad's do: a step that changes the NLL by no more than 4 eps |NLL| (the Armijo
+search accepts such rounding-level steps) or a failed line search ends the fit, converged if its
+corrected EDM is below 10 times the threshold or eps2 |NLL - NLL at the start of the fit| (Minuit2's
+"Edm is close to limit"; Combine subtracts the NLL's starting value before it minimizes, so the
+limit does not grow with the size of the likelihood); above that the fit goes on. Without this rule a BFGS fit that reached its minimum at 1-2 times the
+EDM threshold spent its 10000 iterations on rounding-level steps and failed (bbgg κλ limit
+points). The fit's record says `edm_close_to_limit` when the rule ended it.
 
 `--floatOtherPOIs` and `--saveInactivePOI` default, as in Combine, to 1 for `impact` (and
 `batch-impacts`) and to 0 otherwise. With `--floatOtherPOIs 0` the POIs not in `-P` are
@@ -504,9 +559,15 @@ seed's EDM hid impacts of 0.1-0.2 sigma_r. Fits that start from the identity met
 need one secant update: the AsymptoticLimits fits and all fits of models with RooMultiPdf
 indices. `batched` impact lanes start from the conditional covariance.
 
+A fit whose estimated EDM passes with a steep gradient left (strategy 0 or 1, no search over RooMultiPdf indices)
+is checked with the exact second derivatives of its steepest parameters. If one parameter alone would lower the
+NLL by more than 0.01, the fit continues from there with those parameters rescaled (`continues_stalled` in the
+JSON report). This happens next to a singular bound, such as an autoMCStats yield multiplier stepping to
+near 0. Other fits are unchanged.
+
 `--saveWorkspace` works as in Combine: the output file also holds workspace `w`
-with a `MultiDimFit` snapshot of the combine-jax global fit, and the generated
-Asimov dataset. Native Combine can then start from that fit:
+with a `MultiDimFit` snapshot of the combine-jax global fit, and the dataset
+fitted: the generated Asimov or the data. Native Combine can then start from that fit:
 
 ```bash
 combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --setParameters r=1 \
@@ -516,13 +577,42 @@ combine -M MultiDimFit higgsCombineJax.MultiDimFit.mH120.root -w w \
 ```
 
 The snapshot holds every workspace variable and category, as Combine's own does:
-fitted values for the floating parameters, unchanged nominal values for global
-observables and frozen parameters. Use `-D combine_jax_asimov_nominal` rather than
+fitted values for the floating parameters, the solved autoMCStats parameters and
+the chosen RooMultiPdf indices, unchanged values for global observables and frozen
+parameters. For the pre-fit Asimov, use `-D combine_jax_asimov_nominal` rather than
 `-t -1`, which would regenerate the Asimov from the snapshot. For a pre-fit
 Asimov the global fit is the nominal point, so the snapshot gains little there;
 it pays off for fits whose minimum is far from the starting values.
-`--saveWorkspace` is not yet available with profiled RooMultiPdf indices or
-`--algo batch-impacts`.
+`--saveWorkspace` is not available with `--algo batch-impacts` or toys.
+
+### Post-fit Asimov
+
+`-t -1 --toysFrequentist` is Combine's command: every POI is fixed at its value, the rest is fitted to the data
+(`-D`, default `data_obs`) at strategy 1, the Asimov is generated there with the global observables moved to the
+fitted nuisance parameters, and the fits start from that point with the POIs floating. All algorithms take it.
+
+```bash
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r -t -1 --toysFrequentist --setParameters r=1 \
+  --setParameterRanges r=0,3 --algo grid --points 20
+```
+
+The fit to data is combine-jax's (`postfit.root` in the work directory, `fit_to_data` in the JSON report); native
+Combine only generates the Asimov at it. For `-M GoodnessOfFit` and for toys (`-t N`) native Combine does the fit
+too. `--toysFile` reads an Asimov that `combine --saveToys` wrote.
+
+With `--bypassFrequentistFit` there is no fit to data: the current values are taken, for instance those of a saved
+fit, so that several scans share one. Freeze in both commands what the single command would freeze:
+
+```bash
+combine-jax -M MultiDimFit workspace.root --redefineSignalPOIs r --setParameters r=1 --freezeParameters r \
+  --cminDefaultMinimizerStrategy 1 --algo none --saveWorkspace -n Postfit
+combine-jax -M MultiDimFit higgsCombinePostfit.MultiDimFit.mH120.root --snapshotName MultiDimFit \
+  --redefineSignalPOIs r -t -1 --toysFrequentist --bypassFrequentistFit --setParameters r=1 \
+  --setParameterRanges r=0,3 --algo grid --points 20
+```
+
+A snapshot of a fit with floating POIs holds their values fitted to the data: without `--setParameters` or
+`--expectSignal` the Asimov is then generated at those, as in Combine.
 
 The inference branch also supplies `--scan-backend jax` and
 `--impacts-backend jax`, with separate targets and unchanged merge/plot loaders:
@@ -558,6 +648,35 @@ other channels are dropped; NaN rows give one warning per channel,
 silently). A negative or NaN weight in a RooRealSumPdf channel stops with an error. The dataset
 identity in the reports covers the same rows.
 
+## Toys and goodness of fit
+
+```bash
+combine-jax -M MultiDimFit workspace.root -t 100 --toysFrequentist -s 1 --trackParameters 'rgx{.*}' ...
+combine-jax -M GoodnessOfFit workspace.root --algo saturated -t 100 --toysFrequentist -s 1 ...
+```
+
+Native Combine generates the toys (`-M GenerateOnly` with the generation options given), so they are the
+toys of `combine -t N` with the same seed: `--toysFrequentist` (also with `--bypassFrequentistFit`, e.g. from
+`--snapshotName`), `--toysNoSystematics`, or, by default, nuisance parameters drawn from their constraints.
+`--toysFile` reads them from a file of `combine --saveToys`; `--saveToys` keeps the generated file. All toys share
+one import of the model and one compiled fit; each has its own data and, with `--toysFrequentist`, global
+observables. With `--toysFrequentist` and no `--bypassFrequentistFit` the fit to data is native Combine's.
+
+The output has Combine's rows, `iToy` 1 to N, and with `--trackParameters` the branches
+`trackedParam_<name>`. A toy whose fit fails has no entry, as in Combine, and is listed in the JSON report
+(`fit.toys`). For toys after the first, Combine's `nll0` keeps an offset of the first toy's; here it is
+each toy's own. `nll`, `deltaNLL` and the parameters are not affected.
+
+The search over RooMultiPdf indices moves one index a pass and stops after 15 passes, as Combine's. A toy moves every
+channel, so with many indices it can stop there with the NLL still falling: the fit is kept, as in Combine, and
+counted in the output (`discrete_pass_limit` of its record).
+
+The saturated statistic is 2 (NLL of the fit - NLL of the saturated model), the saturated model being, as in
+Combine, the data of each channel in the observables' own binning, also for unbinned channels, with every
+constraint at its optimum. On a card with a template channel with autoMCStats, a parametric channel and a
+counting channel it agrees with native Combine v11.1.0 within 2e-4 on data, Asimov and frequentist toys, and
+the toys' deltaNLL within 6e-5.
+
 ## Combine's minimizer options and patterns
 
 The fits run Migrad's steps (MultiDimFit) or BFGS on the JAX NLL with Migrad's EDM
@@ -568,9 +687,9 @@ stopping rule, so the CascadeMinimizer options map as follows. Other values stop
 | `--cminDefaultMinimizerType` | `Minuit2` only, Combine's default |
 | `--cminDefaultMinimizerStrategy` | 0, 1 (Minuit2's rule, exact Hessian; the default, as Combine) or 2 (exact Hessian at the start and on every converged fit): the EDM check, see above |
 | `--cminDefaultMinimizerTolerance T` | a fit stops at EDM < 0.002 T Up, Migrad's rule (default T = 0.1, as Combine); AsymptoticLimits also ends its crossing search within 0.05 T of the target NLL, as Combine. MultiDimFit's interval searches keep their own, tighter accuracy |
-| `--cminFallbackAlgo` | repeatable; checked as Combine checks it and recorded in the request, never run: a failed fit stops the command where Combine would retry it |
+| `--cminFallbackAlgo` | repeatable, read as Combine reads it. A MultiDimFit or AsymptoticLimits fit that fails is continued from the point where it stopped (RooMultiPdf indices included) with each fallback in turn until one converges, as Combine's `CascadeMinimizer::improve`. A tolerance of 0.1 or none keeps the nominal tolerance, strategy -1 the nominal strategy, and a fallback equal to the nominal settings is skipped, as in Combine. combine-jax has one minimizer: a fallback naming another algorithm (Simplex, ...) runs as Migrad's rule with its tolerance and strategy, and its record says `fallback_substituted`. Each attempt is in the report; a failed one that a fallback rescued says `rescued_by_fallback`. A fallback runs in the fit's own compiled program (the tolerance is a run-time value) unless its strategy needs another. The batched impact lanes do not run fallbacks |
 | `--cminDiscreteMinTol` | the NLL change below which `--discrete-policy profile` stops iterating the RooMultiPdf indices (default 0.001, as Combine) |
-| `--cminRunAllDiscreteCombinations` | not implemented, stops: the indices are profiled with Combine's default short combinations |
+| `--cminRunAllDiscreteCombinations` | as Combine (`multipleMinimize`): a fit of all parameters for every choice of one index, then, with several indices, again around the best choice, dropping alternatives more than 5 in NLL above it, then for every combination of those left, and a last fit at the best. Without it, Combine's default short combinations. At most 10000 combinations |
 
 `--freezeParameters` reads `rgx{regex}` as Combine does: the ModelConfig nuisance
 parameters the regex matches in full; a regex matching none freezes none. A `rgx{}`
@@ -641,8 +760,9 @@ combine-jax scan model --device cpu --threads 2 --poi kl --points -15 1 10 26 -o
 ```
 
 For CPU fits, reserve the worker CPUs and RAM before starting. `--threads N`
-selects the first N **logical CPUs in the existing affinity**, without widening
-a scheduler or `taskset` allocation. It sets OMP/OpenBLAS/MKL and XLA CPU pool
+selects the N least busy **logical CPUs in the existing affinity**, without widening
+a scheduler or `taskset` allocation, so jobs that share a worker without a CPU mask of
+their own do not all take its first CPUs. It sets OMP/OpenBLAS/MKL and XLA CPU pool
 configuration before NumPy/JAX starts. It overrides `COMBINE_JAX_CPU_THREADS=N`;
 without either setting, the caller's affinity and environment are preserved.
 The runtime launcher preserves caller `XLA_FLAGS` and thread variables across

@@ -79,7 +79,9 @@ def test_migrad_mode_follows_minuits_variable_metric_builder(name, objective, ar
     result = jax.device_get(optimize(jnp.asarray(start, dtype=jnp.float64), arrays,
                                      jnp.full(n, -jnp.inf), jnp.full(n, jnp.inf)))
     assert result['status'] == 0 and result['iteration'] == iterations
-    np.testing.assert_allclose(result['x'], x, rtol=1e-7, atol=1e-9)
+    # The quartic is flat at its minimum: rounding in the steps (it differs between JAX versions)
+    # moves the point by up to 1e-7 at the same value.
+    np.testing.assert_allclose(result['x'], x, rtol=1e-7, atol=1e-6 if name == 'quartic' else 1e-9)
     assert result['value'] == pytest.approx(f, rel=1e-13)
     assert result['inverse_uncertainty'] == pytest.approx(dcovar, rel=1e-6)
 

@@ -25,8 +25,10 @@ import sys
 import time
 
 if __package__:
+    from .cpu_threads import idle_cpus
     from .native_library import CMSSW_NATIVE, digest, load_library
 else:  # Run by the native stack's Python, beside native_library.py.
+    from cpu_threads import idle_cpus
     from native_library import CMSSW_NATIVE, digest, load_library
 
 
@@ -147,6 +149,39 @@ def saved_outputs(ws, config, nuisances, pois):
             raise ValueError(name+' not a RooCategory.')
         indices[name] = int(category.getIndex())
     return values, indices
+
+
+def likelihood_parameters(mc, names):
+    """Stop on a POI of ``names`` the likelihood does not depend on, before the import.
+
+    Its profile would be flat. Combine cannot scan it either: with --saveFitResult MultiDimFit reads
+    it from the initial fit's result, where it is missing, and crashes (MultiDimFit.cc:226-233).
+    """
+    parameters = mc.GetPdf().getParameters(mc.GetObservables())
+    missing = [n for n in names if not parameters.find(n)]
+    if missing:
+        raise ValueError('The likelihood does not depend on '+', '.join(missing)+': no yield or shape of this '
+                         'workspace changes with it, so its profile is flat (DeltaNLL 0 everywhere) and there is '
+                         'nothing to fit. Combine crashes on such a scan')
+
+
+def background_only_model(R, ws, mc, poi):
+    """The ModelConfig Combine.cc generates from without --setParameters and --expectSignal:
+    ModelConfig_bonly's pdf, or the signal model's with the workspace's first POI at 0 when there is none."""
+    background = ws.genobj('ModelConfig_bonly')
+    model = R.RooStats.ModelConfig(mc)
+    if background:
+        model.SetPdf(background.GetPdf())
+        return model, 'ModelConfig_bonly'
+    zero = R.RooRealVar('_zero_', '', 0.)
+    customizer = R.RooCustomizer(mc.GetPdf(), '_model_bonly_')
+    customizer.replaceArg(ws.var(poi), zero)
+    pdf = customizer.build()
+    pdf.SetName('_model_bonly_')
+    model.SetPdf(pdf)
+    # Combine imports the copy in the workspace; here it stays outside what the import stage reads.
+    model._combine_jax_owned = (zero, customizer, pdf)
+    return model, 'ModelConfig with '+poi+' = 0'
 
 
 def apply_expect_signal(ws, value):
@@ -458,6 +493,56 @@ def postfit_asimov(R, ws, mc, data, fit, frozen):
 PHASES = ('prefit', 'observed', 'postfit')
 
 
+def toy_state(R, ws, mc, handle, frequentist, generated, name='toys/toy_1'):
+    """Combine's state at the start of the fit of toy 1, or of the Asimov (``name``): the 'clean' snapshot,
+    with its global observables.
+
+    With --toysFrequentist the toys come from a fit to data (or, with --bypassFrequentistFit, from the values
+    at hand), and every toy fit starts from its nuisance parameters. ``generated`` files (written by the
+    toys stage) hold that state as snapshot 'clean' of their workspace w. As in Combine, a --toysFile brings
+    the global observables only.
+    """
+    if not frequentist:
+        return
+    snapshot = handle.Get(name+'_snapshot')
+    if not snapshot:
+        raise ValueError(f"Snapshot of global observables {name.split('/')[-1]}_snapshot not found in "+handle.GetName())
+    observed = {v.GetName(): float(v.getVal()) for v in snapshot}
+    if generated:
+        source = handle.Get('w')
+        if not source or not source.loadSnapshot('clean'):
+            raise RuntimeError('The generated toy file has no clean snapshot')
+        for variable in source.allVars():
+            target = ws.var(variable.GetName())
+            if target and not target.isConstant() and variable.GetName() not in observed:
+                target.setVal(variable.getVal())
+        for category in source.allCats():
+            target = ws.cat(category.GetName())
+            if target and not mc.GetObservables().find(category.GetName()):
+                target.setIndex(category.getIndex())
+    for name, value in observed.items():
+        ws.var(name).setVal(value)
+
+
+def tracked_parameters(ws, text):
+    """--trackParameters as Combine.cc: names, or rgx{regex} over the workspace's RooRealVars; name -> value."""
+    result = {}
+    for pattern in filter(None, freeze_tokens(text)):
+        expression = regex(pattern)
+        names = ([v.GetName() for v in ws.allVars() if expression.fullmatch(v.GetName())] if expression else [pattern])
+        for name in names:
+            variable = ws.var(name)
+            if not variable:
+                raise ValueError('--trackParameters: no RooRealVar '+name)
+            result[name] = float(variable.getVal())
+    return result
+
+
+def freeze_tokens(text):
+    """Split a comma-separated list whose rgx{...} entries may contain commas."""
+    return re.findall(r'rgx\{[^}]*\}|[^,]+', text or '')
+
+
 def generate(request_path, directory, phase='prefit', fit_path=None):
     config = json.loads(Path(request_path).read_text())
     multidim = config.get('method') == 'MultiDimFit'
@@ -481,7 +566,7 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
-    os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
+    os.sched_setaffinity(0, idle_cpus(1))
     import ROOT as R
     version = config['native_version']
     library, include = load_library(R, version, config.get('native_mode'), config['native_library_sha256'])
@@ -500,14 +585,30 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
             raise ValueError('Snapshot not found: '+config['snapshot'])
         ws.loadSnapshot(config['snapshot'])
     mc = ws.obj('ModelConfig')
+    if mc and mc.GetPdf() and not mc.GetPdf().InheritsFrom('RooSimultaneous'):
+        # As root_io.require_simultaneous, which this stage (native Python) does not import.
+        raise ValueError(f"{config['workspace']}: the model {mc.GetPdf().GetName()} is a {mc.GetPdf().ClassName()}, "
+                         "not a RooSimultaneous over channels (a counting card with one bin). Add the line "
+                         "'shapes * * FAKE' to the card and run text2workspace again: the model is then the "
+                         'same likelihood as a RooSimultaneous')
     requested_pois = config.get('pois', [config['poi']])
     poi = ws.var(requested_pois[0])
     if not poi:
         raise ValueError('Unknown POI '+config['poi'])
     current_pois = [p.GetName() for p in mc.GetParametersOfInterest()]
+    first_poi = current_pois[0] if current_pois else requested_pois[0]
+    goodness = config.get('goodness_of_fit')
+    if config.get('workspace_pois') and current_pois:
+        # GoodnessOfFit without --redefineSignalPOIs: every POI of the workspace floats (Combine.cc:625-628).
+        requested_pois = current_pois
+        poi = ws.var(first_poi)
+        for name in current_pois:
+            ws.var(name).setConstant(False)
     # As --redefineSignalPOIs in Combine: the requested POIs replace the workspace's; the other
     # former POIs stay ordinary parameters (frozen if --freezeParameters names them).
-    if multidim or (config['poi'] in current_pois and len(current_pois) > 1):
+    if config.get('workspace_pois') and current_pois:
+        pass
+    elif multidim or (config['poi'] in current_pois and len(current_pois) > 1):
         new_pois = R.RooArgSet()
         for poi_name in requested_pois:
             variable = ws.var(poi_name)
@@ -546,17 +647,27 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
                 raise ValueError('Assigned value outside range for '+name)
             variable.setVal(value)
     nuisances = [v.GetName() for v in (mc.GetNuisanceParameters() or ())]
-    frozen = freeze_parameters(ws, config, nuisances, requested_pois)
+    # GoodnessOfFit and --algo none have no scan: a frozen POI is just a constant there, as in Combine.
+    frozen = freeze_parameters(ws, config, nuisances, [] if goodness or config.get('freeze_pois') else requested_pois)
     if multidim and config.get('expect_signal') is not None:
         apply_expect_signal(ws, config['expect_signal'])
+    toys = config.get('toys_file')
+    if toys:
+        toys_handle = R.TFile.Open(toys, 'READ')
+        if not toys_handle or toys_handle.IsZombie():
+            raise OSError(toys)
+        toy_state(R, ws, mc, toys_handle, config.get('toys_frequentist'), config.get('toys_generated'),
+                  config['dataset']['name'])
     if ws.var('MH'):
         ws.var('MH').setVal(config['mass'])
         ws.var('MH').setConstant(True)
-    poi.setConstant(False)
+    poi.setConstant(poi.GetName() in frozen)
     if not multidim:
         poi.setMin(0.)
     if not multidim and config['r_max'] is not None:
         poi.setMax(config['r_max'])
+    if multidim and not goodness:
+        likelihood_parameters(mc, config.get('scan_pois') or requested_pois[:1])
     flags = {'TMCSO_AdaptivePseudoAsimov': 0, 'TMCSO_PseudoAsimov': 0}
     # --X-rtd of both methods. AsymptoticLimits' native phases build no NLL but the post-fit one's, evaluated
     # without zero points, so they change nothing there.
@@ -587,6 +698,7 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
                (mc.GetNuisanceParameters(), mc.GetGlobalObservables()) for v in (collection or ())
                if v.InheritsFrom('RooAbsReal')}
     start = time.perf_counter()
+    generation_model = None if selected or observed else 'ModelConfig'
     generation_values = {n: float(ws.var(n).getVal()) for n in requested_pois}
     signal_strength = generation_values[requested_pois[0]] if multidim else 0.
     generation_values[requested_pois[0]] = signal_strength
@@ -595,12 +707,16 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
         name = (config['dataset'] if selected else config['observed_dataset'])['name']
         data = ws.data(name)
         if not data:
-            data = handle.Get(name)
+            data = (toys_handle if toys else handle).Get(name)
             if not data or not data.InheritsFrom('RooAbsData'):
                 raise ValueError('Dataset not found in the workspace or the input file: '+name)
-            name = 'combine_jax_selected_data'
-            if ws.data(name):
-                raise ValueError('Reserved dataset name already exists')
+            if (config.get('toys') == -1 and config.get('toys_generated') and deviation
+                    and deviation['variable_width_channels']):
+                # The state is the one the post-fit Asimov was generated at (toy_state).
+                data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
+            # A workspace that an earlier run saved (--saveWorkspace) may hold its own selected dataset.
+            name = next(n for n in itertools.chain(['combine_jax_selected_data'], (
+                f'combine_jax_selected_data_{i}' for i in itertools.count(2))) if not ws.data(n))
             if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
                 raise RuntimeError('Selected dataset import failed')
             data = ws.data(name)
@@ -628,11 +744,14 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
     else:
-        data = R.asimovutils.asimovDatasetNominal(mc, signal_strength, -1)
+        model = mc
+        if config.get('background_only'):
+            model, generation_model = background_only_model(R, ws, mc, first_poi)
+        data = R.asimovutils.asimovDatasetNominal(model, signal_strength, -1)
         if not data or data.sumEntries() <= 0:
             raise RuntimeError('Empty native Asimov dataset')
         if deviation and deviation['variable_width_channels']:
-            data, deviation['corrected_channels'] = density_asimov(R, mc, data, deviation['variable_width_channels'])
+            data, deviation['corrected_channels'] = density_asimov(R, model, data, deviation['variable_width_channels'])
         for name, value in nominal.items():
             if ws.var(name).getVal() != value:
                 raise RuntimeError('Generation changed nominal '+name)
@@ -644,11 +763,15 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
         data.convertToTreeStore()
         if getattr(ws, 'import')(data, R.RooFit.Rename(name)):
             raise RuntimeError('Asimov workspace import failed')
-    poi.setVal(signal_strength); poi.setConstant(False)
-    fixed_pois = fix_pois(ws, config.get('fixed_pois', []))
+    poi.setVal(signal_strength); poi.setConstant(poi.GetName() in frozen)
+    if config.get('gof_fixed_poi') is not None:
+        poi.setVal(config['gof_fixed_poi'])  # after the generation, which has its own signal strength
+    fixed_pois = fix_pois(ws, [poi.GetName()] if config.get('gof_fixed_poi') is not None
+                          else [*config.get('fixed_pois', []), *(p for p in requested_pois if p in frozen
+                                                                and config.get('freeze_pois'))])
     saved_nuisances, saved_indices = saved_outputs(ws, config, [n for n in nuisances if n not in frozen],
                                                    requested_pois)
-    nll0 = None
+    nll0 = toy_nll0 = None
     removed_bounds = {}
     if multidim:
         # FitterAlgoBase applies OPTIMIZE_BOUNDS (default 1) before constructing its NLL.
@@ -672,6 +795,16 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
         nll0 = float(R.combine_jax_initial_nll(mc, data))
         if not math.isfinite(nll0):
             raise RuntimeError('Nonfinite native initial offset NLL')
+        toy_nll0 = [nll0]
+        for i in range(2, config['toys']+1 if toys else 2):
+            for v in toys_handle.Get(f'toys/toy_{i}_snapshot') if config.get('toys_frequentist') else ():
+                ws.var(v.GetName()).setVal(v.getVal())
+            toy_nll0.append(float(R.combine_jax_initial_nll(mc, toys_handle.Get(f'toys/toy_{i}'))))
+            if not math.isfinite(toy_nll0[-1]):
+                raise RuntimeError(f'Nonfinite native initial NLL of toy {i}')
+        if toys and config.get('toys_frequentist'):
+            for v in toys_handle.Get(config['dataset']['name']+'_snapshot'):
+                ws.var(v.GetName()).setVal(v.getVal())
         for variable_name, bounds in removed_bounds.items():
             variable = ws.var(variable_name)
             if math.isfinite(bounds[0]): variable.setMin(bounds[0])
@@ -697,10 +830,12 @@ def generate(request_path, directory, phase='prefit', fit_path=None):
         source_workspace_sha256=digest(config['workspace']),
         dataset=dict(name=name, entries=data.numEntries(), sum_weights=data.sumEntries()),
         poi=config['poi'], pois=requested_pois, generation_poi_values=generation_values,
-        signal_strength=signal_strength, mode='postfit' if postfit else 'prefit', frozen_parameters=sorted(frozen),
-        fixed_pois=fixed_pois,
+        signal_strength=signal_strength, generation_model=generation_model, mode='postfit' if postfit else 'prefit',
+        frozen_parameters=sorted(frozen), fixed_pois=fixed_pois,
         saved_nuisances=saved_nuisances, saved_indices=saved_indices,
-        native_initial_offset_nll=nll0, optimized_nuisance_bounds=sorted(removed_bounds),
+        tracked_parameters=tracked_parameters(ws, config.get('track_parameters')),
+        native_initial_offset_nll=nll0, toy_initial_offset_nll=toy_nll0 if toys else None,
+        start_nuisances={n: float(ws.var(n).getVal()) for n in nuisances if ws.var(n)}, optimized_nuisance_bounds=sorted(removed_bounds),
         minos_delta_nll=minos_error_level(R, mc.GetPdf()),
         root_version=R.gROOT.GetVersion(), combine_version=version,
         version_source=('higgs-combine-tool wheel' if config.get('native_mode') == 'pip' else 'CMSSW declaration')

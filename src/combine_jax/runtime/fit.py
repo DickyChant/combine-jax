@@ -12,6 +12,11 @@ import time
 from .resources import Resources, provenance, save_json, sha
 
 
+def low_memory(config):
+    """--jax-low-memory, or the controller's second attempt after the first ran out of memory."""
+    return bool(config.get('low_memory') or os.environ.get('COMBINE_JAX_LOW_MEMORY'))
+
+
 def verify(backend, *, threads=None):
     from .cpu_threads import configure_cpu_threads
     configure_cpu_threads(backend, threads)
@@ -75,7 +80,8 @@ def main(request_path, preparation_path, output, data_preparation_path=None, *, 
     resource.setrlimit(resource.RLIMIT_STACK,(stack[1],stack[1]))
     config = json.loads(Path(request_path).read_text())
     if config['backend'] == 'gpu':
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+        from .cpu_threads import idle_cpus
+        os.sched_setaffinity(0, idle_cpus(8))
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
     from ..tensor.bundle import TensorBundle
@@ -116,11 +122,14 @@ def main(request_path, preparation_path, output, data_preparation_path=None, *, 
         options = LimitOptions(confidence_level=config['confidence_level'],
             r_abs_accuracy=config['r_abs_accuracy'],r_rel_accuracy=config['r_rel_accuracy'],
             minimizer_tolerance=config.get('minimizer_tolerance',.1))
-        settings = dict(compiler_memory_limit_gib=config['static_guard_gib'],
+        settings = dict(max_iterations=config.get('max_iterations',10000),low_memory=low_memory(config),
+            all_discrete_combinations=config.get('all_discrete_combinations',False),
+            compiler_memory_limit_gib=config['static_guard_gib'],
             discrete_policy='fixed' if config['discrete_policy']=='fixed' else 'profile',
             discrete_tolerance=config.get('discrete_tolerance',.001),
             edm_validation=config.get('edm_validation','estimated'),minimizer=config.get('minimizer','bfgs'),
             seed_method=config.get('seed_method','direct'),
+            fallback_algorithms=config.get('fallback_algorithms',()),
             # Concurrent compilations stay within the RSS limit the controller enforces.
             host_memory_limit_gib=config.get('host_memory_limit_gib',11.),
             release_compile_cache=True,compile_progress=compile_progress,fit_progress=fit_progress,

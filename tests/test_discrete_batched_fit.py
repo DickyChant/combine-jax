@@ -56,7 +56,7 @@ def test_batched_fit_preserves_sequential_results_and_reports_physical_nll(ancho
     assert abs(physical-float(a['raw_value']))<1e-12
     assert abs(float(a['native_rank_value'])-physical-float(a['masking_offset']))<1e-12
     if a['discrete_iteration']==4 and a['discrete_delta']>=.001:
-        assert a['status']==6
+        assert a['status']==0 and a['discrete_pass_limit']  # kept, as Combine
     assert b['candidate_waves']<=a['candidate_waves']
 
 

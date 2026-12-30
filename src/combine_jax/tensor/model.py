@@ -270,7 +270,8 @@ def profiled_categories(workspace):
     return frozenset(str(c.GetName()) for c in registered) if registered else frozenset()
 
 
-def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True):
+def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_beeston=True,compact_shape_data=True,compact_density_storage=True,fit_policy='workspace',template_convention='v10_density',discrete_policy='fixed',cbshape_convention='native',profile_bounds_policy='reject',dataset_kind=None,discrete_profile_mode='independent',optimize_bounds=True,
+                   minimum_rows=None,toys=(),on_toy=None):
     """Complete supported workspace+card import; other shapes fail by name.
 
     Existing extraction is reused once at the boundary, including exact native
@@ -281,6 +282,12 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
     Density slots no longer referenced after folding are removed by default;
     ``compact_density_storage=False`` retains the original storage layout for
     regression comparisons. Neither setting changes floating values or nodes.
+
+    ``toys`` (``toys.ToyData``: channel data and global observables) are lowered after the
+    dataset ``data`` from the same export of the model graph; ``on_toy(i, model)`` gets every
+    model, that of ``data`` as 0. ``minimum_rows`` ({channel: rows}, ``toys.minimum_rows``) pads every dataset to one layout,
+    so that one compiled fit takes them all. The workspace's global observables are left at the
+    last toy's.
     """
     if discrete_policy not in ('fixed','profile'):
         raise ValueError('Unknown discrete import policy')
@@ -296,7 +303,8 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
                 compact_shape_data=compact_shape_data,compact_density_storage=compact_density_storage,
                 template_convention=template_convention,discrete_policy=discrete_policy,
                 cbshape_convention=cbshape_convention,profile_bounds_policy=profile_bounds_policy,
-                dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode)
+                dataset_kind=dataset_kind,discrete_profile_mode=discrete_profile_mode,minimum_rows=minimum_rows,
+                toys=toys,on_toy=(lambda i,toy:on_toy(i,attach_fit_policy(toy,state,ranges))) if on_toy else None)
         return attach_fit_policy(model,state,ranges)
     from optparse import OptionParser
     from pathlib import Path
@@ -321,72 +329,79 @@ def from_workspace(workspace,datacard=None,*,data='data_obs',analytic_barlow_bee
             if discrete_policy=='profile' else frozenset(),cbshape_convention=cbshape_convention),validate_initial=False,profile_bounds_policy=profile_bounds_policy)
     if card is not None and set(card.bins) != {c.name for c in exported.channels}:
         raise ValueError('Datacard/workspace channel sets differ')
-    nodes={n:(v.class_name,v.inputs,dict(v.attrs)) for n,v in exported.nodes.items()}
-    observables={n for c in exported.channels for n in c.observables}
-    profiles=sorted(n for p in exported.profiles for n in p.parameters)
-    flags=dependency_flags(nodes,exported.parameters,observables=observables,profiles=profiles)
-    roots=sorted(n for n in nodes if nodes[n][0] in SCALAR_CLASSES and not any(flags[n][1:]))
-    raw=walk(workspace.obj('ModelConfig').GetPdf(),observables=observables)
-    scalars=import_scalars(nodes,exported.parameters,roots,fixed_value=lambda n:float(raw[n].getVal()),
-        observables=observables,profiles=profiles)
-    root=load_root()
-    def integral(name,axes):
-        return float(raw[name].createIntegral(root.RooArgSet(*(raw[n] for n in axes))).getVal())
-    constraints=pack_constraints(nodes,exported.constraints,exported.constraint_axes,scalars,
-        profile_names=profiles,fixed_normalization=integral)
-    rows=[dict(name=c.name,pdf=c.pdf,observables=c.observables,coordinates=dict(c.data.coordinates),
-        weights=c.data.weights,masked=c.masked) for c in exported.channels]
-    template_rows=[r for r in rows if not r['masked'] and nodes[r['pdf']][0]=='RooRealSumPdf']
-    template_names={r['name'] for r in template_rows}
-    def uniform(row):
-        if row['masked']:return True
-        cls,_,a=nodes[row['pdf']]
-        return cls=='RooAddPdf' and all(nodes[n][0]=='RooUniform' for n in a['pdfs'])
-    counting_rows=[r for r in rows if uniform(r)]
-    binned_rows=[r for r in rows if r['name'] not in template_names and not uniform(r)]
-    channels=pack_counting_channels(nodes,counting_rows,scalars)
-    provenance=dict(card=str(datacard) if datacard is not None else None,
-            card_sha256=hashlib.sha256(datacard.read_bytes()).hexdigest() if datacard is not None else None,
-            combine_version=combine_version(),root_version=str(root.gROOT.GetVersion()),
-            workspace_name=str(workspace.GetName()),all_card_channels_imported=True if card is not None else None,
-            channel_source='workspace_modelconfig' if card is None else 'workspace_and_datacard',
-            template_convention=template_convention,
-            cbshape_convention=cbshape_convention,
-            profile_bounds_policy=profile_bounds_policy,
-            native_cache_routes=list(exported.cache_routes),
-            discrete_choices=exported.discrete_choices,channel_masks=exported.mask_configuration)
-    from ..dataset_identity import binding_identity
-    provenance['dataset']=dict(name=data,identity=binding_identity({c.name:c.data for c in exported.channels}))
-    if selection is not None: provenance['dataset_selection'] = selection
-    from .templates import pack_templates
-    templates=pack_templates(nodes,template_rows,scalars,profiles=exported.profiles) if template_rows else None
-    if binned_rows:
-        from .binned_channels import pack_binned_channels
-        binned=pack_binned_channels(nodes,binned_rows,scalars,compact_data=compact_shape_data)
-        if compact_density_storage:
-            from .density_compaction import compact_density_storage as compact_binned_storage
-            binned=compact_binned_storage(binned)
-        model=compose_binned(scalars,constraints,channels,binned,templates=templates,offset=exported.offset,provenance=provenance)
-    elif templates is not None:
-        model=compose_templates(scalars,constraints,channels,templates,offset=exported.offset,provenance=provenance)
-    else:
-        model=compose_counting(scalars,constraints,channels,offset=exported.offset,provenance=provenance)
-    if discrete_policy=='profile':
-        from .discrete import attach_discrete_profile
-        native_order=None
-        if discrete_profile_mode=='native_batched':
-            registered=workspace.genobj('discreteParams')
-            categories=model.metadata['components'].get('binned',{}).get('discrete_categories',[])
-            # Every profiled category is in discreteParams (profiled_categories).
-            required={c['name'] for c in categories}
-            native_order=[str(c.GetName()) for c in registered if str(c.GetName()) in required] if registered else []
-        model=attach_discrete_profile(model,nodes,rows,scalars,
-            constraint_names=exported.constraints,compact_data=compact_shape_data,
-            native_order=native_order,shared_shapes=discrete_profile_mode=='native_batched',
-            compact_density=compact_density_storage)
-    # Evaluate the complete lowered initial objective without building an eager
-    # JAX operation graph for every RooFit node. Nonfinite initial values remain
-    # diagnostic values, as in the original oracle construction check.
-    evaluate_model_numpy(model,exported.initial)
-    from .parameter_info import attach_parameter_info,pack_parameter_info
-    return attach_parameter_info(model,pack_parameter_info(exported.parameters))
+    raw=walk(workspace.obj('ModelConfig').GetPdf(),observables={n for c in exported.channels for n in c.observables})
+    def lower(exported,name):
+        nodes={n:(v.class_name,v.inputs,dict(v.attrs)) for n,v in exported.nodes.items()}
+        observables={n for c in exported.channels for n in c.observables}
+        profiles=sorted(n for p in exported.profiles for n in p.parameters)
+        flags=dependency_flags(nodes,exported.parameters,observables=observables,profiles=profiles)
+        roots=sorted(n for n in nodes if nodes[n][0] in SCALAR_CLASSES and not any(flags[n][1:]))
+        scalars=import_scalars(nodes,exported.parameters,roots,fixed_value=lambda n:float(raw[n].getVal()),
+            observables=observables,profiles=profiles)
+        root=load_root()
+        def integral(name,axes):
+            return float(raw[name].createIntegral(root.RooArgSet(*(raw[n] for n in axes))).getVal())
+        constraints=pack_constraints(nodes,exported.constraints,exported.constraint_axes,scalars,
+            profile_names=profiles,fixed_normalization=integral)
+        rows=[dict(name=c.name,pdf=c.pdf,observables=c.observables,coordinates=dict(c.data.coordinates),
+            weights=c.data.weights,masked=c.masked,minimum_rows=(minimum_rows or {}).get(c.name,{})) for c in exported.channels]
+        template_rows=[r for r in rows if not r['masked'] and nodes[r['pdf']][0]=='RooRealSumPdf']
+        template_names={r['name'] for r in template_rows}
+        def uniform(row):
+            if row['masked']:return True
+            cls,_,a=nodes[row['pdf']]
+            return cls=='RooAddPdf' and all(nodes[n][0]=='RooUniform' for n in a['pdfs'])
+        counting_rows=[r for r in rows if uniform(r)]
+        binned_rows=[r for r in rows if r['name'] not in template_names and not uniform(r)]
+        channels=pack_counting_channels(nodes,counting_rows,scalars)
+        provenance=dict(card=str(datacard) if datacard is not None else None,
+                card_sha256=hashlib.sha256(datacard.read_bytes()).hexdigest() if datacard is not None else None,
+                combine_version=combine_version(),root_version=str(root.gROOT.GetVersion()),
+                workspace_name=str(workspace.GetName()),all_card_channels_imported=True if card is not None else None,
+                channel_source='workspace_modelconfig' if card is None else 'workspace_and_datacard',
+                template_convention=template_convention,
+                cbshape_convention=cbshape_convention,
+                profile_bounds_policy=profile_bounds_policy,
+                native_cache_routes=list(exported.cache_routes),
+                discrete_choices=exported.discrete_choices,channel_masks=exported.mask_configuration)
+        from ..dataset_identity import binding_identity
+        provenance['dataset']=dict(name=name,identity=binding_identity({c.name:c.data for c in exported.channels}))
+        if selection is not None: provenance['dataset_selection'] = selection
+        from .templates import pack_templates
+        templates=pack_templates(nodes,template_rows,scalars,profiles=exported.profiles) if template_rows else None
+        if binned_rows:
+            from .binned_channels import pack_binned_channels
+            binned=pack_binned_channels(nodes,binned_rows,scalars,compact_data=compact_shape_data)
+            if compact_density_storage:
+                from .density_compaction import compact_density_storage as compact_binned_storage
+                binned=compact_binned_storage(binned)
+            model=compose_binned(scalars,constraints,channels,binned,templates=templates,offset=exported.offset,provenance=provenance)
+        elif templates is not None:
+            model=compose_templates(scalars,constraints,channels,templates,offset=exported.offset,provenance=provenance)
+        else:
+            model=compose_counting(scalars,constraints,channels,offset=exported.offset,provenance=provenance)
+        if discrete_policy=='profile':
+            from .discrete import attach_discrete_profile
+            native_order=None
+            if discrete_profile_mode=='native_batched':
+                registered=workspace.genobj('discreteParams')
+                categories=model.metadata['components'].get('binned',{}).get('discrete_categories',[])
+                # Every profiled category is in discreteParams (profiled_categories).
+                required={c['name'] for c in categories}
+                native_order=[str(c.GetName()) for c in registered if str(c.GetName()) in required] if registered else []
+            model=attach_discrete_profile(model,nodes,rows,scalars,
+                constraint_names=exported.constraints,compact_data=compact_shape_data,
+                native_order=native_order,shared_shapes=discrete_profile_mode=='native_batched',
+                compact_density=compact_density_storage)
+        # Evaluate the complete lowered initial objective without building an eager
+        # JAX operation graph for every RooFit node. Nonfinite initial values remain
+        # diagnostic values, as in the original oracle construction check.
+        evaluate_model_numpy(model,exported.initial)
+        from .parameter_info import attach_parameter_info,pack_parameter_info
+        return attach_parameter_info(model,pack_parameter_info(exported.parameters))
+    model=lower(exported,data)
+    if on_toy:on_toy(0,model)
+    for i,toy in enumerate(toys,1):
+        toy.set_constants(workspace)  # fixed scalars and constraint normalizations are read natively
+        on_toy(i,lower(exported.bind(toy.bindings,toy.constants),toy.name))
+    return model

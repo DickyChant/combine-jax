@@ -260,7 +260,8 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True,separable=Tr
             if data_axes:
                 points,first,inverse=np.unique(np.stack([ch['coordinates'][v] for v in data_axes],axis=1),axis=0,
                                                return_index=True,return_inverse=True)
-                inverse=inverse.reshape(-1);distinct=len(points);count=padded_size(distinct,row_padding) if compact_data else distinct
+                inverse=inverse.reshape(-1);distinct=len(points)
+                count=padded_size(max(distinct,ch.get('minimum_rows',{}).get(data_axes,0)),row_padding) if compact_data else distinct
                 if count>distinct:
                     points=np.concatenate((points,np.repeat(points[:1],count-distinct,axis=0)))
                     first=np.concatenate((first,np.repeat(first[:1],count-distinct)))
@@ -553,7 +554,7 @@ def pack_binned_channels(nodes,channels,scalars,*,compact_data=True,separable=Tr
                     positive=np.flatnonzero(ch['weights']>0)
                     anchor=int(positive[0]) if len(positive) else 0
                     child_index=(channel_index,'normalization',axes)
-                    child_channel={**ch,'weights':np.ones(1),
+                    child_channel={**ch,'weights':np.ones(1),'minimum_rows':{},
                         'coordinates':{v:np.asarray(x)[anchor:anchor+1] for v,x in coords.items()}}
                 children=[request(child_index,child_channel,n,mode,axes) for n in a['functions']]
                 if len(children)!=2*len(a['coefs'])+1 or a['algorithm']<0 or a['region']<0:raise UnsupportedModelError(f'{label}: invalid vertical interpolation')

@@ -123,3 +123,26 @@ def bind_channels(dataset, category, channels, real_sum=()):
                 column=[np.asarray(c,dtype=np.float64)[keep] for c in column]
         result[label]=binding_from_columns(column,names,str(dataset.ClassName()))
     return result
+
+
+def real_sum_channels(workspace):
+    """The channels of the ModelConfig pdf whose data-dependent factor is a RooRealSumPdf: their NLL keeps
+    every row (``bind_channels``)."""
+    config = workspace.obj('ModelConfig')
+    pdf, observables = config.GetPdf(), config.GetObservables()
+
+    def shapes(node):
+        # The data-dependent factors of a channel product, as likelihood.from_workspace factors it.
+        if node.ClassName() == 'RooProdPdf':
+            return [s for child in node.pdfList() for s in shapes(child)]
+        return [node] if node.dependsOn(observables) else []
+
+    category = pdf.indexCat().Clone()
+    result = set()
+    for index in range(category.numTypes()):
+        category.setBin(index)
+        label = str(category.getLabel())
+        channel = pdf.getPdf(label)
+        if channel and [s.ClassName() for s in shapes(channel)] == ['RooRealSumPdf']:
+            result.add(label)
+    return result

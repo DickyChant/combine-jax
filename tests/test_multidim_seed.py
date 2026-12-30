@@ -251,15 +251,22 @@ def test_migrad_mode_stops_where_minuit_stops_and_strategy_1_finds_the_impact(mo
                 assert abs(r-exact) < .01*sigma[0]
 
 
-def test_discrete_fits_keep_the_identity_metric(multipdf_path):
-    # Their driver also runs short fits in its own coordinates; no seed is compiled or taken.
+def test_discrete_fits_start_from_the_common_scales(multipdf_path):
+    # Migrad's g2 for the parameters outside every RooMultiPdf, once; the alternatives' keep their scales.
     from test_impact_methods_discrete import multipdf_model
     driver = MultiDimProfiler(multipdf_model(multipdf_path), conditional_parameters=[('r',)])
     assert driver.discrete and 'seed_scale' not in driver.executables
     driver.global_minimum()
     _, record = driver.profile({'r': float(driver.global_point[driver.names.index('r')])+.1})
     assert record['status'] == 0
-    assert driver.global_seed_scale is None and driver.seed_scale is None and 'seed_seconds' not in driver.timings
+    assert driver.global_seed_scale is None and driver.seed_scale is None and driver.timings['seed_seconds'] > 0
+    scale, stored = np.asarray(driver.common_seed), np.asarray(driver._seed_inputs[3])
+    np.testing.assert_array_equal(scale[driver.union], stored[driver.union])
+    i = driver.names.index('r')
+    h = 1e-3*scale[i]
+    point = np.asarray(driver.initial)
+    nll = [float(driver.executables['objective'](point+k*h*np.eye(len(point))[i], driver.arrays)) for k in (-1, 0, 1)]
+    assert abs(scale[i]*np.sqrt((nll[0]-2*nll[1]+nll[2])/h**2)-1) < .05
 
 
 def test_seed_batch_width_halves_when_the_memory_guard_trips(monkeypatch):

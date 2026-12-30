@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import threading
+import time
 
 
 # Process-wide, not thread-local: XLA runs host callbacks on its own threads.
@@ -42,6 +43,58 @@ def task(name, **fields):
         _task = previous
 
 
+# The time after which the fits of the current task end (``deadline``), on the host's clock.
+_deadline = None
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    """The fits compiled with ``time_limit`` that run in this context end, not converged, once
+    ``seconds`` have passed (None: no limit)."""
+    global _deadline
+    previous, _deadline = _deadline, None if seconds is None else time.perf_counter()+seconds
+    try:
+        yield
+    finally:
+        _deadline = previous
+
+
+def _host_expired(_):
+    import numpy as np
+    return np.asarray(_deadline is not None and time.perf_counter() > _deadline)
+
+
+def _make_expired():
+    import jax
+    import jax.numpy as jnp
+    from jax.custom_batching import custom_vmap
+    from jax.experimental import io_callback
+    shape = jax.ShapeDtypeStruct((), jnp.bool_)
+
+    @custom_vmap
+    def expired(iteration):
+        return io_callback(_host_expired, shape, iteration)
+
+    @expired.def_vmap
+    def expired_batched(axis_size, in_batched, iteration):
+        # One call for all lanes: they share the task and its deadline.
+        answer = io_callback(_host_expired, shape, jnp.max(iteration) if in_batched[0] else iteration)
+        return jnp.broadcast_to(answer, (axis_size,)), True
+    return expired
+
+
+_expired = None
+
+
+def expired(iteration):
+    """Whether the host's ``deadline`` has passed (a host call; ``iteration`` only orders it)."""
+    global _expired
+    require_host()
+    if _expired is None:
+        _expired = _make_expired()
+    return _expired(iteration)
+
+
 def _write_file(record):
     path = os.environ.get('COMBINE_JAX_PROGRESS')
     if not path:
@@ -62,6 +115,21 @@ def deliver(record):
               for name, value in record.items()}
     record.update(_task or {})
     (_sinks[-1] if _sinks else _write_file)(record)
+
+
+def fit_finished(record, options):
+    """One record per finished fit, sent by the host when the fits themselves send none.
+
+    JAX does not write a program that calls back to the host to its persistent compilation cache, so
+    with --jax-cache-dir the fits carry no callback and --show-progress reports each fit as it ends.
+    """
+    if options.get('progress_every') or not (_sinks or os.environ.get('COMBINE_JAX_PROGRESS')):
+        return
+    edm = record.get('corrected_estimated_edm')
+    deliver(dict(iteration=record['iteration'], value=record['value'], edm=float('nan') if edm is None else edm,
+                 max_gradient=float('nan'), tolerance=options['edm_tolerance'], edm_criterion=True, repairs=0,
+                 active=False, validating=False, budget=options['max_iterations'], final=True,
+                 status=record['status']))
 
 
 def _make_emit():

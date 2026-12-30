@@ -7,7 +7,7 @@ import resource
 import sys
 import time
 
-from .fit import verify
+from .fit import low_memory, verify
 from .multidim_options import MAX_GLOBAL_RESTARTS
 from .resources import Resources, provenance, save_json, sha
 
@@ -122,7 +122,7 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
     written as it is, and listed in report['below_global_minimum'].
     """
     import jax
-    from ..methods.multidim import BelowGlobalMinimum, BELOW_GLOBAL_TOLERANCE
+    from ..methods.multidim import BelowGlobalMinimum, below_global_allowance
     restarts = report['global_restarts'] = []
     pois = [n for n in pois if n in driver.names]  # not a POI fixed by --floatOtherPOIs 0
     ids = [driver.names.index(n) for n in pois]
@@ -137,7 +137,9 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
             if len(restarts) == max_restarts:
                 raise
             previous, before = driver.global_value, jax.device_get(driver.global_point)
-            driver.global_minimum(start=below.values)
+            allowance = below_global_allowance(driver, below.record)
+            indices = below.record.get('discrete_indices')
+            driver.global_minimum(start=below.values, **(dict(indices=indices) if indices is not None else {}))
             after = jax.device_get(driver.global_point)
             restarts.append(dict(trigger=below.record, previous_global_value=previous,
                                  global_value=driver.global_value,
@@ -145,7 +147,7 @@ def with_global_restarts(driver, run, pois, report, save=lambda: None, max_resta
                                        for n, i in zip(pois, ids)}))
             print('global restart', restarts[-1], flush=True)
             save()
-            if driver.global_value > previous-BELOW_GLOBAL_TOLERANCE:
+            if driver.global_value > previous-allowance:
                 raise RuntimeError('A global restart from a lower conditional fit did not lower the '
                                    'global minimum: '+repr(restarts[-1])) from below
 
@@ -159,12 +161,14 @@ def main(request_path, preparation_path, output):
     if config['method'] != 'MultiDimFit' or config['run'] not in ('expected', 'selected'):
         raise ValueError('Explicit Asimov or selected-dataset MultiDimFit request required')
     if config['backend'] == 'gpu':
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+        from .cpu_threads import idle_cpus
+        os.sched_setaffinity(0, idle_cpus(8))
     devices = verify(config['backend'], threads=config.get('cpu_threads'))
     import jax
+    import numpy as np
     from ..tensor.bundle import TensorBundle
     from ..tensor.multidim_profile import MultiDimProfiler
-    from ..methods.multidim import (scan, impacts, batched_impacts, hesse_impacts, hesse_ranking, adaptive_top_impacts,
+    from ..methods.multidim import (tracked_values, scan, impacts, batched_impacts, hesse_impacts, hesse_ranking, adaptive_top_impacts,
                                     default_impact_parameters, DELTA68)
     from ..local import release_compilation_cache
     preparation = json.loads(Path(preparation_path).read_text())
@@ -218,36 +222,51 @@ def main(request_path, preparation_path, output):
             # Batched lanes and Hesse need no conditional executable; a failed
             # lane compiles one on demand for its sequential retry.
             groups = []
-        driver = MultiDimProfiler(model, conditional_parameters=groups,
-            compiler_memory_limit_gib=config['static_guard_gib'], defer_compile=True,
-            edm_validation=config['edm_validation'],
-            global_edm_validation=config.get('global_edm_validation'),
-            compile_progress=compile_progress, fit_progress=fit_progress,
-            hessian_batch_size=config.get('hessian_batch', 1),
-            # Migrad's seed takes 2n NLL evaluations; batch them as wide as the Hessian columns.
-            seed_batch_size=config.get('hessian_batch', 1),
-            minimizer_tolerance=config.get('minimizer_tolerance', .1),
-            discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
-            seed_method=config.get('seed_method', 'direct'),
-            progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
+        def build(model):
+            return MultiDimProfiler(model, conditional_parameters=groups,
+                compiler_memory_limit_gib=config['static_guard_gib'], defer_compile=True,
+                edm_validation=config['edm_validation'],
+                global_edm_validation=config.get('global_edm_validation'),
+                compile_progress=compile_progress, fit_progress=fit_progress,
+                hessian_batch_size=config.get('hessian_batch', 1),
+                # Migrad's seed takes 2n NLL evaluations; batch them as wide as the Hessian columns.
+                seed_batch_size=config.get('hessian_batch', 1),
+                minimizer_tolerance=config.get('minimizer_tolerance', .1),
+                discrete_tolerance=config.get('discrete_tolerance', .001), minimizer=config.get('minimizer', 'bfgs'),
+                seed_method=config.get('seed_method', 'direct'),
+                fallback_algorithms=config.get('fallback_algorithms', ()),
+                max_iterations=config.get('max_iterations', 10000), fit_seconds=config.get('fit_seconds'),
+                all_discrete_combinations=config.get('all_discrete_combinations', False),
+                progress_every=config.get('progress_every', 0), progress_path=config.get('progress_path', False))
+        driver = build(model)
         del model
-        # Concurrent compilations stay within the RSS limit the controller enforces.
-        driver.host_memory_limit_gib = config.get('host_memory_limit_gib', 11.)
         generation = preparation['generation']
-        # Start values of what rows name but the model does not fit (it holds them constant).
-        driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),
-                            **(generation.get('fixed_pois') or {})}
-        release_compilation_cache()
-        driver.compile()
+
+        def prepare(driver):
+            # Concurrent compilations stay within the RSS limit the controller enforces.
+            driver.host_memory_limit_gib = config.get('host_memory_limit_gib', 11.)
+            driver.low_memory = low_memory(config)
+            # Start values of what rows name but the model does not fit (it holds them constant).
+            driver.constants = {**(generation.get('saved_nuisances') or {}), **(generation.get('saved_indices') or {}),
+                                **(generation.get('fixed_pois') or {})}
+            start = generation.get('start_nuisances') or {}
+            if driver.profile_names and set(driver.profile_names) <= set(start):
+                driver.start_profiles = [start[n] for n in driver.profile_names]
+            release_compilation_cache()
+            driver.compile()
+        prepare(driver)
         begin = time.perf_counter()
-        driver.global_minimum()
-        nll0 = preparation['generation']['native_initial_offset_nll']
+        nll0 = generation['native_initial_offset_nll']
+        tracked = dict(generation.get('tracked_parameters') or {})
 
         def interval_delta():
             # Combine's Minos crossing, or the --robustFit threshold.
             return DELTA68 if config['robust_fit'] else preparation['generation']['minos_delta_nll']
 
         def run_method():
+            if config.get('goodness_of_fit'):
+                report['rows'] = [dict(tracked_values(driver, driver.global_point, tracked))]
+                return
             if config['algo'] in ('none', 'grid'):
                 # --algo none has no points: the best-fit row only, as Combine writes it.
                 # --saveInactivePOI 1 writes the POIs not scanned at each fit.
@@ -257,7 +276,8 @@ def main(request_path, preparation_path, output):
                 report['rows'] = scan(driver, scanned, config['points'], nll0=nll0, saved=saved,
                                       categories=list(generation.get('saved_indices') or ()),
                                       other_floating=len(config['pois'])-len(scanned)
-                                      if config.get('float_other_pois') else 0)
+                                      if config.get('float_other_pois') else 0, tracked=tracked,
+                                      fit_records=config.get('fit_records', False))
                 if minos_pois:
                     report['poi_intervals'] = {p: impacts(driver, p, [p], nll0=nll0, delta_nll=interval_delta(),
                                                           search=config['robust_fit'])[p]['interval']
@@ -314,9 +334,75 @@ def main(request_path, preparation_path, output):
             if config['algo'] != 'batch-impacts':
                 report['rows'] = next(iter(result.values()))['rows']
 
-        with_global_restarts(driver, run_method,
-                             config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
-                             report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
+        def run_dataset():
+            driver.global_minimum()
+            with_global_restarts(driver, run_method,
+                                 config['pois'] if config['algo'] in ('none', 'grid') else [config['poi']],
+                                 report, save, max_restarts=config.get('global_restarts', MAX_GLOBAL_RESTARTS))
+        datasets = preparation.get('toys') or [dict(toy=None)]
+        numbered = datasets[0]['toy'] is not None
+        rows, summaries, restarted, skipped_points = [], [], [], []
+        first = driver
+        for dataset in datasets:
+            i = dataset['toy']
+            if i is not None and i > 1:
+                changes = Path(dataset['path'])
+                if sha(changes if changes.is_file() else changes/'arrays.npz') != dataset['sha256']:
+                    raise ValueError(f'Toy {i}: checksum mismatch')
+                if dataset['own_layout']:
+                    print(f'toy {i}: a layout of its own, compiled separately', flush=True)
+                    driver = build(TensorBundle.load(changes))
+                    driver.records, driver.constants = first.records, first.constants
+                    prepare(driver)
+                else:
+                    driver = first
+                    with np.load(changes, allow_pickle=False) as arrays:
+                        driver.load_data({n: a for n, a in arrays.items() if not n.startswith('parameter_info__')})
+                nll0 = generation['toy_initial_offset_nll'][i-1]
+            tracked.update({n: v for n, v in dataset.get('constants', {}).items() if n in tracked})
+            begun, before = time.perf_counter(), len(driver.records)
+            summary = dict(toy=i, nll0=nll0)
+            try:
+                run_dataset()
+            except RuntimeError as error:
+                # As Combine, a toy whose fit fails has no entry, and the others go on.
+                if not numbered or not driver.records or driver.records[-1]['status'] == 0:
+                    raise
+                for record in driver.records[before:]:
+                    record['toy_skipped'] = i
+                summaries.append(dict(summary, status='failed', error=repr(error)))
+                print(f'toy {i}: fit failed, no entry', flush=True)
+                save()
+                continue
+            for record in driver.records[before:]:
+                record.update(toy=i) if numbered else None
+            skipped_points += [dict(parameters=p, **({'toy': i} if numbered else {}))
+                               for p in getattr(driver, 'skipped_points', ())]
+            summary.update(status='complete', nll=driver.global_value, seconds=time.perf_counter()-begun)
+            if config.get('goodness_of_fit'):
+                saturated = dataset['saturated']
+                statistic = 2*(driver.global_value-saturated['value'])
+                summary.update(saturated_nll=saturated['value'], statistic=statistic)
+                found = [dict(limit=statistic, **({'tracked': report['rows'][0]['tracked']} if tracked else {}),
+                              toy=i if numbered else config.get('toys') or 0)]
+            else:
+                found = [dict(row, toy=i) if numbered else row for row in report.get('rows', ())]
+            rows += found
+            restarted += [dict(r, toy=i) if numbered else r for r in report['global_restarts']]
+            summaries.append(summary)
+            report.update(toys=summaries) if numbered or config.get('goodness_of_fit') else None
+            save()
+        if 'rows' in report:
+            report['rows'] = rows
+        report['global_restarts'] = restarted
+        if not rows and numbered:
+            raise RuntimeError('No toy fit converged')
+        if config.get('save_workspace'):
+            # What the snapshot holds beside the fitted parameters: the solved autoMCStats parameters and
+            # the chosen RooMultiPdf indices.
+            report['global_profiles'] = driver.profile_values(driver.global_point) if driver.profile_names else {}
+            report['global_indices'] = (dict(zip(driver.categories, np.asarray(
+                jax.device_get(driver.global_indices)).astype(int).tolist(), strict=True)) if driver.categories else {})
         if config.get('save_fit_result'):
             # The POIs' intervals, as Combine's Minos or --robustFit search sets them in fit_mdf.
             intervals = ({n: r['interval'] for n, r in report['impact_results'].items()}
@@ -328,7 +414,10 @@ def main(request_path, preparation_path, output):
         # robust search does) are listed, not counted as a failed run.
         unresolved = sorted({(r['unresolved_search'], r.get('kind')) for r in driver.records if r.get('unresolved_search')})
         report.update(status='complete',
-            all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') for r in driver.records),
+            all_fits_converged=all(r['status'] == 0 or r.get('unresolved_search') or r.get('rescued_by_fallback')
+                                   or r.get('toy_skipped') or r.get('grid_point_skipped')
+                                   for r in driver.records),
+            nonconverged_points=skipped_points,
             unresolved_searches=[dict(parameter=p, kind=k) for p, k in unresolved],
             unresolved_intervals=[dict(parameter=n, side=side, reason=res['interval'][side].get('reason'))
                                   for n, res in (report.get('impact_results') or {}).items()

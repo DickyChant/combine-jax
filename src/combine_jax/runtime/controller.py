@@ -1,4 +1,5 @@
 """Sequence independent native ROOT, importer ROOT and CUDA processes."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -207,15 +208,103 @@ def resolve_backend(config, backend):
     return config
 
 
+def out_of_memory(error, log):
+    """Whether the fit stage stopped on host memory: its RSS limit, or XLA out of memory maps
+    (vm.max_map_count, which JAX before 0.12 reaches with several large executables loaded)."""
+    if isinstance(error, MemoryError):
+        return True
+    text = log.read_text(errors='replace')[-200000:] if log.exists() else ''
+    return any(message in text for message in ('Host RSS guard exceeded', 'Unable to allocate section memory', 'Failed to materialize symbols',
+                                               'LLVM compilation error: Cannot allocate memory'))
+
+
 def select_runtime(args):
     """--runtime or DHI_COMBINE_JAX names a CMSSW runtime; without either, pip mode."""
     prefix = args.runtime or os.environ.get('DHI_COMBINE_JAX')
     return CmsswRuntime(Path(prefix).resolve()) if prefix else PipRuntime()
 
 
+def run_generate_only(argv):
+    """-M GenerateOnly: native Combine's own generation, with the arguments as they are.
+
+    combine-jax reads its toys with --toysFile, or with -D toys/toy_asimov from the file."""
+    import argparse
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--runtime', type=Path)
+    options, rest = parser.parse_known_args(argv)
+    launcher = select_runtime(options)
+    command, environment = launcher.native(launcher.native_script('native_combine.py', str(Path.cwd()),
+                                                                  '-M', 'GenerateOnly', *rest), dict(os.environ))
+    code = subprocess.run(command, env=environment).returncode
+    if code:
+        raise SystemExit(code)
+
+
+def postfit_arguments(args, config, workspace, workdir):
+    """The fit to data of -t -1 --toysFrequentist as a MultiDimFit command of its own, from this command's ``args``.
+
+    Combine.cc:943-958 and asimovutils::asimovDatasetWithFit: every POI constant at its value, the rest
+    fitted at strategy 1, whatever --cminDefaultMinimizerStrategy says. The snapshot MultiDimFit of its
+    --saveWorkspace holds every value the Asimov is generated from.
+    """
+    values = [args.setParameters] if args.setParameters else []
+    if config['expect_signal'] is not None:
+        # Without -t the fit ignores --expectSignal, which sets r here (default 0).
+        values.append(f'r={config["expect_signal"]!r}')
+    fit = copy.copy(args)
+    for name, value in dict(
+            workspace=Path(workspace), input=None, backend=config['backend'], setParameters=','.join(values),
+            freezeParameters=','.join(filter(None, (args.freezeParameters, args.poi))), cminDefaultMinimizerStrategy=1,
+            toys=None, toysFrequentist=False, bypassFrequentistFit=False, toysFile=None, saveToys=False, expectSignal=None,
+            algo='none', parameters=[], floatOtherPOIs=None, saveInactivePOI=None, gridPoints='', trackParameters='',
+            saveSpecifiedNuis='', saveSpecifiedIndex='', saveNLL=True, saveWorkspace=True, saveFitResult=False, robustFit=0,
+            fit_records=False, save_fit_path=None, impact_method='auto', impact_top=None, impact_top_max=None,
+            impact_top_chunk=None, impact_top_ratio=3.5, name='PostFit', output=workdir/'postfit.root',
+            workdir=workdir/'postfit').items():
+        setattr(fit, name, value)
+    return fit
+
+
+def toy_command(args, config, workspace, postfit=False):
+    """The native Combine call that generates -t N's toys: the generation options of this command line.
+
+    ``postfit``: ``workspace`` is that of ``postfit_arguments``' fit, whose snapshot has every value, r included."""
+    if postfit:
+        args = copy.copy(args)
+        args.snapshotName, args.bypassFrequentistFit = 'MultiDimFit', True
+        args.setParameters, args.expectSignal = '', None
+    command = ['-M', 'GenerateOnly', str(workspace), '-t', str(config['toys']), '-s', str(args.seed), '-n', args.name,
+               '-m', repr(float(args.mass)), '--saveToys']
+    for option, value in (('--redefineSignalPOIs', args.poi if args.poi_given else ''), ('--setParameters', args.setParameters),
+                          ('--setParameterRanges', args.setParameterRanges), ('--freezeParameters', args.freezeParameters),
+                          ('--freezeNuisanceGroups', args.freezeNuisanceGroups), ('--freezeWithAttributes', args.freezeWithAttributes),
+                          ('--snapshotName', args.snapshotName), ('-D', args.dataset)):
+        if value:
+            command += [option, value]
+    if args.expectSignal is not None:
+        command += ['--expectSignal', repr(args.expectSignal)]
+    for option in ('toysFrequentist', 'bypassFrequentistFit', 'toysNoSystematics'):
+        command += ['--'+option]*getattr(args, option)
+    if args.toysFrequentist:
+        # The state every toy fit starts from: snapshot 'clean' of the saved workspace (native_asimov.toy_state).
+        command.append('--saveWorkspace')
+        # The minimizer of the fit to data.
+        command += ['--cminDefaultMinimizerStrategy', str(args.cminDefaultMinimizerStrategy),
+                    '--cminDefaultMinimizerTolerance', repr(args.cminDefaultMinimizerTolerance)]
+        for algorithm in args.cminFallbackAlgo:
+            command += ['--cminFallbackAlgo', algorithm]
+    for definition in args.runtime_definitions:
+        command += ['--X-rtd', definition]
+    return command
+
+
 def run_limits(args, *, method='AsymptoticLimits'):
     started = time.perf_counter()
-    multidim = method == 'MultiDimFit'
+    goodness = method == 'GoodnessOfFit'
+    # GoodnessOfFit runs MultiDimFit's stages: a global fit per dataset, against the saturated likelihood.
+    multidim = goodness or method == 'MultiDimFit'
+    args.poi_given = bool(getattr(args, 'poi', None))
+    given = copy.copy(args)  # as given: request() fills in defaults
     if multidim:
         from .multidim_options import request as multidim_request
         config = multidim_request(args)
@@ -235,8 +324,8 @@ def run_limits(args, *, method='AsymptoticLimits'):
     runtime = launcher.record
     config.update(native_version=runtime['native_version'],
                   native_library_sha256=runtime['native_library_sha256'], native_mode=launcher.mode)
-    # Combine adds the seed to the file name only for a non-default seed (-t -1 is not a toy run).
-    seed_name = f'{args.seed}.' if args.seed != 123456 else ''
+    # Combine adds the seed to the file name for toys and for a non-default seed (-t -1 is not a toy run).
+    seed_name = f'{args.seed}.' if args.seed != 123456 or (config.get('toys') or 0) > 0 else ''
     output = (args.output or Path(f'higgsCombine{args.name}.{method}.mH{args.mass:g}.{seed_name}root')).resolve()
     # As Combine, a rerun replaces the output (written to a temporary file, then renamed) and its sidecar.
     sidecar = output.with_suffix('.json')
@@ -276,6 +365,11 @@ def run_limits(args, *, method='AsymptoticLimits'):
             print('Backend auto:',config['backend'],flush=True)
         # The compiler guard is checked against the RSS guard once the backend is known.
         check_cpu_memory_guards(config)
+        if config.get('cache_dir'):
+            # Every compilation, also the short ones: the many small programs add up to seconds.
+            Path(config['cache_dir']).mkdir(parents=True,exist_ok=True)
+            environment.update(JAX_COMPILATION_CACHE_DIR=config['cache_dir'],JAX_ENABLE_COMPILATION_CACHE='true',
+                JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS='0',JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES='-1')
         # cuda stays the default platform; progress records need the host CPU platform too.
         environment['JAX_PLATFORMS'] = 'cuda,cpu' if config['backend']=='gpu' else 'cpu'
         if config['backend'] == 'cpu' and config.get('cpu_threads') is not None:
@@ -296,6 +390,28 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 raise RuntimeError('Failed to convert the input datacard from LandS to RooStats format. '
                                    'The lines above probably contain more information about the error.') from error
             config['workspace'] = str(converted)
+            save_json(config_path,config)
+        if config.get('toys_generated'):
+            # GoodnessOfFit takes the workspace's own POIs, not known here: native Combine fits the data.
+            postfit = method == 'MultiDimFit' and config['toys'] == -1 and not args.bypassFrequentistFit
+            start = config['workspace']
+            if postfit:
+                print('Fit to data for the post-fit Asimov, with',args.poi,'fixed',flush=True)
+                fit_args = postfit_arguments(given,config,start,workdir)
+                run_limits(fit_args,method='MultiDimFit')
+                start = str(fit_args.output)
+                data = json.loads(fit_args.output.with_suffix('.json').read_text())
+                report['fit_to_data'] = dict(output=start,output_sha256=data['output_sha256'],
+                    nll=data['fit']['rows'][0]['nll0']+data['fit']['rows'][0]['nll'],wall_seconds=data['total_wall_seconds'])
+                save_json(sidecar,report)
+                print('Fit to data complete; scanning its Asimov' if config['algo'] == 'grid' else
+                      'Fit to data complete; fitting its Asimov',flush=True)
+            run('native_toys',*launcher.native(launcher.native_script('native_combine.py',str(workdir),
+                *toy_command(args,config,start,postfit)),environment))
+            generated = sorted(workdir.glob(f'higgsCombine{args.name}.GenerateOnly.*.root'))
+            if len(generated) != 1:
+                raise RuntimeError('Native Combine wrote no toy file; see '+str(workdir/'native_toys.log'))
+            config['toys_file'] = str(generated[0])
             save_json(config_path,config)
         native_stage = 'native_dataset' if config.get('dataset') else 'native_asimov'
         phase = []
@@ -321,7 +437,13 @@ def run_limits(args, *, method='AsymptoticLimits'):
         run('import',*launcher.importer([str(config_path),str(workdir/'native/generation.json'),
             str(workdir/'import')],environment))
         fit_environment, follow = environment, None
-        if config.get('progress_every'):
+        if config.get('cache_dir') and config.get('progress_path'):
+            print('--save-fit-path: the fits call back to the host at each update, and JAX does not keep such '
+                  'programs in --jax-cache-dir; they are compiled again in every run', flush=True)
+        if config.get('cache_dir') and config.get('fit_seconds'):
+            print('--jax-max-fit-seconds: the fits read the host clock, and JAX does not keep such programs in '
+                  '--jax-cache-dir; they are compiled again in every run', flush=True)
+        if config.get('progress_every') or config.get('progress_fits'):
             from .progress_follow import ProgressFollower
             fit_environment = dict(environment, COMBINE_JAX_PROGRESS=str(workdir/'progress.jsonl'))
             recorder = None
@@ -330,13 +452,27 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 recorder = FitPath()
             follow = ProgressFollower(workdir/'progress.jsonl', show=bool(args.show_progress), recorder=recorder,
                 lanes=args.show_progress == 'lanes',
-                total=1+len(config['points']) if config.get('algo') in ('none', 'grid') else None)
-        try:
-            data = ([str(workdir/'import_data/preparation.json')]
-                    if not multidim and config['run'] in ('both', 'observed') else [])
+                total=(1+len(config['points']))*max(config.get('toys') or 1, 1)
+                if config.get('algo') in ('none', 'grid') else None)
+        # AsymptoticLimits with an observed limit takes the data model too.
+        data = ([str(workdir/'import_data/preparation.json')]
+                if not multidim and config['run'] in ('both', 'observed') else [])
+        def run_fit(env):
             run('fit',*launcher.jax(['-m','combine_jax.runtime.multidim_fit' if multidim else 'combine_jax.runtime.fit',
-                str(config_path),str(workdir/'import/preparation.json'),str(workdir/'fit.json'),*data],fit_environment),
+                str(config_path),str(workdir/'import/preparation.json'),str(workdir/'fit.json'),*data],env),
                 on_poll=follow.poll if follow else None)
+        try:
+            try:
+                run_fit(fit_environment)
+            except (RuntimeError, MemoryError) as error:
+                if config.get('low_memory') or not out_of_memory(error,workdir/'fit.log'):
+                    raise
+                print('The fit stage ran out of memory or memory maps while compiling; running it again with '
+                      '--jax-low-memory',flush=True)
+                report['low_memory_retry'] = repr(error)[:1000]
+                (workdir/'fit.log').rename(workdir/'fit_first_attempt.log')
+                report['stages']['fit_first_attempt'] = report['stages'].pop('fit',None)
+                run_fit(dict(fit_environment,COMBINE_JAX_LOW_MEMORY='1'))
         finally:
             if follow:
                 follow.close()
@@ -379,7 +515,11 @@ def run_limits(args, *, method='AsymptoticLimits'):
             report['output_files'] = output_files
             checksum = None
         else:
-            if multidim:
+            if goodness:
+                from ..methods.multidim_output import write_test_statistic_tree
+                def writer(path,rows,*,toy,**fields):
+                    write_test_statistic_tree(path,rows,**fields)
+            elif multidim:
                 from ..methods.multidim_output import write_multidim_tree as writer
             else:
                 from ..methods.root_output import write_limit_tree as writer
@@ -408,15 +548,24 @@ def run_limits(args, *, method='AsymptoticLimits'):
             report['saved_fit_result'] = dict(json.loads((workdir/'fit_result.json').read_text()),file=str(target))
             shutil.move(staged,target)
             report['saved_fit_result']['sha256'] = sha(target)
+        if config.get('save_toys'):
+            # Combine's name for them, beside the output.
+            toys_target = output.parent/Path(config['toys_file']).name
+            shutil.copyfile(config['toys_file'],toys_target)
+            report['saved_toys'] = dict(path=str(toys_target),sha256=sha(toys_target))
         report.update(status=fit['status'],fit=fit,output=str(output),output_sha256=checksum,
             total_wall_seconds=elapsed,setup_wall_seconds=sum(report['stages'][n]['wall_seconds']
-                for n in ('backend_probe','device_check','text2workspace',native_stage,'import','native_observed',
+                for n in ('backend_probe','device_check','text2workspace','native_toys',native_stage,'import','native_observed',
                           'import_data','fit_bonly_data')
                 if n in report['stages']),
             receipt=dict(expected_only=(config.get('dataset') is None or config['dataset']['kind']=='asimov')
                          and config.get('observed_dataset') is None,
                          dataset=config.get('dataset') or config.get('observed_dataset'),root_sha256=checksum,
                          source_workspace_sha256=sha(config['workspace'])))
+        limited = sum(bool(r.get('discrete_pass_limit')) for r in fit.get('profiles') or fit.get('profile_fits') or ())
+        if limited:
+            print(f'{limited} fits ended at the last pass of the RooMultiPdf index search with the NLL still falling '
+                  '(kept, as Combine; discrete_pass_limit in the JSON report)',flush=True)
         if not multidim:
             expected = [(r['quantile'],r['limit'],r['status']) for r in fit['rows'] if r['quantile'] != -1]
             if expected:
@@ -425,7 +574,17 @@ def run_limits(args, *, method='AsymptoticLimits'):
                 if r['quantile'] == -1:
                     print('Observed limit:',r['limit'],'+/-',r['limit_error'],r['status'],flush=True)
         else:
-            print('MultiDimFit complete:',config['algo'],flush=True)
+            skipped = fit.get('nonconverged_points') or ()
+            if skipped:
+                print(f'{len(skipped)} grid points did not converge and have no row, as in Combine '
+                      '(nonconverged_points in the JSON report):',[p['parameters'] for p in skipped][:20],flush=True)
+            failed = [t['toy'] for t in fit.get('toys') or () if t['status'] != 'complete']
+            if failed:
+                print(f'{len(failed)} of {config["toys"]} toy fits failed and have no entry:',failed,flush=True)
+            if goodness:
+                for row in fit['rows'][:5]:
+                    print('Test statistic, iToy',str(row['toy'])+':',row['limit'],flush=True)
+            print(method+' complete:',config['goodness_of_fit'] or config['algo'],flush=True)
             if 'saved_workspace' in report:
                 saved = report['saved_workspace']
                 print('Saved workspace w with snapshot',saved['snapshot']+'; start Combine from it with:',

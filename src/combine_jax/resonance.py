@@ -49,11 +49,28 @@ def resonance_access():
     return root.combine_jax_io
 
 
+@lru_cache(maxsize=1)
+def doublecb_fast_tail():
+    """The form of the loaded library's RooDoubleCBFast tail integral (``crystalball_fast_math``):
+    'product' (Combine from v11.1.0) or 'scaled' (earlier).
+
+    Asked of the library, not of a version string: at n = 1.00002, alpha = 0.8 the scaled form's
+    inner power underflows to zero and the integral is not finite; the product form's is.
+    """
+    import math
+    root = load_root()
+    x = root.RooRealVar('combine_jax_dcb_x', '', 0., -10., 12.)
+    values = [root.RooRealVar(f'combine_jax_dcb_{i}', '', v) for i, v in enumerate((.2, 1.1, .8, 1.00002, 2.1, 3.4))]
+    pdf = root.RooDoubleCBFast('combine_jax_dcb_probe', '', x, *values)
+    integral = pdf.createIntegral(root.RooArgSet(x))
+    return 'product' if math.isfinite(integral.getVal()) else 'scaled'
+
+
 def extract_doublecb_fast(root):
     if root.getForceNumInt() or root.normRange():
         raise UnsupportedModelError('DoubleCBFast forced numerical or named-range normalization')
     fields = tuple(str(n) for n in resonance_access().DoubleCBFastAccess(root).fields())
-    return fields, {}
+    return fields, dict(tail=doublecb_fast_tail())
 
 
 def doublecb_fast_value(node, context):
@@ -65,7 +82,8 @@ def doublecb_fast_integral(node, context, axes):
     from .crystalball_fast_math import integral
     if axes != (node.inputs[0],) or any(context.depends_on(n, axes[0]) for n in node.inputs[1:]):
         raise UnsupportedModelError(f'{node.name}: DoubleCBFast requires a direct observable and independent shape parameters')
-    return integral(*context.bounds(axes[0]), *context.values(node.inputs[1:]), jnp, erf)
+    return integral(*context.bounds(axes[0]), *context.values(node.inputs[1:]), jnp, erf,
+                    product=node.attrs.get('tail') == 'product')
 
 
 def extract_doublecb(root):

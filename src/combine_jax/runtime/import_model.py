@@ -56,13 +56,64 @@ def check_importer(importer, native):
                            +importer+'. Rebuild the runtime with scripts/setup_runtime.py.')
 
 
+class import_toys:
+    """What the import stage does with the toys and for GoodnessOfFit: the datasets read in, one record per
+    fit (``records``): the toy's number, its arrays that differ from toy 1's (``toys.array_changes``),
+    its global observables and, for GoodnessOfFit, the saturated NLL."""
+
+    def __new__(cls, root, workspace, config, name, data, directory):
+        return super().__new__(cls) if (config.get('toys') or 0) > 0 or config.get('goodness_of_fit') else None
+
+    def __init__(self, root, workspace, config, name, data, directory):
+        from ..toys import ToyData, binning_edges, channel_axes, read_toys
+        axes, category = channel_axes(workspace)
+        # An Asimov (-t -1) of a toy file is the workspace's selected dataset, not a numbered toy.
+        self.numbered = (config.get('toys') or 0) > 0
+        if self.numbered:
+            handle = root.TFile.Open(config['toys_file'], 'READ')
+            self.toys = read_toys(handle, workspace, config['toys'], frequentist=config['toys_frequentist'])
+            handle.Close()
+        else:
+            from ..data import bind_channels, real_sum_channels
+            self.toys = [ToyData(name, bind_channels(data, category, axes, real_sum_channels(workspace)))]
+        self.edges = binning_edges(workspace, axes) if config.get('goodness_of_fit') else None
+        self.directory, self.records = directory, []
+
+    def import_options(self):
+        from ..toys import minimum_rows
+        return dict(minimum_rows=minimum_rows(self.toys) if self.numbered else None, toys=self.toys[1:],
+                    on_toy=self.save)
+
+    def save(self, i, model):
+        from ..toys import array_changes, saturated_nll
+        toy = self.toys[i]
+        record = dict(toy=i+1 if self.numbered else None, constants=dict(toy.constants),
+                      events=float(sum(b.weights.sum() for b in toy.bindings.values())))
+        if self.edges is not None:
+            record['saturated'] = saturated_nll(model, toy.bindings, self.edges)
+        if i == 0:
+            self.first = model
+        else:
+            import numpy as np
+            changes = array_changes(self.first, model)
+            # A toy of another layout is kept whole; its fit is compiled on its own.
+            record['own_layout'] = changes is None
+            path = self.directory/(f'toy_{i+1}.npz' if changes is not None else f'toy_{i+1}')
+            np.savez(path, **changes) if changes is not None else model.save(path)
+            from ..methods.workspace import digest
+            record.update(path=str(path), changed_arrays=len(changes or ()),
+                          sha256=digest(path if changes is not None else path/'arrays.npz'))
+        self.records.append(record)
+
+
 def main(request_path, generation_path, directory):
     if os.environ.get('JAX_PLATFORMS') != 'cpu':
         raise RuntimeError('ROOT import requires CPU JAX')
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     stack = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (stack[1], stack[1]))
-    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
+    from .cpu_threads import idle_cpus
+    os.sched_setaffinity(0, idle_cpus(8))
     import jax
     if not jax.config.x64_enabled or any(d.platform != 'cpu' for d in jax.devices()):
         raise RuntimeError('Importer requires float64 CPU JAX')
@@ -101,19 +152,18 @@ def main(request_path, generation_path, directory):
         data = workspace.data(name)
         assert data.numEntries() == generation['dataset']['entries']
         assert same_sum(data.sumEntries(), generation['dataset']['sum_weights'])
+        toys = import_toys(root, workspace, config, name, data, directory)
         model = from_workspace(workspace, config['datacard'], data=name, template_convention='v10_density',
             fit_policy='combine_v11_default' if multidim else 'workspace',
             cbshape_convention=cbshape, profile_bounds_policy=bounds,
             optimize_bounds=config.get('optimize_bounds', True),
             discrete_policy='profile' if config['discrete_policy']=='profile' else 'fixed',
-            discrete_profile_mode=config.get('discrete_profile_mode', 'independent'))
+            discrete_profile_mode=config.get('discrete_profile_mode', 'independent'),
+            **(toys.import_options() if toys else {}))
     assert model.metadata['provenance']['dataset']['identity'] == identity
     choices = model.metadata['provenance']['discrete_choices']
     if choices and config['discrete_policy'] == 'reject':
         raise NotImplementedError('RooMultiPdf requires explicit --discrete-policy profile or fixed')
-    if config.get('save_workspace') and any(c.get('profiled') for c in choices.values()):
-        raise NotImplementedError('--saveWorkspace does not yet record profiled RooMultiPdf choices: freeze the '
-                                  'indices or pass --discrete-policy fixed')
     if choices and config['discrete_policy']=='profile':
         verify_discrete_penalties(choices,generation.get('discrete'))
     model.metadata['multidim_asimov' if multidim else 'asymptotic_data' if observed else 'asymptotic_asimov'] = dict(
@@ -143,7 +193,7 @@ def main(request_path, generation_path, directory):
         import_root_version=root.gROOT.GetVersion(), import_combine_version=importer,
         template_convention='v10_density', channels=len(model.metadata['channel_names']),
         parameters=len(model.metadata['parameter_names']), array_bytes=sum(a.nbytes for a in model.arrays.values()),
-        import_seconds=time.perf_counter()-start,
+        toys=toys.records if toys else None, import_seconds=time.perf_counter()-start,
         peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
     (directory/'preparation.json').write_text(json.dumps(report, indent=2)+'\n')
 

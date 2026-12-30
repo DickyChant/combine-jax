@@ -3,7 +3,7 @@ import math
 import time
 
 
-from .profile_compiler import ProfileCompiler
+from .profile_compiler import ProfileCompiler, fallback_plan, fallback_program, fit_controls
 
 
 class LimitProfiler(ProfileCompiler):
@@ -25,7 +25,8 @@ class LimitProfiler(ProfileCompiler):
                  release_compile_cache=False, compile_progress=None, fit_progress=None,
                  defer_compile=False, progress_every=0, progress_path=False,
                  minimizer_tolerance=.1, discrete_tolerance=.001, edm_validation='estimated',
-                 minimizer='bfgs', seed_batch_size=1, seed_method='direct'):
+                 minimizer='bfgs', seed_batch_size=1, seed_method='direct', fallback_algorithms=(),
+                 all_discrete_combinations=False):
         """``minimizer_tolerance`` is Combine's --cminDefaultMinimizerTolerance T: fits
         stop at EDM < 0.002*T*Up, as Migrad. ``discrete_tolerance`` is
         --cminDiscreteMinTol, the RooMultiPdf iteration tolerance on the NLL.
@@ -38,7 +39,12 @@ class LimitProfiler(ProfileCompiler):
         the global minimum for the conditional fits (``make_seed_scale``,
         ``seed_batch_size`` NLL pairs at a time); discrete fits keep BFGS steps,
         and their strategy-1 and 2 checks cover the full continuous fits over
-        the active parameters."""
+        the active parameters. ``fallback_algorithms`` are the parsed
+        --cminFallbackAlgo entries: a fit that fails is continued with each in
+        turn until one converges, as Combine's CascadeMinimizer
+        (``profile_compiler.fallback_plan``); their executables compile when
+        first needed. Every attempt is in ``records``; a failed one that a
+        fallback rescued says ``rescued_by_fallback``."""
         import jax
         import jax.numpy as jnp
         import numpy as np
@@ -141,17 +147,23 @@ class LimitProfiler(ProfileCompiler):
         # intermediates recomputed per column (``compile``). Both variants are
         # built now, so no closure keeps the host model.
         self.curvature_linearization = 'reuse'
-        linearizations = ('reuse', 'recompute') if edm_validation != 'estimated' else ('reuse',)
-        for name, up in [('global', up_global), ('conditional', .5)]:
-            if name not in compile_kinds:
-                continue
+        self.fallback_plan = fallback_plan(fallback_algorithms, minimizer_tolerance, edm_validation)
+        self._fallback_variants, self._up = {}, {}
+        self._fit_options = dict(progress_every=progress_every, max_iterations=max_iterations,
+                                 edm_tolerance=.002*minimizer_tolerance*.5)
+
+        def build(up, validation):
             variants = {}
+            linearizations = ('reuse', 'recompute') if validation != 'estimated' else ('reuse',)
             for linearization in linearizations:
                 options=dict(max_iterations=max_iterations,stopping_criterion='edm',
-                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=edm_validation,hessian_seed=None,column_batch_size=1,
+                    edm_tolerance=.002*minimizer_tolerance*up,edm_validation=validation,hessian_seed=None,column_batch_size=1,
                     curvature_linearization=linearization,progress_every=progress_every,progress_path=progress_path)
                 if self.discrete:
-                    from .discrete_fit import make_discrete_fit_function
+                    if all_discrete_combinations:
+                        from .discrete_combinations import make_all_combinations_fit_function as make_discrete_fit_function
+                    else:
+                        from .discrete_fit import make_discrete_fit_function
                     discrete_fit=make_discrete_fit_function(model,_full_function=function,
                         _channel_function=short_function,discrete_tolerance=discrete_tolerance,**options)
                     def scan(coordinates,arrays,discrete_fit=discrete_fit):
@@ -160,7 +172,17 @@ class LimitProfiler(ProfileCompiler):
                         return {n:v[None,...] for n,v in result.items()}
                 else:scan = make_profile_scan_function(function,seed_metric=self.migrad,migrad=self.migrad,**options)
                 variants[linearization] = jax.jit(scan)
-            self._pending_compile[name] = (variants, self.coordinates[name])
+            return variants
+        for name, up in [('global', up_global), ('conditional', .5)]:
+            if name not in compile_kinds:
+                continue
+            self._up[name] = up
+            self.coordinates[name].update(jax.device_put(fit_controls(minimizer_tolerance, up, edm_validation)))
+            self._pending_compile[name] = (build(up, edm_validation), self.coordinates[name])
+            # Built now (not compiled), so that no closure keeps the host model.
+            for program in {fallback_program(edm_validation, plan['edm_validation'])
+                            for plan in self.fallback_plan}-{edm_validation}:
+                self._fallback_variants[name, program] = build(up, program)
         if 'unprofiled' in compile_kinds:
             self._pending_compile['unprofiled'] = ({'reuse': jax.jit(function)}, self.warm)
         # Migrad's seed (MnSeedGenerator): the global fit's at its start, the
@@ -168,8 +190,11 @@ class LimitProfiler(ProfileCompiler):
         self.global_seed_scale = self.seed_scale = self._seed_point = None
         self.seed_method, self.seed_report = seed_method, {}
         self._seed_terms = self._seed_plan = None
-        if self.migrad:
-            if seed_method == 'compressed':
+        self.common_seed = None  # a discrete search's scales (``seed.common_scale``)
+        self.union = (np.asarray(model.arrays['discrete_profile__parameter_union']).copy() if self.discrete
+                      else np.zeros(len(names), dtype=bool))
+        if self.migrad or self.discrete:
+            if self.migrad and seed_method == 'compressed':
                 from .model import make_model_terms, LIKELIHOOD_KINDS
                 if model.metadata.get('kind') in LIKELIHOOD_KINDS:
                     self._seed_terms = make_model_terms(model, binned_gradient='structural_sequential')
@@ -197,16 +222,22 @@ class LimitProfiler(ProfileCompiler):
         workers are created, while device buffers and objective metadata remain.
         """
         pending, self._pending_compile = self._pending_compile, {}
+        entries = {name: self._entry(*value) for name, value in pending.items()}
+        fits = {name: entry for name, entry in entries.items() if name != 'unprofiled'}
+        if self.low_memory:
+            self._compile_fits(fits)
+            entries = {name: entry for name, entry in entries.items() if name not in fits}
+        else:
+            self._fit_entries = {**(self._fit_entries or {}), **fits}
+        self.executables.update(self._compile_all(entries, self._compiler_memory_limit_gib))
 
-        def entry(variants, coordinates):
-            def retry():
-                if self.curvature_linearization != 'reuse' or 'recompute' not in variants:
-                    return False
-                self.curvature_linearization = 'recompute'
-                return True
-            return (lambda: variants.get(self.curvature_linearization, variants['reuse']), coordinates, retry)
-        self.executables.update(self._compile_all({name: entry(*value) for name, value in pending.items()},
-                                                  self._compiler_memory_limit_gib))
+    def _entry(self, variants, coordinates):
+        def retry():
+            if self.curvature_linearization != 'reuse' or 'recompute' not in variants:
+                return False
+            self.curvature_linearization = 'recompute'
+            return True
+        return (lambda: variants.get(self.curvature_linearization, variants['reuse']), coordinates, retry)
 
     def _seed(self, point):
         """Migrad's seed scales at ``point`` (a full parameter vector), compiled on first use (``seed.py``)."""
@@ -220,7 +251,54 @@ class LimitProfiler(ProfileCompiler):
             self.seed_scale, self._seed_point = self._seed(anchor), anchor
         return self.seed_scale
 
-    def _accept(self, result, kind, mu):
+    def _start(self, c, reference):
+        """BFGS coordinates around ``reference``; with RooMultiPdf indices on Migrad's seed scales for the
+        parameters common to every choice (``seed.common_scale``)."""
+        if self.discrete:
+            from .multidim_profile import seeded
+            from .seed import common_scale
+            return seeded(c, reference, common_scale(self, reference[0], self.arrays))
+        free = c['free_indices'][0]
+        return {**c, 'reference': reference,
+                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
+                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+
+    def _execute(self, name, coordinates, kind, mu):
+        """Run the ``name`` fit, then its fallbacks while it fails; accept the converged result."""
+        jax = self._jax
+        result = jax.block_until_ready(self._fit_executable(name)(coordinates, self.arrays))
+        summary = self._record(result, kind, mu)
+        failed = []
+        for plan in self.fallback_plan:
+            if summary['status'] == 0:
+                break
+            failed.append(summary)
+            # The fit's own executable at the fallback's tolerance, unless its strategy needs another.
+            program = fallback_program(self.edm_validation, plan['edm_validation'])
+            key = name if program == self.edm_validation else f'{name}_fallback_{program}'
+            if key not in (self._fit_entries or {}):
+                self._compile_fits({key: self._entry(self._fallback_variants[name, program], self.coordinates[name])})
+            # Combine continues the failed minimization from where it stopped, RooMultiPdf
+            # indices included, with the fallback's tolerance and strategy.
+            reference = result['values']
+            arrays = ({**self.arrays, 'binned__discrete_indices': result['discrete_indices'][0]}
+                      if self.discrete else self.arrays)
+            c = self.coordinates[name]
+            if self.migrad:
+                from .multidim_profile import seeded
+                restart = seeded(c, reference, self._seed(reference[0]))
+            else:
+                restart = self._start(c, reference)
+            restart.update(jax.device_put(fit_controls(plan['tolerance'], self._up[name], plan['edm_validation'])))
+            result = jax.block_until_ready(self._fit_executable(key)(restart, arrays))
+            summary = self._record(result, kind, mu, fallback=plan)
+        if summary['status'] != 0:
+            raise RuntimeError(f'{kind} fit failed at {self.poi}={mu}: {summary}')
+        for record in failed:
+            record['rescued_by_fallback'] = summary['fallback']
+        return self._accept(result, kind, summary)
+
+    def _record(self, result, kind, mu, fallback=None):
         jax = self._jax
         fields = ('status', 'value', 'iteration', 'function_evaluations',
                   'gradient_evaluations', 'corrected_estimated_edm', 'hessian_evaluations',
@@ -244,11 +322,22 @@ class LimitProfiler(ProfileCompiler):
             summary['parameter_names'] = list(self.names)
             summary['parameter_values'] = jax.device_get(result['values'][0]).tolist()
         summary.update(kind=kind, mu=mu)
+        if fallback is not None:
+            summary.update(fallback=fallback['option'], fallback_tolerance=fallback['tolerance'],
+                           fallback_edm_validation=fallback['edm_validation'],
+                           fallback_substituted=fallback['substituted'])
+        if 'discrete_pass_limit' in result:
+            summary['discrete_pass_limit'] = bool(jax.device_get(result['discrete_pass_limit'][0]))
+        if 'edm_close_to_limit' in result:
+            summary['edm_close_to_limit'] = bool(jax.device_get(result['edm_close_to_limit'][0]))
         self.records.append(summary)
+        from .progress import fit_finished
+        fit_finished(summary, self._fit_options)
         if self.fit_progress is not None:
             self.fit_progress(dict(summary))
-        if summary['status'] != 0:
-            raise RuntimeError(f'{kind} fit failed at {self.poi}={mu}: {summary}')
+        return summary
+
+    def _accept(self, result, kind, summary):
         self.warm = result['values'][0]
         if self.discrete:
             self.arrays['binned__discrete_indices']=result['discrete_indices'][0]
@@ -299,15 +388,11 @@ class LimitProfiler(ProfileCompiler):
             from .multidim_profile import seeded
             self.global_seed_scale = self._seed(reference[0])
             c = seeded(c, reference, self.global_seed_scale)
-        elif initial is not None:
-            free = c['free_indices'][0]
-            c = {**c, 'reference': reference,
-                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+        else:
+            c = self._start(c, reference)
         from .progress import task
         with task('global fit'):
-            result = self._jax.block_until_ready(self.executables['global'](c, self.arrays))
-        return self._accept(result, 'global', None)
+            return self._execute('global', c, 'global', None)
 
     def __call__(self, mu):
         value = self._conditional(mu)
@@ -346,14 +431,11 @@ class LimitProfiler(ProfileCompiler):
             from .multidim_profile import seeded
             dynamic = seeded(c, reference, self._conditional_seed(reference))
         else:
-            dynamic = {**c, 'reference': reference,
-                'lower': (c['physical_lower']-reference[:, free])/c['scale'],
-                'upper': (c['physical_upper']-reference[:, free])/c['scale']}
+            dynamic = self._start(c, reference)
         from .progress import task
         name = f'{self.poi}={float(mu):g}'+(' (restart from global)' if kind != 'conditional' else '')
         with task(name):
-            result = self._jax.block_until_ready(self.executables['conditional'](dynamic, self.arrays))
-        return self._accept(result, kind, float(mu))
+            return self._execute('conditional', dynamic, kind, float(mu))
 
     def diagnose_global_baseline(self):
         """Probe an unresolved crossing from the saved global solution.

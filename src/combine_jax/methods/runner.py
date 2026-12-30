@@ -6,10 +6,11 @@ from .asymptotic import LimitOptions, expected_limits, observed_limit
 from .contracts import validate_data_model, validate_expected_model
 
 
-def _profiler(model, poi, options, *, host_memory_limit_gib=None, **settings):
+def _profiler(model, poi, options, *, host_memory_limit_gib=None, low_memory=False, **settings):
     from ..tensor.limit_profile import LimitProfiler
     profiler = LimitProfiler(model, poi, confidence_level=options.confidence_level, defer_compile=True,
                              minimizer_tolerance=options.minimizer_tolerance, **settings)
+    profiler.low_memory = low_memory
     profiler.host_memory_limit_gib = host_memory_limit_gib
     return profiler
 
@@ -19,11 +20,15 @@ def run_expected_model(model, poi, *, data_model=None, expected=True, options=No
                        release_compile_cache=False, compile_progress=None, fit_progress=None,
                        progress_every=0, progress_path=False, discrete_tolerance=.001,
                        edm_validation='estimated', minimizer='bfgs', seed_method='direct',
-                       host_memory_limit_gib=None):
+                       host_memory_limit_gib=None, fallback_algorithms=(), low_memory=False,
+                       all_discrete_combinations=False):
     """``edm_validation`` and ``minimizer`` are the LimitProfiler's: the strategy's
     EDM check and the continuous fits' steps (see ``LimitProfiler``).
     ``host_memory_limit_gib`` is the RSS limit the runtime enforces: concurrent
     compilations stay within it (``ProfileCompiler._compile_workers``).
+    ``fallback_algorithms`` are the parsed --cminFallbackAlgo entries (``LimitProfiler``).
+    ``low_memory`` keeps one fit executable loaded at a time (``ProfileCompiler``);
+    ``all_discrete_combinations`` is --cminRunAllDiscreteCombinations.
     With ``data_model`` the observed limit follows, under 'observed' (--run both, or observed with
     ``expected`` False), as AsymptoticLimits::run: the data and the same Asimov, on the POI range the
     expected searches left (RooWorkspace::loadSnapshot restores values, not ranges)."""
@@ -34,7 +39,9 @@ def run_expected_model(model, poi, *, data_model=None, expected=True, options=No
         release_compile_cache=release_compile_cache, compile_progress=compile_progress,
         fit_progress=fit_progress, progress_every=progress_every, progress_path=progress_path,
         discrete_tolerance=discrete_tolerance, edm_validation=edm_validation, minimizer=minimizer,
-        seed_method=seed_method, host_memory_limit_gib=host_memory_limit_gib)
+        seed_method=seed_method, host_memory_limit_gib=host_memory_limit_gib,
+        fallback_algorithms=fallback_algorithms, low_memory=low_memory,
+        all_discrete_combinations=all_discrete_combinations)
     profiler = _profiler(model, poi, options, **settings)
     data = None
     if data_model is not None:
